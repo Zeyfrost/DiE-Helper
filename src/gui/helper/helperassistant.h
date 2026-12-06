@@ -12,6 +12,7 @@
 #include <QSet>
 #include <QStringList>
 
+#include "helperannotate.h"
 #include "helperdecompressor.h"
 #include "helperevidence.h"
 #include "helperhints.h"
@@ -48,7 +49,8 @@ public:
         KIND_NET_UNWRAP,          // .NET: extract a single-file bundle, Costura files, assemblies inside resources
         KIND_NET_RENAME,          // .NET: a copy with readable names in place of the scrambled ones
         KIND_NET_DECOMPILE,       // .NET: a C# project written by ilspycmd (the file is not changed)
-        KIND_SAVE,                // the final file
+        KIND_ANNOTATE,            // Ghidra / IDA scripts with the decode and library findings (the file is not changed)
+        KIND_SAVE,               // the final file
         KIND_REPORT
     };
 
@@ -123,6 +125,7 @@ public:
     QString getFinalFileName() const;  // empty until the final file is saved
     QString getReportFileName() const;
     QString getSourceFolder() const;   // the C# project of the decompile step, empty if none
+    QStringList getAnnotationScripts() const;  // Ghidra and IDA scripts of the annotate step, empty if none
     bool isStillPacked() const;        // the last result still looks packed
     const STATE &getOriginalState() const;
     const STATE &getCurrentState() const;
@@ -141,12 +144,15 @@ private:
         QStringList listGuide;
         QList<HelperReport::EXTRA> listDecoded;
         QSet<QByteArray> stUsedBlobs;  // decompressed streams already used by a layer
+        QSet<QString> stPackerSectionNames;  // section names of still-packed inner layers (leftovers once unpacked)
         qint32 nDecodedStrings;        // hidden strings the decode step recovered (they stay encoded in the file)
         QStringList listHashedApis;    // functions the code finds by hash (not in the import table)
         QString sFinalFileName;
         QString sReportFileName;
         QString sNetFilesFolder;       // files the .NET unwrap step extracted (references for the decompiler)
         QString sSourceFolder;         // the C# project the decompile step wrote
+        HelperAnnotate::INPUT annotate;  // findings of the decode and library steps, for the annotation scripts
+        QStringList listAnnotationScripts;
         qint32 nFileCounter;
     };
 
@@ -169,6 +175,7 @@ private:
     void _runNetUnwrap(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct);  // may re-plan the steps after it
     void _runNetRename(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
     void _runNetDecompile(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
+    void _runAnnotate(STEP *pStep);
     static HelperNetClean::PROBE _probeNet(const QString &sFileName, const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords);
     static bool _isNetObfuscated(const STATE &state);
     void _runSave(STEP *pStep);

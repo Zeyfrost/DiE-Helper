@@ -222,6 +222,12 @@ HelperAssistant::STEP HelperAssistant::_makeStep(KIND kind, qint32 nLayer, const
             result.sWhat = tr("ILSpy's command-line tool (ilspycmd) turns the .NET code back into a C# project: the closest thing to the original source. "
                               "It only reads the file. The project goes into a folder next to the results; the file itself is not changed.");
             break;
+        case KIND_ANNOTATE:
+            result.sTitle = tr("Write Ghidra and IDA scripts with the findings");
+            result.sWhat = tr("Writes two small Python scripts that put what the steps above found (library function names, recovered strings, API-hash "
+                              "names, the entry point, TLS callbacks) as names and comments into your own Ghidra or IDA project. Open the result file "
+                              "there and run the script; it only adds names and comments. The file is not changed.");
+            break;
         case KIND_SAVE:
             result.sTitle = tr("Save the final file");
             result.sWhat = tr("Copies the last result to <name>.clean.<ext> with a correct checksum.");
@@ -401,6 +407,7 @@ QList<HelperAssistant::STEP> HelperAssistant::_planCleanup(const STATE &state, b
 
         listResult.append(_makeStep(KIND_DECODE, 0, sWhy));
         listResult.append(_makeStep(KIND_LIBRARIES, 0, tr("Naming the library code separates it from the program's own code: the part worth reading.")));
+        listResult.append(_makeStep(KIND_ANNOTATE, 0, tr("Brings the findings into a disassembler, where the program's code is actually read.")));
     }
 
     if (!listResult.isEmpty()) {
@@ -635,7 +642,7 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
         bool bLookOnly = true;
 
         for (const STEP &step : m_data.listSteps) {
-            bLookOnly &= (step.kind == KIND_DECODE) || (step.kind == KIND_LIBRARIES) || (step.kind == KIND_REPORT);
+            bLookOnly &= (step.kind == KIND_DECODE) || (step.kind == KIND_LIBRARIES) || (step.kind == KIND_ANNOTATE) || (step.kind == KIND_REPORT);
         }
 
         m_sHeadline = bLookOnly ? tr("Not packed, and the quick checks found no obfuscation. The steps look deeper: hidden strings and API hashes "
@@ -749,6 +756,11 @@ QString HelperAssistant::getSourceFolder() const
     return m_data.sSourceFolder;
 }
 
+QStringList HelperAssistant::getAnnotationScripts() const
+{
+    return m_data.listAnnotationScripts;
+}
+
 bool HelperAssistant::isStillPacked() const
 {
     return _isPacked(m_data.current);
@@ -792,6 +804,7 @@ QString HelperAssistant::kindToString(KIND kind)
         case KIND_NET_UNWRAP: return tr("unpack");
         case KIND_NET_RENAME: return tr("clean-up");
         case KIND_NET_DECOMPILE: return tr("source");
+        case KIND_ANNOTATE: return tr("source");
         case KIND_SAVE: return tr("save");
         case KIND_REPORT: return tr("report");
     }
@@ -886,6 +899,25 @@ bool HelperAssistant::runNext(XBinary::PDSTRUCT *pPdStruct)
         }
     }
 
+    // a failed unpack step whose layer a fallback unpacked: say so, so "failed" does not read as "the file is still packed"
+    for (qint32 i = 0; i < m_data.listSteps.count(); i++) {
+        STEP &step = m_data.listSteps[i];
+
+        if ((step.status != STEP_FAILED) || !_isUnpackKind(step.kind) || (step.kind == KIND_REPAIR_UPX) || !m_data.mapLayerDone.value(step.nLayer) ||
+            step.sResult.contains(QChar(0x2192))) {
+            continue;
+        }
+
+        for (qint32 j = i + 1; j < m_data.listSteps.count(); j++) {
+            const STEP &other = m_data.listSteps.at(j);
+
+            if ((other.nLayer == step.nLayer) && _isUnpackKind(other.kind) && (other.kind != KIND_REPAIR_UPX) && (other.status == STEP_DONE)) {
+                step.sResult += QString(" %1 ").arg(QChar(0x2192)) + tr("Not a problem: step %1 (%2) unpacked this layer instead.").arg(j + 1).arg(other.sTitle);
+                break;
+            }
+        }
+    }
+
     return true;
 }
 
@@ -940,6 +972,7 @@ void HelperAssistant::_runStep(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
         case KIND_NET_UNWRAP: _runNetUnwrap(nIndex, pPdStruct); break;  // may re-plan
         case KIND_NET_RENAME: _runNetRename(&m_data.listSteps[nIndex], pPdStruct); break;
         case KIND_NET_DECOMPILE: _runNetDecompile(&m_data.listSteps[nIndex], pPdStruct); break;
+        case KIND_ANNOTATE: _runAnnotate(&m_data.listSteps[nIndex]); break;
         case KIND_SAVE: _runSave(&m_data.listSteps[nIndex]); break;
         case KIND_REPORT: _runReport(&m_data.listSteps[nIndex]); break;
     }
@@ -1215,6 +1248,13 @@ void HelperAssistant::_runCheck(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
         step.listLog.append(tr("The DiE database could not be loaded; the check used the Helper evidence only."));
     }
 
+    if (_isPacked(result)) {
+        // an inner layer's sections (hidden by the outer packer) are leftovers too once it is unpacked
+        for (const HelperEvidence::SECTION &section : result.evidence.listSections) {
+            m_data.stPackerSectionNames.insert(section.sName);
+        }
+    }
+
     if (!_isPacked(result)) {
         step.status = STEP_DONE;
         step.sResult = (result.verdict.nPackingScore < 25)
@@ -1345,7 +1385,7 @@ void HelperAssistant::_runDecode(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
 
     if (_isPacked(state)) {
         pStep->status = STEP_SKIPPED;
-        pStep->sResult = tr("Not done: the file is still packed, so its strings are still compressed.");
+        pStep->sResult = tr("Not done: the file is still packed, so its strings are still compressed or encrypted.");
         return;
     }
 
@@ -1367,6 +1407,7 @@ void HelperAssistant::_runDecode(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
 
         nStrings = strings.listRecords.count();
         m_data.nDecodedStrings = nStrings;
+        m_data.annotate.listStrings = strings.listRecords;
         m_data.listDecoded.append(extra);
     } else {
         pStep->listLog.append(tr("Strings: %1").arg(strings.sError));
@@ -1392,6 +1433,8 @@ void HelperAssistant::_runDecode(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
 
         nHashes = hashes.listHits.count();
         nCallSites = hashes.listCallSites.count();
+        m_data.annotate.listHashes = hashes.listHits;
+        m_data.annotate.listCallSites = hashes.listCallSites;
 
         QStringList listHashed;
 
@@ -1526,7 +1569,7 @@ void HelperAssistant::_runLibraries(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
 
     if (_isPacked(state)) {
         pStep->status = STEP_SKIPPED;
-        pStep->sResult = tr("Not done: the file is still packed, so its code is still compressed.");
+        pStep->sResult = tr("Not done: the file is still packed, so its code is still compressed or encrypted.");
         return;
     }
 
@@ -1540,6 +1583,7 @@ void HelperAssistant::_runLibraries(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
     }
 
     QStringList listLibraries;
+    m_data.annotate.listLibraries = result.listMatches;
 
     if (!result.listLibraries.isEmpty()) {
         HelperReport::EXTRA libraries = {};
@@ -1579,6 +1623,60 @@ void HelperAssistant::_runLibraries(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
             pStep->sResult += QString(" ") + result.sAdvice;
         }
     }
+}
+
+void HelperAssistant::_runAnnotate(STEP *pStep)
+{
+    const STATE &state = m_data.current;
+
+    if (_isPacked(state)) {
+        pStep->status = STEP_SKIPPED;
+        pStep->sResult = tr("Not done: the file is still packed, so names and comments would point into compressed or encrypted data.");
+        return;
+    }
+
+    HelperAnnotate::INPUT input = m_data.annotate;
+    QString sError;
+
+    if (!HelperAnnotate::readHeader(state.sFileName, &input, &sError)) {
+        pStep->status = STEP_FAILED;
+        pStep->sResult = sError;
+        return;
+    }
+
+    // a TLS step stopped the callbacks, but their code is still where the original had it (same layout when it was not packed)
+    if (input.listTlsRVAs.isEmpty() && !_isPacked(m_original) && (m_original.evidence.nImageBase == input.nImageBase)) {
+        for (XADDR nAddress : m_original.evidence.listTLSCallbacks) {
+            if (nAddress > input.nImageBase) {
+                input.listStoppedTlsRVAs.append((quint32)(nAddress - input.nImageBase));
+            }
+        }
+    }
+
+    HelperAnnotate::RESULT result = HelperAnnotate::write(input, m_sWorkFolder, QFileInfo(m_original.sFileName).completeBaseName());
+    pStep->listLog = result.listLog;
+
+    if (!result.bSuccess) {
+        bool bNothing = (result.nLabels + result.nComments) == 0;
+        pStep->status = bNothing ? STEP_SKIPPED : STEP_FAILED;
+        pStep->sResult = result.sError;
+        return;
+    }
+
+    m_data.listAnnotationScripts = {result.sGhidraScript, result.sIdaScript};
+    pStep->status = STEP_DONE;
+    pStep->sOutput = result.sGhidraScript;
+    pStep->sResult = tr("%1 name(s) and %2 comment(s) in %3 and %4. Open the result file in Ghidra or IDA and run the script.")
+                         .arg(result.nLabels)
+                         .arg(result.nComments)
+                         .arg(QFileInfo(result.sGhidraScript).fileName(), QFileInfo(result.sIdaScript).fileName());
+
+    HelperReport::EXTRA extra = {};
+    extra.sTitle = tr("Annotation scripts (names and comments for Ghidra and IDA)");
+    extra.listHeaders = {tr("Script"), tr("How to run it")};
+    extra.listRows.append({QDir::toNativeSeparators(result.sGhidraScript), tr("Ghidra: open the result file, let the analysis finish, then run the script from the Script Manager.")});
+    extra.listRows.append({QDir::toNativeSeparators(result.sIdaScript), tr("IDA 7.4 or newer: open the result file, then File -> Script file.")});
+    m_data.listDecoded.append(extra);
 }
 
 static QString _sizeText(qint64 nSize)
@@ -1869,6 +1967,31 @@ void HelperAssistant::_addRemainingClues()
 
         if (!m_data.listWhatsLeft.contains(sItem)) {
             m_data.listWhatsLeft.append(sItem);
+        }
+    }
+
+    // after unpacking, the packer's own sections stay (their data is not part of the program; the rebuilt imports live in .idata)
+    // only names that were in the packed file already, or that the rebuild gave the rest of a packer block (.udata,
+    // .udata1...): a section of the program's own with an unusual name is not a leftover
+    if (_isPacked(m_original) && (state.sFileName != m_original.sFileName)) {
+        QSet<QString> stPackedNames = m_data.stPackerSectionNames;  // inner layers'
+
+        for (const HelperEvidence::SECTION &section : m_original.evidence.listSections) {
+            stPackedNames.insert(section.sName);
+        }
+
+        QStringList listLeftovers;
+
+        for (const HelperEvidence::SECTION &section : state.evidence.listSections) {
+            if (section.bIsUnusualName && (stPackedNames.contains(section.sName) || section.sName.startsWith(".udata")) && !listLeftovers.contains(section.sName)) {
+                listLeftovers.append(section.sName);
+            }
+        }
+
+        if (!listLeftovers.isEmpty()) {
+            m_data.listWhatsLeft.append(tr("Sections left over from the packer are still in the file (%1). The unpacked program does not use them; they "
+                                           "only make the file look unusual to tools.")
+                                            .arg(listLeftovers.join(", ")));
         }
     }
 
