@@ -1,6 +1,8 @@
 // DiE Helper (fork addition): .NET metadata read and written back. Adapted from vmpeel's layers/dotnet.py (MIT by permission of its author).
 #include "helpernetmeta.h"
 
+#include "helperpeimage.h"
+
 #include <QFile>
 #include <QtEndian>
 
@@ -452,6 +454,50 @@ quint32 HelperNetMeta::addString(const QString &sString)
     return nResult;
 }
 
+quint32 HelperNetMeta::addUserString(const QString &sString)
+{
+    if (m_nUs < 0) {
+        m_nUs = m_listStreams.count();
+        m_listStreams.append(qMakePair(QString("#US"), QByteArray(1, '\0')));
+    }
+
+    QByteArray baText((const char *)sString.utf16(), sString.size() * 2);
+    // the final byte (II.24.2.4): 1 when a character has a high byte, or a low byte in 01-08, 0E-1F, 27, 2D, 7F
+    bool bSpecial = false;
+
+    for (qint32 i = 0; i < sString.size(); i++) {
+        ushort nChar = sString.at(i).unicode();
+        bSpecial |= (nChar > 0xFF) || ((nChar >= 0x01) && (nChar <= 0x08)) || ((nChar >= 0x0E) && (nChar <= 0x1F)) || (nChar == 0x27) || (nChar == 0x2D) ||
+                    (nChar == 0x7F);
+    }
+
+    QByteArray &baUs = m_listStreams[m_nUs].second;
+    quint32 nResult = (quint32)baUs.size();
+
+    // ldstr's operand is 0x70000000 | offset: the heap cannot grow past 24 bits (0 = no room; offset 0 is never a string)
+    if (nResult + 5 + (quint32)baText.size() >= 0x1000000) {
+        return 0;
+    }
+    quint32 nLength = (quint32)baText.size() + 1;
+
+    if (nLength < 0x80) {
+        baUs.append((char)nLength);
+    } else if (nLength < 0x4000) {
+        baUs.append((char)(0x80 | (nLength >> 8)));
+        baUs.append((char)(nLength & 0xFF));
+    } else {
+        baUs.append((char)(0xC0 | (nLength >> 24)));
+        baUs.append((char)((nLength >> 16) & 0xFF));
+        baUs.append((char)((nLength >> 8) & 0xFF));
+        baUs.append((char)(nLength & 0xFF));
+    }
+
+    baUs.append(baText);
+    baUs.append(bSpecial ? '\1' : '\0');
+
+    return nResult;
+}
+
 QByteArray HelperNetMeta::blob(quint32 nIndex) const
 {
     const QByteArray &baBlob = (m_nBlob >= 0) ? m_listStreams.at(m_nBlob).second : m_baEmpty;
@@ -658,20 +704,6 @@ static quint16 _u16(const QByteArray &baData, qint64 nOffset)
     return qFromLittleEndian<quint16>(baData.constData() + nOffset);
 }
 
-static void _put32(QByteArray *pbaData, qint64 nOffset, quint32 nValue)
-{
-    if ((nOffset >= 0) && (nOffset + 4 <= pbaData->size())) {
-        qToLittleEndian<quint32>(nValue, pbaData->data() + nOffset);
-    }
-}
-
-static void _put16(QByteArray *pbaData, qint64 nOffset, quint16 nValue)
-{
-    if ((nOffset >= 0) && (nOffset + 2 <= pbaData->size())) {
-        qToLittleEndian<quint16>(nValue, pbaData->data() + nOffset);
-    }
-}
-
 bool HelperNetAssembly::load(const QString &sFileName, QString *psError, qint64 nMaxSize)
 {
     QFile file(sFileName);
@@ -796,6 +828,11 @@ qint64 HelperNetAssembly::rvaToOffset(quint32 nRVA) const
     return -1;
 }
 
+qint64 HelperNetAssembly::methodBodyOffset(quint32 nRVA) const
+{
+    return nRVA ? rvaToOffset(nRVA) : -1;
+}
+
 bool HelperNetAssembly::isIlOnly() const
 {
     return m_nCorFlags & 0x1;
@@ -870,131 +907,31 @@ QByteArray HelperNetAssembly::resourceData(const RESOURCE &resource, qint64 nMax
     return m_baFile.mid((qint32)resource.nOffset, (qint32)resource.nSize);
 }
 
-QByteArray HelperNetAssembly::withMetadata(const QByteArray &baMetadata, QString *psError) const
+QByteArray HelperNetAssembly::withMetadata(const QByteArray &baMetadata, QString *psError, const QByteArray *pbaFile) const
 {
-    // add_section(): one more section with the payload, or the last section grows when there is no room for a header
-    QByteArray baImage = m_baFile;
-    qint64 nNt = m_nNtOffset;
-    quint16 nSections = _u16(baImage, nNt + 6);
-    quint16 nOptionalSize = _u16(baImage, nNt + 20);
-    qint64 nOptional = nNt + 24;
-    quint32 nSectionAlign = _u32(baImage, nOptional + 32);
-    quint32 nFileAlign = _u32(baImage, nOptional + 36);
-    quint32 nHeadersSize = _u32(baImage, nOptional + 60);
-    qint64 nSectionTable = nOptional + nOptionalSize;
+    // the metadata goes into a section of its own; the CLR header points at it
+    HelperPeImage image;
 
-    if ((nSections == 0) || (nSectionAlign == 0) || (nFileAlign == 0) || (m_listSections.count() != nSections)) {
-        *psError = QString("Unusual section table; the metadata cannot be written");
+    if (!image.load(pbaFile ? *pbaFile : m_baFile, psError)) {
         return QByteArray();
     }
 
-    auto alignUp = [](quint64 nValue, quint64 nAlign) -> quint64 { return (nValue + nAlign - 1) / nAlign * nAlign; };
+    qint64 nCor = image.rvaToOffset(m_nCorRVA);
+    quint32 nRVA = image.appendSection(QByteArray(".dhmeta"), baMetadata, 0x40000040, psError);  // initialized data, readable
 
-    quint32 nFirstRaw = 0xFFFFFFFF;
-    qint32 nLast = 0;
-    quint64 nRawEnd = 0;
-    quint64 nLastEnd = 0;
-
-    for (qint32 i = 0; i < m_listSections.count(); i++) {
-        const SECTION &section = m_listSections.at(i);
-
-        if (section.nRawOffset) {
-            nFirstRaw = qMin(nFirstRaw, section.nRawOffset);
-        }
-
-        if (section.nRVA > m_listSections.at(nLast).nRVA) {
-            nLast = i;
-        }
-
-        nRawEnd = qMax<quint64>(nRawEnd, (quint64)section.nRawOffset + section.nRawSize);
-        nLastEnd = qMax<quint64>(nLastEnd, (quint64)section.nRVA + qMax(section.nVirtualSize, section.nRawSize));
+    if (nCor < 0) {
+        *psError = QString("The CLR header is outside the file");
+        return QByteArray();
     }
 
-    if (nRawEnd > (quint64)baImage.size()) {
-        nRawEnd = baImage.size();
+    if (!nRVA) {
+        return QByteArray();
     }
 
-    // the overlay (data after the sections: signatures, appended archives) goes after the new data
-    QByteArray baOverlay = baImage.mid((qint32)nRawEnd);
-    baImage.truncate((qint32)nRawEnd);
+    // a strong name no longer matches, so its flag goes (.NET Framework would refuse the assembly otherwise)
+    image.put32(nCor + 8, nRVA);
+    image.put32(nCor + 12, (quint32)baMetadata.size());
+    image.put32(nCor + 16, image.u32(nCor + 16) & ~0x8u);
 
-    quint64 nPayloadRVA = 0;
-    quint64 nEnd = 0;
-    qint64 nNewHeaderEnd = nSectionTable + 40 * (nSections + 1);
-
-    if (nNewHeaderEnd <= (qint64)nFirstRaw) {
-        if (nNewHeaderEnd > (qint64)nHeadersSize) {
-            _put32(&baImage, nOptional + 60, (quint32)qMin<quint64>(alignUp(nNewHeaderEnd, nFileAlign), nFirstRaw));
-        }
-
-        nPayloadRVA = alignUp(nLastEnd, nSectionAlign);
-        quint64 nRaw = alignUp(baImage.size(), nFileAlign);
-        baImage.append(QByteArray((qint32)(nRaw - baImage.size()), '\0'));
-        quint64 nRawSize = alignUp(baMetadata.size(), nFileAlign);
-        baImage.append(baMetadata);
-        baImage.append(QByteArray((qint32)(nRawSize - baMetadata.size()), '\0'));
-
-        qint64 nHeader = nSectionTable + 40 * nSections;
-        const QByteArray baName(".dhmeta\0", 8);
-
-        for (qint32 i = 0; i < 8; i++) {
-            baImage[(qint32)nHeader + i] = baName.at(i);
-        }
-
-        _put32(&baImage, nHeader + 8, (quint32)baMetadata.size());
-        _put32(&baImage, nHeader + 12, (quint32)nPayloadRVA);
-        _put32(&baImage, nHeader + 16, (quint32)nRawSize);
-        _put32(&baImage, nHeader + 20, (quint32)nRaw);
-        _put32(&baImage, nHeader + 24, 0);
-        _put32(&baImage, nHeader + 28, 0);
-        _put16(&baImage, nHeader + 32, 0);
-        _put16(&baImage, nHeader + 34, 0);
-        _put32(&baImage, nHeader + 36, 0x40000040);  // initialized data, readable
-        _put16(&baImage, nNt + 6, (quint16)(nSections + 1));
-        nEnd = nPayloadRVA + baMetadata.size();
-    } else {
-        // no room for one more section header: the last section grows (its data first, then the payload)
-        const SECTION &section = m_listSections.at(nLast);
-
-        if ((quint64)section.nRawOffset + section.nRawSize != nRawEnd) {
-            *psError = QString("No room for a section header, and the last section is not last in the file");
-            return QByteArray();
-        }
-
-        quint64 nOffset = alignUp(qMax(section.nVirtualSize, section.nRawSize), 16);
-        nPayloadRVA = section.nRVA + nOffset;
-        baImage.append(QByteArray((qint32)(section.nRawOffset + nOffset - baImage.size()), '\0'));
-        baImage.append(baMetadata);
-        quint64 nNewRawSize = alignUp(nOffset + baMetadata.size(), nFileAlign);
-        baImage.append(QByteArray((qint32)(section.nRawOffset + nNewRawSize - baImage.size()), '\0'));
-
-        qint64 nHeader = nSectionTable + 40 * nLast;
-        quint32 nCharacteristics = _u32(baImage, nHeader + 36);
-        _put32(&baImage, nHeader + 8, (quint32)(nOffset + baMetadata.size()));
-        _put32(&baImage, nHeader + 16, (quint32)nNewRawSize);
-        _put32(&baImage, nHeader + 36, (nCharacteristics | 0x40000040) & ~0x02000000);  // readable, not discardable
-        nEnd = nPayloadRVA + baMetadata.size();
-    }
-
-    _put32(&baImage, nOptional + 56, (quint32)alignUp(nEnd, nSectionAlign));  // SizeOfImage
-    _put32(&baImage, nOptional + 64, 0);                                     // the checksum no longer holds
-
-    quint16 nMagic = _u16(baImage, nOptional);
-    qint64 nDirectories = nOptional + ((nMagic == 0x20B) ? 112 : 96);
-
-    if (_u32(baImage, nDirectories + 8 * 4 + 4)) {
-        // the certificate no longer matches: it goes, with the overlay it lives in
-        _put32(&baImage, nDirectories + 8 * 4, 0);
-        _put32(&baImage, nDirectories + 8 * 4 + 4, 0);
-        baOverlay.clear();
-    }
-
-    // the CLR header points at the new metadata; a strong name no longer matches, so its flag goes (.NET Framework would
-    // refuse the assembly otherwise)
-    qint64 nCor = rvaToOffset(m_nCorRVA);
-    _put32(&baImage, nCor + 8, (quint32)nPayloadRVA);
-    _put32(&baImage, nCor + 12, (quint32)baMetadata.size());
-    _put32(&baImage, nCor + 16, _u32(baImage, nCor + 16) & ~0x8u);
-
-    return baImage + baOverlay;
+    return image.data();
 }
