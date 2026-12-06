@@ -77,6 +77,7 @@ public:
 
     QString string(quint32 nIndex) const;
     quint32 addString(const QString &sString);
+    quint32 addUserString(const QString &sString);  // a #US entry; ldstr's operand is 0x70000000 | the result; 0 = heap full
     QByteArray blob(quint32 nIndex) const;
     QList<QPair<quint32, QString>> userStrings() const;
     // stream names in file order; duplicates (ConfuserEx's invalid metadata) appear more than once
@@ -156,7 +157,9 @@ public:
     bool isStrongNameSigned() const;
 
     // the file with its metadata replaced (in a new section ".dhmeta"); empty + error on failure
-    QByteArray withMetadata(const QByteArray &baMetadata, QString *psError) const;
+    // pbaFile: the file's bytes after IL patches (same layout); default: the file as loaded
+    QByteArray withMetadata(const QByteArray &baMetadata, QString *psError, const QByteArray *pbaFile = nullptr) const;
+    qint64 methodBodyOffset(quint32 nRVA) const;  // file offset of a method header, -1 if none
 
 private:
     QByteArray m_baFile;

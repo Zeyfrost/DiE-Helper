@@ -204,6 +204,7 @@ They are for scanning only.
 | Strings / API hashes / .NET view | `helperstrings.*`, `helperapihash.*`, `helpernetinfo.*` |
 | Library-function signatures (Sextant format, pack download) / Visual C++ runtime signatures from the local Visual Studio | `helperlibsigs.*` / `helpermsvcsigs.*` |
 | .NET metadata writer / extract, rename, decompile (adapted from vmpeel) | `helpernetmeta.*` / `helpernetclean.*` |
+| PE image in memory for the writers | `helperpeimage.*` |
 | Report / signature maker / batch scan | `helperreport.*`, `helpersignaturemaker.*`, `helperbatch.*` |
 | Hints loader / Options page / settings | `src/gui/helper/helperhints.*`, `helperoptionswidget.*`, `helpersettings.*` |
 | Build list + install rules | `src/gui/helper/helper.cmake` |
