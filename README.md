@@ -7,6 +7,7 @@ What it adds to DiE:
 - **An Unpack Assistant**: from DiE's detections it plans the steps back to the original program (unpack with fallbacks, re-check for further layers, clean up, decode, report) and runs them in one click or one step at a time. When static methods are not enough, it writes a manual guide with the file's real addresses.
 - **Static unpacking**: DiE's built-in unpackers, a UPX header repair, an OEP finder, and a generic decompressor that rebuilds a PE. It restores UPX 5 files including relocations and imports.
 - **Deobfuscation views**: recovered strings, API-hash resolution, and a .NET view for obfuscated names.
+- **.NET back to C#**: extracts what a .NET program carries (single-file bundles, Costura.Fody libraries, assemblies hidden in resources), writes a copy with readable names in place of scrambled ones, and decompiles it to a C# project with ILSpy's `ilspycmd` (metadata writer and renamer adapted from [vmpeel](https://github.com/EGKrb/vmpeel)).
 - **Library functions**: recognises the library code inside a program (Visual C++ runtime, zlib, OpenSSL, MinGW runtimes...) by signatures and names it, so the program's own code stands out (signature format and matching ported from [Sextant](https://github.com/EGKrb/sextant)).
 - **Tools**: PE edits on copies, HTML/Markdown/JSON reports, a custom-signature maker, batch scanning, and optional external tools (upx, de4dot).
 
@@ -86,6 +87,13 @@ unobfuscated EXE/DLL. For a clean file the plan says so and the main button stay
   breaks), *Remove TLS directory* (more likely to break), or *Leave as is*.
 - **Decode** (option): hidden strings, API hashes and recognised library functions go into the report; the file is
   not changed. Clean-looking native files get these steps too ("Look deeper"): the quick checks cannot see them.
+- **.NET programs** get their own plan: **extract the files the program carries** (a single-file bundle's
+  application and libraries, Costura.Fody's compressed libraries, assemblies inside resources), **give the scrambled
+  names readable ones** (a copy where `lIlIl` / invisible / one-letter names become `Class1`, `Method4`,
+  `Property2`...; overrides, interface members and references stay matched; marked *may break* because reflection
+  by name can), list the obfuscator and packer markers, and **decompile to C#** (option, with `ilspycmd`; the
+  project lands in `<name>.src`). A single-file bundle is extracted first, then the application inside gets the
+  .NET plan. Packed or protected .NET files also get a manual guide.
 - **Run it**: the main button (**Unpack & clean**) runs everything; **Next step** runs one step so you can look at
   what it did; **Start over** plans again. When the run ends, Details shows a summary: before/after, the result
   file, the report, what is left and the manual guide.
@@ -105,7 +113,7 @@ sections and the same imports as the original program.
 ### Tools menus: static unpacking and deobfuscation (in the Packing tab)
 All analysis is static: no sample is ever run. Every tool reads the original and writes a new copy.
 The tools are grouped in four menus: **Unpack** (built-in unpack, Repair UPX, Decompress & rebuild, Find OEP, upx -d),
-**Decode** (Strings, API hashes, .NET view, de4dot), **Repair PE** (PE edits on a copy) and **Export** (report,
+**Decode** (Strings, API hashes, .NET view, library functions, .NET extract / readable names / decompile to C#, de4dot), **Repair PE** (PE edits on a copy) and **Export** (report,
 signature, extraction, batch scan). Each entry says what it does; entries that do not apply to the file are greyed out.
 By default a *Save as* dialog asks where; **Options -> Helper -> Auto folder** writes results there without asking.
 Results open in **Details**: tables with clickable *Location* cells, or a file result with **Open in DiE**,
@@ -120,10 +128,11 @@ Results open in **Details**: tables with clickable *Location* cells, or a file r
 | **Strings** | Stack strings, XOR/ADD/ROL/rolling-XOR brute force, .NET user strings. |
 | **API hashes** | ror13 / ror13+module / crc32 / djb2 / fnv1a / sdbm constants resolved against export names read from System32 DLLs. Also GetProcAddress/LoadLibrary call sites with their (stack-string) arguments. |
 | **.NET** | Obfuscated type/method names with readable aliases, obfuscator markers (ConfuserEx, Dotfuscator, SmartAssembly, Babel, Agile.NET, .NET Reactor, ...), encrypted/high-entropy method bodies, user strings. |
+| **.NET: extract / readable names / decompile to C#** | *Extract carried files*: single-file bundle entries (compressed ones inflated), Costura.Fody files, resources (PE files to `assemblies\`). *Readable names*: a copy with every scrambled name replaced; the new metadata goes into a section of its own and the copy is read back before it is saved. *Decompile to C#*: a C# project written by `ilspycmd` (install with `dotnet tool install -g ilspycmd`; found automatically or set in Options -> Helper). Tested: the decompiled C# of a renamed copy with interfaces, overrides, generics, properties and events compiles with no error. |
 | **Repair PE** | Set entry point (pre-filled with the best OEP), rebuild imports (static), restore section flags (drop RWX), rename section, remove TLS callbacks, strip overlay, fix checksum. (The Assistant also has a gentler TLS option that only stops the callbacks.) |
 | **Export** | Report (HTML/Markdown/JSON), **custom signature** (EP pattern with wildcards -> `db_custom/PE/<type>_<name>.2.sg`), extract embedded files (DiE's extractor), save overlay / a section, **batch scan** a folder (table + CSV). |
 | **Library functions** | Names the library code inside the file (Decode menu): the Visual C++ runtime (signatures made once from your local Visual Studio / Build Tools, never shipped) and MinGW / Clang / GCC builds of zlib, OpenSSL, SQLite, curl, libxml2, zstd, xz, bzip2, Brotli, PCRE2... (Sextant's signature pack, about 50 MB, downloaded on request in **Options -> Helper**). Results: a table of addresses and names, and the libraries with their function counts. Measured against linker maps and symbol tables: about 70% of the Visual C++ runtime's functions named, **no wrong name** on any test program. |
-| **External tools** | Optional, set in Options -> Helper: `upx -d` and a custom command line (`%in%` / `%out%`) appear under Unpack, `de4dot` under Decode. They only ever see a copy. |
+| **External tools** | Optional, set in Options -> Helper: `upx -d` and a custom command line (`%in%` / `%out%`) appear under Unpack, `de4dot` under Decode. They only ever see a copy. `ilspycmd` (for *Decompile to C#*) only reads the file. |
 
 Known limits:
 - DiE's built-in UPX unpacker does not handle UPX 5.x output. **Decompress -> Rebuild PE** does, statically, using what UPX stores in its own stream:
@@ -135,8 +144,7 @@ Known limits:
   Tested on MSVC x86/x64 EXEs and DLLs packed with UPX 5.30: `.text`, `.data` and `.pdata` are byte-identical to the original, the imports are the same set, and DiE reports the compiler with no packer. Only the old import-table bytes in `.rdata` differ, because the table now lives in `.idata`. **Tools -> upx -d** remains an alternative.
 - Rebuilt files are meant for static analysis. Imports are reconstructed only when the loader data is recognisable.
 - After a generic (non-UPX) rebuild, the packer's own sections stay in the file (their compressed data is cleared), so DiE's heuristic may still call the result "possibly packed".
-- The Assistant does not unpack .NET packers yet (planned: Costura/Fody, hidden assemblies, MPRESS .NET); for .NET it writes a manual guide.
-- .NET deobfuscation is read-only, since DiE has no metadata writer. Use the optional de4dot button to actually rename and clean.
+- .NET: encrypted strings, control-flow flattening, encrypted method bodies (anti-tamper) and MPRESS .NET are not undone yet; the Assistant names them and writes a manual guide. Renamed copies are meant for reading: programs that look up their own members by name may not run.
 - **Future:** emulated unpacking with the unicorn engine (run only the stub in a CPU emulator until the OEP, then dump). It is not built because it adds a dependency.
 
 ### Hints file
@@ -174,7 +182,9 @@ The official DB lives in the submodule `dep/Detect-It-Easy` (`db/`). The Helper 
 
 Test samples: `_samples\build_samples.cmd` builds hello-world EXEs/DLLs (x86/x64), a .NET sample, an anti-debug/TLS
 sample, a .NET sample with obfuscated names, UPX-packed copies, renamed/scrambled UPX, a fake "unknown packer" and
-UPX on top of the LZMA blob packer (`make_blobpacker.py` makes the blob packers).
+UPX on top of the LZMA blob packer (`make_blobpacker.py` makes the blob packers). `_samples\build_net_samples.cmd`
+(needs the .NET SDK) builds .NET single-file bundles, a Costura.Fody program, an assembly hidden in a resource and a
+program with scrambled names in interfaces, generics, properties and events.
 They are for scanning only.
 
 ### Where the code is
@@ -193,6 +203,7 @@ They are for scanning only.
 | OEP finder / decompressor / PE rebuild | `helperoepfinder.*`, `helperdecompressor.*`, `helperrebuild.*` |
 | Strings / API hashes / .NET view | `helperstrings.*`, `helperapihash.*`, `helpernetinfo.*` |
 | Library-function signatures (Sextant format, pack download) / Visual C++ runtime signatures from the local Visual Studio | `helperlibsigs.*` / `helpermsvcsigs.*` |
+| .NET metadata writer / extract, rename, decompile (adapted from vmpeel) | `helpernetmeta.*` / `helpernetclean.*` |
 | Report / signature maker / batch scan | `helperreport.*`, `helpersignaturemaker.*`, `helperbatch.*` |
 | Hints loader / Options page / settings | `src/gui/helper/helperhints.*`, `helperoptionswidget.*`, `helpersettings.*` |
 | Build list + install rules | `src/gui/helper/helper.cmake` |

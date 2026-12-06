@@ -17,6 +17,7 @@ static QString _toolKey(HelperSettings::TOOL tool)
     switch (tool) {
         case HelperSettings::TOOL_UPX: return QString("Tools/Upx");
         case HelperSettings::TOOL_DE4DOT: return QString("Tools/De4dot");
+        case HelperSettings::TOOL_ILSPYCMD: return QString("Tools/IlSpyCmd");
         default: return QString("Tools/Custom");
     }
 }

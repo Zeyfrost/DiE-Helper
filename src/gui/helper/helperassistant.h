@@ -15,6 +15,7 @@
 #include "helperdecompressor.h"
 #include "helperevidence.h"
 #include "helperhints.h"
+#include "helpernetclean.h"
 #include "helperreport.h"
 #include "helperunpacker.h"
 #include "helperupx.h"
@@ -44,6 +45,9 @@ public:
         KIND_DECODE,              // strings + API hashes, for the report only
         KIND_NET_NAMES,           // .NET: scrambled names with readable stand-ins, markers, user strings (report only)
         KIND_LIBRARIES,           // known library functions (signatures), for the report only
+        KIND_NET_UNWRAP,          // .NET: extract a single-file bundle, Costura files, assemblies inside resources
+        KIND_NET_RENAME,          // .NET: a copy with readable names in place of the scrambled ones
+        KIND_NET_DECOMPILE,       // .NET: a C# project written by ilspycmd (the file is not changed)
         KIND_SAVE,                // the final file
         KIND_REPORT
     };
@@ -87,6 +91,7 @@ public:
         HelperVerdict::RESULT verdict;
         HelperUnpacker::INFO unpacker;
         HelperUpx::PACKINFO upx;
+        HelperNetClean::PROBE net;   // .NET assemblies and single-file bundles only
         bool bDatabaseLoaded;
     };
 
@@ -117,6 +122,7 @@ public:
     QString getOriginalFileName() const;
     QString getFinalFileName() const;  // empty until the final file is saved
     QString getReportFileName() const;
+    QString getSourceFolder() const;   // the C# project of the decompile step, empty if none
     bool isStillPacked() const;        // the last result still looks packed
     const STATE &getOriginalState() const;
     const STATE &getCurrentState() const;
@@ -139,11 +145,15 @@ private:
         QStringList listHashedApis;    // functions the code finds by hash (not in the import table)
         QString sFinalFileName;
         QString sReportFileName;
+        QString sNetFilesFolder;       // files the .NET unwrap step extracted (references for the decompiler)
+        QString sSourceFolder;         // the C# project the decompile step wrote
         qint32 nFileCounter;
     };
 
     QList<STEP> _planLayer(const STATE &state, qint32 nLayer) const;
     QList<STEP> _planCleanup(const STATE &state, bool bAfterUnpack) const;
+    QList<STEP> _planNet(const STATE &state, bool bFromBundle) const;
+    QString _netHeadline(const STATE &state, bool bFromBundle) const;
     STEP _makeStep(KIND kind, qint32 nLayer, const QString &sWhy, bool bFallback = false) const;
     void _updateCleanupTitles();
     STATE _analyze(const QString &sFileName, XBinary::PDSTRUCT *pPdStruct) const;
@@ -156,6 +166,10 @@ private:
     void _runDecode(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
     void _runNetNames(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
     void _runLibraries(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
+    void _runNetUnwrap(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct);  // may re-plan the steps after it
+    void _runNetRename(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
+    void _runNetDecompile(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
+    static HelperNetClean::PROBE _probeNet(const QString &sFileName, const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords);
     static bool _isNetObfuscated(const STATE &state);
     void _runSave(STEP *pStep);
     void _runReport(STEP *pStep);

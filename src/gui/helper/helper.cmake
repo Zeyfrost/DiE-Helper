@@ -34,6 +34,10 @@ set(HELPER_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/helperapihash.h
     ${CMAKE_CURRENT_LIST_DIR}/helpernetinfo.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helpernetinfo.h
+    ${CMAKE_CURRENT_LIST_DIR}/helpernetmeta.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helpernetmeta.h
+    ${CMAKE_CURRENT_LIST_DIR}/helpernetclean.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helpernetclean.h
     ${CMAKE_CURRENT_LIST_DIR}/helperdecompressor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperdecompressor.h
     ${CMAKE_CURRENT_LIST_DIR}/helperrebuild.cpp

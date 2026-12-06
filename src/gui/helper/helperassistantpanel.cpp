@@ -61,8 +61,8 @@ HelperAssistantPanel::HelperAssistantPanel(QWidget *pParent) : QWidget(pParent)
     m_pComboBoxTls->addItem(tr("Leave as is"), (int)HelperAssistant::TLS_LEAVE);
     m_pComboBoxTls->setToolTip(tr("TLS callbacks run before the entry point; malware hides anti-debug checks there.\n"
                                   "Neutralize: the callbacks stop, TLS data is kept.\nRemove: the whole TLS directory goes (programs that use thread-local variables may crash)."));
-    m_pCheckBoxDecode = new QCheckBox(tr("Decode strings, API hashes, library functions"), this);
-    m_pCheckBoxDecode->setToolTip(tr("Recovered strings, API names and recognised library functions go into the report; the file is not changed"));
+    m_pCheckBoxDecode = new QCheckBox(tr("Decode strings, API hashes, library functions, C# source (.NET)"), this);
+    m_pCheckBoxDecode->setToolTip(tr("Recovered strings, API names and recognised library functions go into the report; .NET programs are decompiled to a C# project with ilspycmd. The file is not changed"));
     m_pCheckBoxDecode->setChecked(true);
 
     QHBoxLayout *pLayoutOptions = new QHBoxLayout;
@@ -208,6 +208,7 @@ bool HelperAssistantPanel::planChangesFile() const
             case HelperAssistant::KIND_DECODE:
             case HelperAssistant::KIND_NET_NAMES:
             case HelperAssistant::KIND_LIBRARIES:
+            case HelperAssistant::KIND_NET_DECOMPILE:
             case HelperAssistant::KIND_MANUAL_GUIDE:
             case HelperAssistant::KIND_REPORT:
             case HelperAssistant::KIND_CHECK: break;
@@ -525,6 +526,10 @@ QString HelperAssistantPanel::_getSummaryHtml() const
                                                                                 "\"What is left\" says what still needs doing."));
     }
 
+    if (!m_assistant.getSourceFolder().isEmpty()) {
+        sHtml += QString("<p><b>%1</b> %2</p>").arg(tr("C# source:"), HelperDetailsView::linkTo("file", m_assistant.getSourceFolder(), QDir::toNativeSeparators(m_assistant.getSourceFolder())));
+    }
+
     if (!m_assistant.getReportFileName().isEmpty()) {
         sHtml += QString("<p><b>%1</b> %2</p>").arg(tr("Report:"), HelperDetailsView::linkTo("file", m_assistant.getReportFileName(), QFileInfo(m_assistant.getReportFileName()).fileName()));
     }
@@ -594,7 +599,10 @@ QString HelperAssistantPanel::_getStepHtml(const HelperAssistant::STEP &step) co
 
     sHtml += QString("<p><b>%1</b> %2</p>").arg(tr("Status:"), sStatus.toHtmlEscaped());
 
-    if (!step.sOutput.isEmpty()) {
+    if (!step.sOutput.isEmpty() && QFileInfo(step.sOutput).isDir()) {
+        sHtml += QString("<p><b>%1</b> %2 &nbsp; %3</p>")
+                     .arg(tr("Folder written:"), QDir::toNativeSeparators(step.sOutput).toHtmlEscaped(), HelperDetailsView::linkTo("file", step.sOutput, tr("Open folder")));
+    } else if (!step.sOutput.isEmpty()) {
         sHtml += QString("<p><b>%1</b> %2 &nbsp; %3 &middot; %4</p>")
                      .arg(tr("File written:"), QDir::toNativeSeparators(step.sOutput).toHtmlEscaped(), HelperDetailsView::linkTo("open", step.sOutput, tr("Open in DiE")),
                           HelperDetailsView::linkTo("folder", step.sOutput, tr("Show folder")));

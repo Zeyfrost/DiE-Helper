@@ -171,6 +171,16 @@ static qint32 _classifyNetName(const QString &sName)
     return 1;
 }
 
+qint32 HelperNetInfo::classifyName(const QString &sName)
+{
+    return _classifyNetName(sName);
+}
+
+QString HelperNetInfo::escapeName(const QString &sName)
+{
+    return _escapeName(sName);
+}
+
 static double _entropy(const QByteArray &baData)
 {
     qint64 nSize = baData.size();

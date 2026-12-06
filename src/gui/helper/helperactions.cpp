@@ -30,6 +30,7 @@
 #include "helperlibsigs.h"
 #include "helperprogress.h"
 #include "helperdecompressor.h"
+#include "helpernetclean.h"
 #include "helpernetinfo.h"
 #include "helperoepfinder.h"
 #include "helperpesurgery.h"
@@ -180,6 +181,9 @@ HelperActions::HelperActions(QWidget *pParent) : QObject(pParent)
     m_pActionApiHashes = nullptr;
     m_pActionNet = nullptr;
     m_pActionLibraries = nullptr;
+    m_pActionNetRename = nullptr;
+    m_pActionNetUnwrap = nullptr;
+    m_pActionNetDecompile = nullptr;
 }
 
 QAction *HelperActions::_addAction(QMenu *pMenu, const QString &sName, const QString &sDescription, const char *pszSlot)
@@ -228,11 +232,15 @@ QWidget *HelperActions::createToolBar(QWidget *pParent)
     m_pActionDecompress = _addAction(m_pMenuUnpack, tr("Decompress && rebuild"), tr("decode the compressed data, build a new EXE/DLL"), SLOT(onDecompress()));
     m_pActionOep = _addAction(m_pMenuUnpack, tr("Find OEP"), tr("where the original program starts, found statically"), SLOT(onFindOep()));
 
-    m_pMenuDecode = addMenuButton(tr("Decode"), tr("Make hidden things readable: strings, API hashes, .NET names"));
+    m_pMenuDecode = addMenuButton(tr("Decode"), tr("Make hidden things readable: strings, API hashes, library code, .NET names and C# source"));
     m_pActionStrings = _addAction(m_pMenuDecode, tr("Strings"), tr("recover scrambled text (stack strings, XOR/ADD/ROL)"), SLOT(onStrings()));
     m_pActionApiHashes = _addAction(m_pMenuDecode, tr("API hashes"), tr("turn hash numbers back into Windows function names"), SLOT(onApiHashes()));
     m_pActionNet = _addAction(m_pMenuDecode, tr(".NET view"), tr("obfuscated names, obfuscator markers, encrypted methods"), SLOT(onNetInfo()));
     m_pActionLibraries = _addAction(m_pMenuDecode, tr("Library functions"), tr("recognise known library code (zlib, C runtime...) by signatures"), SLOT(onLibraries()));
+    m_pMenuDecode->addSeparator();
+    m_pActionNetUnwrap = _addAction(m_pMenuDecode, tr(".NET: extract carried files"), tr("single-file bundle, Costura, assemblies in resources"), SLOT(onNetUnwrap()));
+    m_pActionNetRename = _addAction(m_pMenuDecode, tr(".NET: readable names"), tr("a copy with the scrambled names replaced (may break)"), SLOT(onNetRename()));
+    m_pActionNetDecompile = _addAction(m_pMenuDecode, tr(".NET: decompile to C#"), tr("a C# project, written by ILSpy's ilspycmd"), SLOT(onNetDecompile()));
 
     m_pMenuRepair = addMenuButton(tr("Repair PE"), tr("Small fixes, always written to a NEW copy"));
     _addAction(m_pMenuRepair, tr("Set entry point..."), tr("pre-filled with the best OEP"), SLOT(onSetEntryPoint()));
@@ -324,6 +332,9 @@ void HelperActions::_updateButtons()
     m_pActionApiHashes->setEnabled(bPE && !m_evidence.bIsNET);
     m_pActionNet->setEnabled(bPE && m_evidence.bIsNET);
     m_pActionLibraries->setEnabled(bPE && !m_evidence.bIsNET);
+    m_pActionNetUnwrap->setEnabled(bPE && (m_evidence.bIsNET || _isNetBundle()));
+    m_pActionNetRename->setEnabled(bPE && m_evidence.bIsNET);
+    m_pActionNetDecompile->setEnabled(bPE && m_evidence.bIsNET);
 
     for (QToolButton *pButton : m_listMenuButtons) {
         pButton->setEnabled(!m_sFileName.isEmpty());
@@ -950,8 +961,191 @@ void HelperActions::onLibraries()
 // ---------------------------------------------------------------------------------------------------------------
 // PE surgery (copies)
 
-void HelperActions::onSetEntryPoint()
+// ---------------------------------------------------------------------------------------------------------------
+// .NET: unwrap, rename, decompile
+
+bool HelperActions::_isNetBundle() const
 {
+    for (const XScanEngine::SCANSTRUCT &record : m_listRecords) {
+        if (record.sName.contains("single-file bundle", Qt::CaseInsensitive)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+QString HelperActions::_getOutputFolder(const QString &sSuffix)
+{
+    QFileInfo fileInfo(m_sFileName);
+    QString sParent = HelperSettings::getOutputFolder();
+
+    if (sParent.isEmpty()) {
+        sParent = QFileDialog::getExistingDirectory(m_pParentWidget, tr("Where should the new folder go?"), fileInfo.absolutePath());
+
+        if (sParent.isEmpty()) {
+            return QString();
+        }
+    }
+
+    QString sResult = QDir(sParent).filePath(QString("%1.%2").arg(fileInfo.completeBaseName(), sSuffix));
+
+    for (qint32 i = 2; QFileInfo::exists(sResult) && (i < 1000); i++) {
+        sResult = QDir(sParent).filePath(QString("%1.%2_%3").arg(fileInfo.completeBaseName(), sSuffix).arg(i));
+    }
+
+    return sResult;
+}
+
+void HelperActions::_finishFolderAction(const QString &sTitle, bool bSuccess, const QString &sError, const QStringList &listLog, const QString &sFolder)
+{
+    QString sLogHtml = listLog.isEmpty() ? QString() : QString("<p><b>%1</b></p><pre style='font-size:small'>%2</pre>").arg(tr("Details:"), listLog.join("\n").toHtmlEscaped());
+    QStringList listLines = listLog;
+
+    if (!bSuccess) {
+        listLines.append(tr("FAILED: %1").arg(sError));
+        _log(sTitle, listLines);
+        emit resultReady(QString("result:") + sTitle, tr("%1: failed").arg(sTitle),
+                         QString("<h3>%1</h3><p style='color:#dc3c3c'><b>%2</b> %3</p>%4").arg(sTitle.toHtmlEscaped(), tr("Failed:"), sError.toHtmlEscaped(), sLogHtml));
+        return;
+    }
+
+    listLines.append(tr("Result: %1").arg(QDir::toNativeSeparators(sFolder)));
+    _log(sTitle, listLines);
+    QString sHtml = QString("<h3>%1</h3><p style='color:#46aa5a'><b>%2</b></p><p>%3</p><p>%4</p>%5")
+                        .arg(sTitle.toHtmlEscaped(), tr("Done."), QDir::toNativeSeparators(sFolder).toHtmlEscaped(), HelperDetailsView::linkTo("file", sFolder, tr("Open folder")),
+                             sLogHtml);
+    emit resultReady(QString("result:") + sTitle, tr("%1: done").arg(sTitle), sHtml);
+}
+
+void HelperActions::onNetUnwrap()
+{
+    const QString sTitle = tr(".NET: extract carried files");
+
+    if (!_isReady(sTitle)) {
+        return;
+    }
+
+    QString sFolder = _getOutputFolder("files");
+
+    if (sFolder.isEmpty()) {
+        return;
+    }
+
+    HelperNetClean::UNWRAP_RESULT result = {};
+    QString sInput = m_sFileName;
+
+    if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperNetClean::unwrap(sInput, sFolder, pPdStruct); })) {
+        QDir(sFolder).removeRecursively();
+        _showCancelled(sTitle);
+        return;
+    }
+
+    if (result.bSuccess) {
+        TABLE table = {};
+        table.sTitle = tr(".NET: files the program carries");
+        table.listHeaders = {tr("File"), tr("What"), tr("Size (bytes)")};
+
+        for (const HelperNetClean::EXTRACTED &file : result.listFiles) {
+            table.listRows.append({QDir::toNativeSeparators(QDir(sFolder).relativeFilePath(file.sPath)), file.sWhat, QString::number(file.nSize)});
+            table.listLocations.append(HelperEvidence::INDICATOR());
+        }
+
+        _emitTable(table);
+
+        if (!result.sMainAssembly.isEmpty()) {
+            result.listLog.append(tr("The application's own assembly: %1 (open it in DiE to go on)").arg(QDir::toNativeSeparators(result.sMainAssembly)));
+        }
+    }
+
+    _finishFolderAction(sTitle, result.bSuccess, result.sError, result.listLog, sFolder);
+}
+
+void HelperActions::onNetRename()
+{
+    const QString sTitle = tr(".NET: readable names");
+
+    if (!_isReady(sTitle)) {
+        return;
+    }
+
+    QString sOutput = _getOutputFileName(QString("readable"), tr("Executables (*.exe *.dll);;All files (*)"));
+
+    if (sOutput.isEmpty()) {
+        return;
+    }
+
+    HelperNetClean::RENAME_RESULT result = {};
+    QString sInput = m_sFileName;
+
+    if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperNetClean::rename(sInput, sOutput, pPdStruct); })) {
+        QFile::remove(sOutput);
+        _showCancelled(sTitle);
+        return;
+    }
+
+    if (result.bSuccess) {
+        TABLE table = {};
+        table.sTitle = tr(".NET: scrambled names and their new names");
+        table.listHeaders = {tr("Kind"), tr("Scrambled name"), tr("New name")};
+
+        for (const HelperNetClean::RENAMED &renamed : result.listRenamed) {
+            table.listRows.append({renamed.sKind, renamed.sOld, renamed.sNew});
+            table.listLocations.append(HelperEvidence::INDICATOR());
+        }
+
+        _emitTable(table);
+    }
+
+    _finishFileAction(sTitle, result.bSuccess, result.sError, result.listLog, sOutput);
+}
+
+void HelperActions::onNetDecompile()
+{
+    const QString sTitle = tr(".NET: decompile to C#");
+
+    if (!_isReady(sTitle)) {
+        return;
+    }
+
+    if (HelperNetClean::findIlSpyCmd().isEmpty()) {
+        _showError(sTitle, HelperNetClean::ilSpyInstallAdvice());
+        return;
+    }
+
+    QString sFolder = _getOutputFolder("src");
+
+    if (sFolder.isEmpty()) {
+        return;
+    }
+
+    HelperNetClean::DECOMPILE_RESULT result = {};
+    QString sInput = m_sFileName;
+    QStringList listReferences = {QFileInfo(m_sFileName).absolutePath()};
+
+    if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperNetClean::decompile(sInput, sFolder, listReferences, pPdStruct); })) {
+        QDir(sFolder).removeRecursively();
+        _showCancelled(sTitle);
+        return;
+    }
+
+    if (result.bSuccess) {
+        TABLE table = {};
+        table.sTitle = tr(".NET: C# source written by ILSpy");
+        table.listHeaders = {tr("File")};
+
+        for (const QString &sFile : result.listFiles) {
+            table.listRows.append({sFile});
+            table.listLocations.append(HelperEvidence::INDICATOR());
+        }
+
+        _emitTable(table);
+    }
+
+    _finishFolderAction(sTitle, result.bSuccess, result.sError, result.listLog, sFolder);
+}
+
+void HelperActions::onSetEntryPoint(){
     const QString sTitle = tr("Set entry point");
 
     if (!_isReady(sTitle)) {
