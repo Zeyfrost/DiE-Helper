@@ -4,10 +4,12 @@
 #include <QFile>
 #include <QHash>
 #include <QMap>
+#include <QRegularExpression>
 #include <QSet>
 
 #include <algorithm>
 
+#include "helperapihash.h"
 #include "xcliassembly.h"
 #include "xdisasmcore.h"
 #include "xpe.h"
@@ -426,8 +428,30 @@ static void _addRecord(QList<HelperStrings::RECORD> *pListRecords, const QString
     pListRecords->append(record);
 }
 
-// Best single-byte XOR key for bytes that are not text themselves; -1 if no key gives a convincing string
-static qint32 _bestXorKey(const QByteArray &baData, qint32 *pnScore, QString *psText)
+// Bonus for text that is a real Windows name: short API names ("Beep", "Sleep") score too low as plain text, yet
+// they are exactly what malware hides in stack strings. A DLL/EXE-like name or an exact System32 export name counts.
+static qint32 _knownNameBonus(const QString &sText)
+{
+    static const QRegularExpression regExpModule("^[A-Za-z0-9_.\\-]{2,64}\\.(dll|exe|sys|drv|ocx|cpl)$", QRegularExpression::CaseInsensitiveOption);
+
+    if (regExpModule.match(sText).hasMatch()) {
+        return 35;
+    }
+
+    if ((sText.length() >= 4) && (sText.length() <= 64) && HelperApiHash::isKnownApiName(sText)) {
+        return 40;
+    }
+
+    return 0;
+}
+
+static qint32 _scoreName(const QString &sText)
+{
+    return _scoreText(sText) + _knownNameBonus(sText);
+}
+
+// Best single-byte XOR key; -1 if no key gives a convincing string (stack strings also count known Windows names)
+static qint32 _bestXorKey(const QByteArray &baData, qint32 *pnScore, QString *psText, bool bKnownNames = false)
 {
     qint32 nResult = -1;
     qint32 nBest = 0;
@@ -452,7 +476,7 @@ static qint32 _bestXorKey(const QByteArray &baData, qint32 *pnScore, QString *ps
         }
 
         QString sText = QString::fromLatin1(baDecoded);
-        qint32 nScore = _scoreText(sText);
+        qint32 nScore = bKnownNames ? _scoreName(sText) : _scoreText(sText);
 
         if (nScore > nBest) {
             nBest = nScore;
@@ -549,19 +573,18 @@ static void _emitStackRun(const QList<STACKBYTE> &listRun, QList<HelperStrings::
                 }
             }
 
-            if (bPrintable) {
-                QString sText = QString::fromLatin1(baSegment);
-                qint32 nScore = _scoreText(sText) + N_STACK_BONUS;
+            qint32 nRawScore = bPrintable ? _scoreName(QString::fromLatin1(baSegment)) : 0;
 
-                if (nScore >= N_SCORE_STACK) {
-                    _addRecord(pListRecords, "stack string", nOffset, pMemoryMap, sText, nScore);
-                }
+            if (bPrintable && (nRawScore + N_STACK_BONUS >= N_SCORE_STACK)) {
+                _addRecord(pListRecords, "stack string", nOffset, pMemoryMap, QString::fromLatin1(baSegment), nRawScore + N_STACK_BONUS);
             } else {
+                // not text, or text that reads like noise: XOR-encoded bytes can be printable too
+                // ("1?(4?6iht>66" is "kernel32.dll" xor 0x5A), so try the keys either way
                 qint32 nScore = 0;
                 QString sText;
-                qint32 nKey = _bestXorKey(baSegment, &nScore, &sText);
+                qint32 nKey = _bestXorKey(baSegment, &nScore, &sText, true);
 
-                if ((nKey != -1) && (nScore >= N_SCORE_ENCODED)) {
+                if ((nKey != -1) && (nScore >= N_SCORE_ENCODED) && (nScore >= nRawScore + N_SCORE_ADVANTAGE)) {
                     _addRecord(pListRecords, QString("stack string, xor %1").arg(_hex2(nKey)), nOffset, pMemoryMap, sText, nScore + N_STACK_BONUS);
                 }
             }

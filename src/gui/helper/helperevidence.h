@@ -70,6 +70,7 @@ public:
         bool bIs64;
         bool bIsDll;
         bool bIsNET;
+        QStringList listToolchains;  // what built it, as far as the file tells ("msvc", "clang64"...); empty: unknown
         XADDR nImageBase;
         qint64 nHeadersSize;    // SizeOfHeaders
         // entry point

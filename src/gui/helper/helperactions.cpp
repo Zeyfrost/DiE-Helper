@@ -26,6 +26,9 @@
 #include "dialogpe.h"
 #include "helperapihash.h"
 #include "helperbatch.h"
+#include "helperdetailsview.h"
+#include "helperlibsigs.h"
+#include "helperprogress.h"
 #include "helperdecompressor.h"
 #include "helpernetinfo.h"
 #include "helperoepfinder.h"
@@ -164,17 +167,33 @@ HelperActions::HelperActions(QWidget *pParent) : QObject(pParent)
     m_bUnpackerAvailable = false;
     m_bBrokenUpx = false;
 
-    m_pButtonUnpack = nullptr;
-    m_pButtonRepairUpx = nullptr;
-    m_pButtonOep = nullptr;
-    m_pButtonDecompress = nullptr;
-    m_pButtonStrings = nullptr;
-    m_pButtonApiHashes = nullptr;
-    m_pButtonNet = nullptr;
-    m_pButtonPeTools = nullptr;
-    m_pButtonMore = nullptr;
-    m_pButtonTools = nullptr;
-    m_pMenuTools = nullptr;
+    m_pProgress = nullptr;
+    m_pMenuUnpack = nullptr;
+    m_pMenuDecode = nullptr;
+    m_pMenuRepair = nullptr;
+    m_pMenuExport = nullptr;
+    m_pActionUnpack = nullptr;
+    m_pActionRepairUpx = nullptr;
+    m_pActionOep = nullptr;
+    m_pActionDecompress = nullptr;
+    m_pActionStrings = nullptr;
+    m_pActionApiHashes = nullptr;
+    m_pActionNet = nullptr;
+    m_pActionLibraries = nullptr;
+}
+
+QAction *HelperActions::_addAction(QMenu *pMenu, const QString &sName, const QString &sDescription, const char *pszSlot)
+{
+    // "Name <tab> description": Qt draws the part after the tab right-aligned, like a shortcut, so every
+    // entry says what it does without opening anything
+    QAction *pAction = pMenu->addAction(QString("%1\t%2").arg(sName, sDescription));
+    pAction->setToolTip(sDescription);
+
+    if (pszSlot) {
+        connect(pAction, SIGNAL(triggered()), this, pszSlot);
+    }
+
+    return pAction;
 }
 
 QWidget *HelperActions::createToolBar(QWidget *pParent)
@@ -182,67 +201,58 @@ QWidget *HelperActions::createToolBar(QWidget *pParent)
     QWidget *pBar = new QWidget(pParent);
     QHBoxLayout *pLayout = new QHBoxLayout(pBar);
     pLayout->setContentsMargins(0, 0, 0, 0);
-    pLayout->setSpacing(3);
+    pLayout->setSpacing(4);
 
-    auto addButton = [&](const QString &sText, const QString &sToolTip, const char *pszSlot) {
+    QLabel *pLabel = new QLabel(tr("Tools:"), pBar);
+    pLabel->setToolTip(tr("Every tool reads the file and writes NEW files only; nothing is ever run"));
+    pLayout->addWidget(pLabel);
+
+    auto addMenuButton = [&](const QString &sText, const QString &sToolTip) {
         QToolButton *pButton = new QToolButton(pBar);
-        pButton->setText(sText);
+        pButton->setText(sText + QString("  ▾"));
         pButton->setToolTip(sToolTip);
         pButton->setToolButtonStyle(Qt::ToolButtonTextOnly);
-
-        if (pszSlot) {
-            connect(pButton, SIGNAL(clicked()), this, pszSlot);
-        }
-
+        pButton->setPopupMode(QToolButton::InstantPopup);
+        QMenu *pMenu = new QMenu(pButton);
+        pMenu->setToolTipsVisible(true);
+        pButton->setMenu(pMenu);
         pLayout->addWidget(pButton);
+        m_listMenuButtons.append(pButton);
 
-        return pButton;
+        return pMenu;
     };
 
-    m_pButtonUnpack = addButton(tr("Unpack"), tr("Static unpack with DiE's built-in unpackers (UPX, ASPack, FSG, MEW, NsPack, Petite, yC)"), SLOT(onUnpack()));
-    m_pButtonRepairUpx = addButton(tr("Repair UPX"), tr("Restore renamed UPX0/UPX1 sections and the wiped \"UPX!\" magic in a copy, then unpack it"), SLOT(onRepairUpx()));
-    m_pButtonOep = addButton(tr("Find OEP"), tr("Walk the unpacking stub statically and rank original-entry-point candidates"), SLOT(onFindOep()));
-    m_pButtonDecompress = addButton(tr("Decompress"), tr("Unknown packer: try NRV2B/D/E, LZMA, aPLib, zlib, LZNT1 on the blobs the stub points at, then rebuild a PE"), SLOT(onDecompress()));
-    m_pButtonStrings = addButton(tr("Strings"), tr("Recover obfuscated strings statically: stack strings, XOR/ADD/ROL brute force, .NET user strings"), SLOT(onStrings()));
-    m_pButtonApiHashes = addButton(tr("API hashes"), tr("Resolve API-hash constants (ror13, crc32, djb2, fnv1a, sdbm) and GetProcAddress call sites"), SLOT(onApiHashes()));
-    m_pButtonNet = addButton(tr(".NET"), tr(".NET deobfuscation view: obfuscated names, obfuscator markers, encrypted method bodies, user strings"), SLOT(onNetInfo()));
+    m_pMenuUnpack = addMenuButton(tr("Unpack"), tr("Get the original program back: unpackers, UPX repair, original entry point, decompression"));
+    m_pActionUnpack = _addAction(m_pMenuUnpack, tr("Unpack (built-in)"), tr("DiE's unpackers: UPX, ASPack, FSG, MEW, NsPack, Petite, yC"), SLOT(onUnpack()));
+    m_pActionRepairUpx = _addAction(m_pMenuUnpack, tr("Repair UPX"), tr("put back renamed sections / wiped \"UPX!\", then unpack"), SLOT(onRepairUpx()));
+    m_pActionDecompress = _addAction(m_pMenuUnpack, tr("Decompress && rebuild"), tr("decode the compressed data, build a new EXE/DLL"), SLOT(onDecompress()));
+    m_pActionOep = _addAction(m_pMenuUnpack, tr("Find OEP"), tr("where the original program starts, found statically"), SLOT(onFindOep()));
 
-    // PE surgery: always on a copy
-    m_pButtonPeTools = addButton(tr("PE tools"), tr("Edits applied to a NEW copy of the file"), nullptr);
-    m_pButtonPeTools->setPopupMode(QToolButton::InstantPopup);
-    {
-        QMenu *pMenu = new QMenu(m_pButtonPeTools);
-        pMenu->addAction(tr("Set entry point..."), this, SLOT(onSetEntryPoint()));
-        pMenu->addAction(tr("Rebuild imports (static)"), this, SLOT(onRebuildImports()));
-        pMenu->addAction(tr("Restore section flags (drop RWX)"), this, SLOT(onRestoreFlags()));
-        pMenu->addAction(tr("Rename section..."), this, SLOT(onRenameSection()));
-        pMenu->addAction(tr("Remove TLS callbacks"), this, SLOT(onRemoveTls()));
-        pMenu->addSeparator();
-        pMenu->addAction(tr("Strip overlay"), this, SLOT(onStripOverlay()));
-        pMenu->addAction(tr("Save overlay as..."), this, SLOT(onSaveOverlay()));
-        pMenu->addAction(tr("Save section as..."), this, SLOT(onSaveSection()));
-        pMenu->addSeparator();
-        pMenu->addAction(tr("Fix checksum"), this, SLOT(onFixChecksum()));
-        m_pButtonPeTools->setMenu(pMenu);
-    }
+    m_pMenuDecode = addMenuButton(tr("Decode"), tr("Make hidden things readable: strings, API hashes, .NET names"));
+    m_pActionStrings = _addAction(m_pMenuDecode, tr("Strings"), tr("recover scrambled text (stack strings, XOR/ADD/ROL)"), SLOT(onStrings()));
+    m_pActionApiHashes = _addAction(m_pMenuDecode, tr("API hashes"), tr("turn hash numbers back into Windows function names"), SLOT(onApiHashes()));
+    m_pActionNet = _addAction(m_pMenuDecode, tr(".NET view"), tr("obfuscated names, obfuscator markers, encrypted methods"), SLOT(onNetInfo()));
+    m_pActionLibraries = _addAction(m_pMenuDecode, tr("Library functions"), tr("recognise known library code (zlib, C runtime...) by signatures"), SLOT(onLibraries()));
 
-    m_pButtonMore = addButton(tr("More"), QString(), nullptr);
-    m_pButtonMore->setPopupMode(QToolButton::InstantPopup);
-    {
-        QMenu *pMenu = new QMenu(m_pButtonMore);
-        pMenu->addAction(tr("Extract embedded files..."), this, SLOT(onExtract()));
-        pMenu->addAction(tr("Export report..."), this, SLOT(onReport()));
-        pMenu->addAction(tr("Make custom signature..."), this, SLOT(onSignature()));
-        pMenu->addSeparator();
-        pMenu->addAction(tr("Batch scan a folder..."), this, SLOT(onBatch()));
-        m_pButtonMore->setMenu(pMenu);
-    }
+    m_pMenuRepair = addMenuButton(tr("Repair PE"), tr("Small fixes, always written to a NEW copy"));
+    _addAction(m_pMenuRepair, tr("Set entry point..."), tr("pre-filled with the best OEP"), SLOT(onSetEntryPoint()));
+    _addAction(m_pMenuRepair, tr("Rebuild imports"), tr("rebuild a missing import table from leftovers"), SLOT(onRebuildImports()));
+    _addAction(m_pMenuRepair, tr("Restore section flags"), tr("no more writable + executable sections"), SLOT(onRestoreFlags()));
+    _addAction(m_pMenuRepair, tr("Rename section..."), tr("give a section a new name"), SLOT(onRenameSection()));
+    _addAction(m_pMenuRepair, tr("Remove TLS callbacks"), tr("code that runs before the entry point (may break)"), SLOT(onRemoveTls()));
+    m_pMenuRepair->addSeparator();
+    _addAction(m_pMenuRepair, tr("Strip overlay"), tr("remove data appended after the image (may break)"), SLOT(onStripOverlay()));
+    _addAction(m_pMenuRepair, tr("Fix checksum"), tr("recompute the PE checksum"), SLOT(onFixChecksum()));
 
-    // external tools: only those configured in Options -> Helper
-    m_pButtonTools = addButton(tr("Tools"), tr("External tools configured in Options -> Helper (run on a copy)"), nullptr);
-    m_pButtonTools->setPopupMode(QToolButton::InstantPopup);
-    m_pMenuTools = new QMenu(m_pButtonTools);
-    m_pButtonTools->setMenu(m_pMenuTools);
+    m_pMenuExport = addMenuButton(tr("Export"), tr("Save things out of the file, write reports and signatures, scan folders"));
+    _addAction(m_pMenuExport, tr("Report..."), tr("HTML / Markdown / JSON with everything shown here"), SLOT(onReport()));
+    _addAction(m_pMenuExport, tr("Custom signature..."), tr("teach DiE to recognise this packer next time"), SLOT(onSignature()));
+    m_pMenuExport->addSeparator();
+    _addAction(m_pMenuExport, tr("Extract embedded files..."), tr("files hidden inside (DiE's extractor)"), SLOT(onExtract()));
+    _addAction(m_pMenuExport, tr("Save overlay..."), tr("the data appended after the image"), SLOT(onSaveOverlay()));
+    _addAction(m_pMenuExport, tr("Save section..."), tr("one section's raw bytes"), SLOT(onSaveSection()));
+    m_pMenuExport->addSeparator();
+    _addAction(m_pMenuExport, tr("Batch scan a folder..."), tr("verdict of many files in one table"), SLOT(onBatch()));
 
     pLayout->addStretch();
 
@@ -255,6 +265,11 @@ void HelperActions::setGlobal(XShortcuts *pShortcuts, XOptions *pOptions)
 {
     m_pShortcuts = pShortcuts;
     m_pOptions = pOptions;
+}
+
+void HelperActions::setProgress(HelperProgress *pProgress)
+{
+    m_pProgress = pProgress;
 }
 
 void HelperActions::setFileName(const QString &sFileName)
@@ -292,45 +307,63 @@ void HelperActions::setContext(const HelperEvidence::RESULT &evidence, const QLi
 
 void HelperActions::_updateButtons()
 {
-    if (!m_pButtonUnpack) {
+    if (!m_pMenuUnpack) {
         return;
     }
 
     bool bPE = m_bHasEvidence;
 
-    m_pButtonUnpack->setEnabled(bPE && m_bUnpackerAvailable);
-    m_pButtonUnpack->setText(m_bUnpackerAvailable ? tr("Unpack %1").arg(m_sUnpacker) : tr("Unpack"));
-    m_pButtonRepairUpx->setVisible(m_bBrokenUpx);
-    m_pButtonRepairUpx->setEnabled(bPE);
-    m_pButtonOep->setEnabled(bPE && !m_evidence.bIsNET);
-    m_pButtonDecompress->setEnabled(bPE && !m_evidence.bIsNET);
-    m_pButtonStrings->setEnabled(bPE);
-    m_pButtonApiHashes->setEnabled(bPE && !m_evidence.bIsNET);
-    m_pButtonNet->setVisible(bPE && m_evidence.bIsNET);
-    m_pButtonPeTools->setEnabled(bPE);
-    m_pButtonMore->setEnabled(!m_sFileName.isEmpty());
+    // entries that do not apply stay visible but greyed out, so every tool can be discovered
+    m_pActionUnpack->setEnabled(bPE && m_bUnpackerAvailable);
+    m_pActionUnpack->setText(QString("%1\t%2").arg(m_bUnpackerAvailable ? tr("Unpack %1 (built-in)").arg(m_sUnpacker) : tr("Unpack (built-in)"),
+                                                   m_bUnpackerAvailable ? tr("DiE's own unpacker for this file") : tr("no built-in unpacker recognises this file")));
+    m_pActionRepairUpx->setEnabled(bPE && m_bBrokenUpx);
+    m_pActionOep->setEnabled(bPE && !m_evidence.bIsNET);
+    m_pActionDecompress->setEnabled(bPE && !m_evidence.bIsNET);
+    m_pActionStrings->setEnabled(bPE);
+    m_pActionApiHashes->setEnabled(bPE && !m_evidence.bIsNET);
+    m_pActionNet->setEnabled(bPE && m_evidence.bIsNET);
+    m_pActionLibraries->setEnabled(bPE && !m_evidence.bIsNET);
 
-    // external tools
-    m_pMenuTools->clear();
+    for (QToolButton *pButton : m_listMenuButtons) {
+        pButton->setEnabled(!m_sFileName.isEmpty());
+    }
+
+    // external tools (Options -> Helper), each in the menu of its purpose
+    for (QAction *pAction : m_listExternalActions) {
+        delete pAction;
+    }
+
+    m_listExternalActions.clear();
 
     struct TOOL {
         HelperSettings::TOOL tool;
-        QString sTitle;
+        QMenu *pMenu;
+        QString sName;
+        QString sDescription;
     };
 
-    QList<TOOL> listTools = {{HelperSettings::TOOL_UPX, tr("upx -d (unpack copy)")},
-                             {HelperSettings::TOOL_DE4DOT, tr("de4dot (deobfuscate .NET copy)")},
-                             {HelperSettings::TOOL_CUSTOM, HelperSettings::getCustomToolName().isEmpty() ? tr("Custom tool") : HelperSettings::getCustomToolName()}};
+    QString sCustomName = HelperSettings::getCustomToolName().isEmpty() ? tr("Custom tool") : HelperSettings::getCustomToolName();
+    QList<TOOL> listTools = {{HelperSettings::TOOL_UPX, m_pMenuUnpack, tr("upx -d"), tr("the official UPX tool, on a copy")},
+                             {HelperSettings::TOOL_DE4DOT, m_pMenuDecode, tr("de4dot"), tr(".NET cleaner, on a copy (its string decryption runs code)")},
+                             {HelperSettings::TOOL_CUSTOM, m_pMenuUnpack, sCustomName, tr("your own tool, on a copy")}};
+
+    QSet<QMenu *> stSeparated;
 
     for (const TOOL &tool : listTools) {
         if (!HelperSettings::getToolPath(tool.tool).isEmpty()) {
             HelperSettings::TOOL nTool = tool.tool;
-            m_pMenuTools->addAction(tool.sTitle, this, [this, nTool]() { onExternalTool(nTool); });
+
+            if (!stSeparated.contains(tool.pMenu)) {
+                stSeparated.insert(tool.pMenu);
+                m_listExternalActions.append(tool.pMenu->addSeparator());
+            }
+
+            QAction *pAction = _addAction(tool.pMenu, tool.sName, tool.sDescription, nullptr);
+            connect(pAction, &QAction::triggered, this, [this, nTool]() { onExternalTool(nTool); });
+            m_listExternalActions.append(pAction);
         }
     }
-
-    m_pButtonTools->setVisible(!m_pMenuTools->isEmpty());
-    m_pButtonTools->setEnabled(!m_sFileName.isEmpty());
 }
 
 bool HelperActions::_isReady(const QString &sTitle)
@@ -343,21 +376,36 @@ bool HelperActions::_isReady(const QString &sTitle)
     return true;
 }
 
-bool HelperActions::_run(const QString &sTitle, const std::function<void(XBinary::PDSTRUCT *)> &function)
+bool HelperActions::runInBackground(QWidget *pParent, XShortcuts *pShortcuts, XOptions *pOptions, const QString &sTitle,
+                                    const std::function<void(XBinary::PDSTRUCT *)> &function)
 {
     // declared before the dialog so it outlives it (the dialog waits for its thread in the destructor)
     HelperTask task(sTitle, function);
-    XDialogProcess dialogProcess(m_pParentWidget, &task);
+    XDialogProcess dialogProcess(pParent, &task);
     task.setPdStruct(dialogProcess.getPdStruct());
 
-    if (m_pShortcuts && m_pOptions) {
-        dialogProcess.setGlobal(m_pShortcuts, m_pOptions);
+    if (pShortcuts && pOptions) {
+        dialogProcess.setGlobal(pShortcuts, pOptions);
     }
 
     dialogProcess.start();
     dialogProcess.showDialogDelay();
 
     return dialogProcess.isSuccess();
+}
+
+void HelperActions::showCompareDialog(QWidget *pParent, const QString &sBefore, const QString &sAfter)
+{
+    _showCompareDialog(pParent, sBefore, sAfter);
+}
+
+bool HelperActions::_run(const QString &sTitle, const std::function<void(XBinary::PDSTRUCT *)> &function)
+{
+    if (m_pProgress) {
+        return m_pProgress->run(sTitle, function);  // inline, in the Packing tab
+    }
+
+    return runInBackground(m_pParentWidget, m_pShortcuts, m_pOptions, sTitle, function);
 }
 
 QString HelperActions::_getOutputFileName(const QString &sSuffix, const QString &sFilter)
@@ -412,38 +460,42 @@ void HelperActions::_emitTable(const TABLE &table)
     emit tableReady(table);
 }
 
+void HelperActions::_showCancelled(const QString &sTitle)
+{
+    _log(sTitle, QStringList(tr("Cancelled")));
+    emit resultReady(QString("result:") + sTitle, tr("%1: cancelled").arg(sTitle),
+                     QString("<h3>%1</h3><p>%2</p>").arg(sTitle.toHtmlEscaped(), tr("Cancelled. The partial result was discarded and no file was kept; run it again from the Tools menus.")));
+}
+
+void HelperActions::_showError(const QString &sTitle, const QString &sError)
+{
+    _log(sTitle, QStringList(tr("FAILED: %1").arg(sError)));
+    emit resultReady(QString("result:") + sTitle, tr("%1: failed").arg(sTitle),
+                     QString("<h3>%1</h3><p style='color:#dc3c3c'><b>%2</b> %3</p>").arg(sTitle.toHtmlEscaped(), tr("Failed:"), sError.toHtmlEscaped()));
+}
+
 void HelperActions::_finishFileAction(const QString &sTitle, bool bSuccess, const QString &sError, const QStringList &listLog, const QString &sOutput)
 {
     QStringList listLines = listLog;
+    QString sLogHtml = listLog.isEmpty() ? QString() : QString("<p><b>%1</b></p><pre style='font-size:small'>%2</pre>").arg(tr("Details:"), listLog.join("\n").toHtmlEscaped());
 
     if (!bSuccess) {
         listLines.append(tr("FAILED: %1").arg(sError));
         _log(sTitle, listLines);
-        QMessageBox::warning(m_pParentWidget, sTitle, sError + (listLog.isEmpty() ? QString() : QString("\n\n") + listLog.join("\n")));
+        emit resultReady(QString("result:") + sTitle, tr("%1: failed").arg(sTitle),
+                         QString("<h3>%1</h3><p style='color:#dc3c3c'><b>%2</b> %3</p>%4").arg(sTitle.toHtmlEscaped(), tr("Failed:"), sError.toHtmlEscaped(), sLogHtml));
         return;
     }
 
     listLines.append(tr("Result: %1").arg(QDir::toNativeSeparators(sOutput)));
     _log(sTitle, listLines);
 
-    QMessageBox messageBox(m_pParentWidget);
-    messageBox.setWindowTitle(sTitle);
-    messageBox.setIcon(QMessageBox::Information);
-    messageBox.setText(tr("Done: %1").arg(QDir::toNativeSeparators(sOutput)));
-    messageBox.setDetailedText(listLog.join("\n"));
-    QPushButton *pButtonOpen = messageBox.addButton(tr("Open in DiE"), QMessageBox::AcceptRole);
-    QPushButton *pButtonCompare = messageBox.addButton(tr("Compare before/after"), QMessageBox::ActionRole);
-    QPushButton *pButtonFolder = messageBox.addButton(tr("Show folder"), QMessageBox::ActionRole);
-    messageBox.addButton(QMessageBox::Close);
-    messageBox.exec();
-
-    if (messageBox.clickedButton() == pButtonOpen) {
-        emit openFileRequested(sOutput);
-    } else if (messageBox.clickedButton() == pButtonCompare) {
-        _showCompareDialog(m_pParentWidget, m_sFileName, sOutput);
-    } else if (messageBox.clickedButton() == pButtonFolder) {
-        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(sOutput).absolutePath()));
-    }
+    // the result page: where the file is and what to do with it next (links handled by the Packing tab)
+    QStringList listLinks = {HelperDetailsView::linkTo("open", sOutput, tr("Open in DiE")), HelperDetailsView::linkTo("compare", sOutput, tr("Compare before/after")),
+                             HelperDetailsView::linkTo("folder", sOutput, tr("Show folder"))};
+    QString sHtml = QString("<h3>%1</h3><p style='color:#46aa5a'><b>%2</b></p><p>%3</p><p>%4</p>%5")
+                        .arg(sTitle.toHtmlEscaped(), tr("Done."), QDir::toNativeSeparators(sOutput).toHtmlEscaped(), listLinks.join(" &nbsp;&middot;&nbsp; "), sLogHtml);
+    emit resultReady(QString("result:") + sTitle, tr("%1: done").arg(sTitle), sHtml);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -465,7 +517,11 @@ void HelperActions::onUnpack()
 
     HelperUnpacker::RESULT result = {};
     QString sInput = m_sFileName;
-    _run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperUnpacker::unpack(sInput, sOutput, pPdStruct); });
+    if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperUnpacker::unpack(sInput, sOutput, pPdStruct); })) {
+        QFile::remove(sOutput);
+        _showCancelled(sTitle);
+        return;
+    }
 
     _finishFileAction(sTitle, result.bSuccess, result.sError, result.listLog, sOutput);
 }
@@ -486,7 +542,11 @@ void HelperActions::onRepairUpx()
 
     HelperUnpacker::RESULT result = {};
     QString sInput = m_sFileName;
-    _run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperUnpacker::repairUpx(sInput, sOutput, pPdStruct); });
+    if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperUnpacker::repairUpx(sInput, sOutput, pPdStruct); })) {
+        QFile::remove(sOutput);
+        _showCancelled(sTitle);
+        return;
+    }
 
     _finishFileAction(sTitle, result.bSuccess, result.sError, result.listLog, sOutput);
 }
@@ -501,10 +561,13 @@ void HelperActions::onFindOep()
 
     HelperOepFinder::RESULT result = {};
     QString sInput = m_sFileName;
-    _run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperOepFinder::find(sInput, pPdStruct); });
+    if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperOepFinder::find(sInput, pPdStruct); })) {
+        _showCancelled(sTitle);
+        return;
+    }
 
     if (!result.bIsValid) {
-        QMessageBox::warning(m_pParentWidget, sTitle, result.sError);
+        _showError(sTitle, result.sError);
         return;
     }
 
@@ -555,10 +618,13 @@ void HelperActions::onDecompress()
 
     HelperDecompressor::RESULT result = {};
     QString sInput = m_sFileName;
-    _run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperDecompressor::scan(sInput, pPdStruct); });
+    if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperDecompressor::scan(sInput, pPdStruct); })) {
+        _showCancelled(sTitle);
+        return;
+    }
 
     if (!result.bIsValid) {
-        QMessageBox::warning(m_pParentWidget, sTitle, result.sError);
+        _showError(sTitle, result.sError);
         return;
     }
 
@@ -576,7 +642,7 @@ void HelperActions::onDecompress()
     _log(sTitle, result.listLog.mid(0, 60));
 
     if (result.listBlobs.isEmpty()) {
-        QMessageBox::information(m_pParentWidget, sTitle, tr("No compressed stream recognised (tried NRV2B/D/E, LZMA, aPLib, zlib, deflate, LZNT1)."));
+        _showError(sTitle, tr("No compressed stream recognised (tried NRV2B/D/E, LZMA, aPLib, zlib, deflate, LZNT1)."));
         return;
     }
 
@@ -624,7 +690,7 @@ void HelperActions::onDecompress()
         HelperRebuild::OPTIONS options = {};
         options.nOEP = (nOepRVA >= 0) ? (XADDR)(m_evidence.nImageBase + nOepRVA) : 0;
         options.nTargetRVA = -1;
-        options.bRebuildImports = true;
+        options.bRebuildImports = (m_evidence.nImportFunctions <= 3);  // keep a complete import table as it is
         options.bFixChecksum = true;
         options.bRestoreCharacteristics = true;
 
@@ -656,7 +722,11 @@ void HelperActions::onDecompress()
             options.bRebuildImports = false;  // UPX's own packed import list is used instead (finishRebuiltFile)
         }
 
-        _run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { rebuild = HelperRebuild::rebuildWithBlob(sInput, sOutput, baData, options, pPdStruct); });
+        if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { rebuild = HelperRebuild::rebuildWithBlob(sInput, sOutput, baData, options, pPdStruct); })) {
+            QFile::remove(sOutput);
+            _showCancelled(sTitle);
+            return;
+        }
 
         if (rebuild.bSuccess && bIsUpxStream) {
             HelperUpx::finishRebuiltFile(sOutput, sInput, baData, nUpxStreamRVA, listOriginalSections, &listUpxLog);
@@ -684,7 +754,11 @@ void HelperActions::onRebuildImports()
 
     HelperRebuild::RESULT result = {};
     QString sInput = m_sFileName;
-    _run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperRebuild::reconstructImports(sInput, sOutput, pPdStruct); });
+    if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperRebuild::reconstructImports(sInput, sOutput, pPdStruct); })) {
+        QFile::remove(sOutput);
+        _showCancelled(sTitle);
+        return;
+    }
 
     _finishFileAction(sTitle, result.bSuccess, result.sError, result.listLog, sOutput);
 }
@@ -702,10 +776,13 @@ void HelperActions::onStrings()
 
     HelperStrings::RESULT result = {};
     QString sInput = m_sFileName;
-    _run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperStrings::recover(sInput, pPdStruct); });
+    if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperStrings::recover(sInput, pPdStruct); })) {
+        _showCancelled(sTitle);
+        return;
+    }
 
     if (!result.bIsValid) {
-        QMessageBox::warning(m_pParentWidget, sTitle, result.sError);
+        _showError(sTitle, result.sError);
         return;
     }
 
@@ -734,10 +811,13 @@ void HelperActions::onApiHashes()
 
     HelperApiHash::RESULT result = {};
     QString sInput = m_sFileName;
-    _run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperApiHash::scan(sInput, pPdStruct); });
+    if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperApiHash::scan(sInput, pPdStruct); })) {
+        _showCancelled(sTitle);
+        return;
+    }
 
     if (!result.bIsValid) {
-        QMessageBox::warning(m_pParentWidget, sTitle, result.sError);
+        _showError(sTitle, result.sError);
         return;
     }
 
@@ -770,10 +850,13 @@ void HelperActions::onNetInfo()
 
     HelperNetInfo::RESULT result = {};
     QString sInput = m_sFileName;
-    _run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperNetInfo::analyze(sInput, pPdStruct); });
+    if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperNetInfo::analyze(sInput, pPdStruct); })) {
+        _showCancelled(sTitle);
+        return;
+    }
 
     if (!result.bIsValid) {
-        QMessageBox::warning(m_pParentWidget, sTitle, result.sError);
+        _showError(sTitle, result.sError);
         return;
     }
 
@@ -805,6 +888,63 @@ void HelperActions::onNetInfo()
 
     _emitTable(table);
     _log(sTitle, QStringList(tr("%1 marker(s), %2 name(s), %3 user string(s)").arg(result.listMarkers.count()).arg(result.listNames.count()).arg(result.listUserStrings.count())));
+}
+
+void HelperActions::onLibraries()
+{
+    const QString sTitle = tr("Library functions");
+
+    if (!_isReady(sTitle)) {
+        return;
+    }
+
+    HelperLibSigs::RESULT result = {};
+    QString sInput = m_sFileName;
+
+    if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperLibSigs::identify(sInput, pPdStruct); })) {
+        _showCancelled(sTitle);
+        return;
+    }
+
+    if (!result.bIsValid) {
+        _showError(sTitle, result.sError);
+        return;
+    }
+
+    QStringList listSummary;
+    listSummary.append(tr("Built with: %1").arg(result.listToolchains.isEmpty() ? tr("unknown") : HelperLibSigs::toolchainsToString(result.listToolchains)));
+
+    for (const HelperLibSigs::LIBRARY &library : result.listLibraries) {
+        listSummary.append(tr("%1: %2 function(s)").arg(library.sDescription.isEmpty() ? library.sKey : library.sDescription).arg(library.nFunctions));
+    }
+
+    if (!result.sAdvice.isEmpty()) {
+        listSummary.append(result.sAdvice);
+    }
+
+    _log(sTitle, listSummary + result.listLog);
+
+    if (result.listMatches.isEmpty()) {
+        QString sHtml = QString("<h3>%1</h3><p>%2</p>").arg(sTitle, tr("No library function recognised (%1 signature(s) tried).").arg(result.nSignatures));
+
+        for (const QString &sLine : listSummary) {
+            sHtml += QString("<p>%1</p>").arg(sLine.toHtmlEscaped());
+        }
+
+        emit resultReady(QString("result:") + sTitle, tr("%1: none").arg(sTitle), sHtml);
+        return;
+    }
+
+    TABLE table = {};
+    table.sTitle = sTitle;
+    table.listHeaders = {tr("Address"), tr("Name"), tr("Library"), tr("Size"), tr("Calls confirmed")};
+
+    for (const HelperLibSigs::MATCH &match : result.listMatches) {
+        table.listRows.append({_hex(match.nAddress), match.sName, match.sLibrary, QString::number(match.nSize), QString::number(match.nConfirmed)});
+        table.listLocations.append(_location(HelperEvidence::LOCATION_DISASM, match.nOffset, match.nSize, match.nAddress));
+    }
+
+    _emitTable(table);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1090,7 +1230,7 @@ void HelperActions::onSignature()
     HelperSignatureMaker::RESULT result = HelperSignatureMaker::makeFromEntryPoint(m_sFileName, sType, sName);
 
     if (!result.bIsValid) {
-        QMessageBox::warning(m_pParentWidget, sTitle, result.sError);
+        _showError(sTitle, result.sError);
         return;
     }
 
@@ -1144,7 +1284,7 @@ void HelperActions::onExternalTool(qint32 nTool)
     }
 
     if (!QFileInfo(sProgram).isFile()) {
-        QMessageBox::warning(m_pParentWidget, sTitle, tr("Tool not found: %1 (Options -> Helper)").arg(sProgram));
+        _showError(sTitle, tr("Tool not found: %1 (Options -> Helper)").arg(sProgram));
         return;
     }
 
@@ -1160,7 +1300,7 @@ void HelperActions::onExternalTool(qint32 nTool)
     QFile::remove(sOutput);
 
     if (!QFile::copy(m_sFileName, sCopy)) {
-        QMessageBox::warning(m_pParentWidget, sTitle, tr("Cannot create a working copy in %1").arg(QFileInfo(sOutput).absolutePath()));
+        _showError(sTitle, tr("Cannot create a working copy in %1").arg(QFileInfo(sOutput).absolutePath()));
         return;
     }
 

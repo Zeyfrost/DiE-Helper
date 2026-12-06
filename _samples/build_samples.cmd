@@ -29,6 +29,11 @@ for %%F in (hello32.exe hello64.exe hello_dll32.dll hello_dll64.dll) do (
 )
 rem renamed-section / scrambled UPX variants (byte patching only)
 python -I "%~dp0patch_samples.py" "%~dp0." || exit /b 1
+rem two-layer sample for the Unpack Assistant: UPX on top of the LZMA blob packer (make_blobpacker.py)
+if exist blobpacker_lzma64.exe (
+    if exist blobpacker_lzma64_upx.exe del /q blobpacker_lzma64_upx.exe
+    upx -q -9 -o blobpacker_lzma64_upx.exe blobpacker_lzma64.exe >nul || exit /b 1
+)
 echo SAMPLES_OK
 dir /b *.exe *.dll
 endlocal

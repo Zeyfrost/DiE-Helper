@@ -35,6 +35,8 @@ public:
     };
 
     static RESULT scan(const QString &sFileName, XBinary::PDSTRUCT *pPdStruct = nullptr);
+    // true if a System32 DLL exports this exact name (the export tables are read as data on first use, never loaded)
+    static bool isKnownApiName(const QString &sName);
 };
 
 #endif  // HELPERAPIHASH_H

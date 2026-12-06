@@ -1,6 +1,7 @@
 // DiE Helper (fork addition): UPX-specific finishing for "Decompress -> Rebuild": reads the UPX pack header,
 // undoes UPX's call/jump filter and relocation encoding in the decompressed stream, then on the rebuilt copy
-// rebuilds the import table, restores the original section names and clears the leftover UPX header block.
+// rebuilds the import table, restores the original entry point, section table (names, layout, flags) and clears
+// the leftover UPX header block.
 // Everything comes from data UPX itself stores in its stream ("extra info": original headers, packed
 // imports, packed relocations); nothing is executed.
 #ifndef HELPERUPX_H
@@ -39,6 +40,8 @@ public:
     // restore section names, clear the "UPX!" header block, fix the checksum.
     static bool finishRebuiltFile(const QString &sRebuiltFile, const QString &sPackedFile, const QByteArray &baStream, qint64 nStreamRVA,
                                   const QList<ORIGINAL_SECTION> &listOriginalSections, QStringList *pListLog);
+    // AddressOfEntryPoint of the original headers UPX keeps in its stream; -1 if the stream is not UPX's
+    static qint64 getOriginalEntryPoint(const QByteArray &baStream);
 
 private:
     struct HEADERS {
@@ -60,6 +63,7 @@ private:
     static qint64 _findRelocList(const QByteArray &baStream, const HEADERS &headers);
     static bool _rebuildImports(const QString &sRebuiltFile, const QString &sPackedFile, const QByteArray &baStream, qint64 nStreamRVA, const HEADERS &headers,
                                 QStringList *pListLog);
+    static bool _splitIntoOriginalSections(class XPE *pPE, const QByteArray &baStream, const HEADERS &headers, QStringList *pListLog);
 };
 
 #endif  // HELPERUPX_H

@@ -14,6 +14,20 @@ set(HELPER_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/helpersectionmap.h
     ${CMAKE_CURRENT_LIST_DIR}/helperactions.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperactions.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperassistant.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperassistant.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperassistantpanel.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperassistantpanel.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperscan.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperscan.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperprogress.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperprogress.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperdetailsview.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperdetailsview.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperlibsigs.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperlibsigs.h
+    ${CMAKE_CURRENT_LIST_DIR}/helpermsvcsigs.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helpermsvcsigs.h
     ${CMAKE_CURRENT_LIST_DIR}/helperstrings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperstrings.h
     ${CMAKE_CURRENT_LIST_DIR}/helperapihash.cpp
@@ -57,4 +71,7 @@ if(DEFINED X_RESOURCES)
     # nothing here is ever overwritten by replacing the official db/.
     install(DIRECTORY "${CMAKE_SOURCE_DIR}/db_custom/" DESTINATION "${X_RESOURCES}/db_custom" OPTIONAL
             PATTERN "README.md" EXCLUDE)
+    # DiE-Helper is MIT like Detect It Easy (LICENSE, installed as LICENSE.txt by src/gui); Sextant's
+    # Apache-2.0 license goes next to it
+    install(DIRECTORY "${CMAKE_SOURCE_DIR}/LICENSES/" DESTINATION "${X_RESOURCES}/LICENSES" OPTIONAL)
 endif()

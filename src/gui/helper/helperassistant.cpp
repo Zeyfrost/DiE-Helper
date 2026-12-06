@@ -1,0 +1,1803 @@
+// DiE Helper (fork addition): the Unpack Assistant engine (plan, run, re-check, clean up, report).
+// Every step reads the previous file and writes a NEW one in the work folder; nothing is ever executed
+// (the optional external upx.exe only ever sees a copy, and only when the user configured it).
+#include "helperassistant.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QProcess>
+
+#include "helperapihash.h"
+#include "helperdecompressor.h"
+#include "helperlibsigs.h"
+#include "helpernetinfo.h"
+#include "helperoepfinder.h"
+#include "helperpesurgery.h"
+#include "helperrebuild.h"
+#include "helperscan.h"
+#include "helperstrings.h"
+#include "xpe.h"
+
+static const qint32 N_MAX_LAYERS = 3;          // a packer inside a packer inside a packer is enough
+static const qint32 N_MIN_BLOB_SCORE = 50;     // below this a "decompressed" blob is too likely noise to build a file from
+static const qint32 N_MIN_BLOB_SIZE = 0x200;
+static const qint32 N_PROGRESS_SCORE = 15;     // packing score drop that counts as progress between layers
+static const qint32 N_IMPORTS_COMPLETE = 3;    // more import functions than this: the import table is there
+static const qint32 N_REPORT_STRINGS = 200;
+static const qint32 N_REPORT_NAMES = 1000;
+
+static QString _hex(quint64 nValue)
+{
+    return QString("0x%1").arg(nValue, 0, 16);
+}
+
+static bool _isUnpackKind(HelperAssistant::KIND kind)
+{
+    return (kind == HelperAssistant::KIND_REPAIR_UPX) || (kind == HelperAssistant::KIND_UNPACK_BUILTIN) || (kind == HelperAssistant::KIND_DECOMPRESS_REBUILD) ||
+           (kind == HelperAssistant::KIND_EXTERNAL_UPX);
+}
+
+QByteArray HelperAssistant::_blobKey(const HelperDecompressor::BLOB &blob)
+{
+    return QByteArray::number((int)blob.algo) + ":" + QByteArray::number(blob.baData.size()) + ":" + QByteArray::number(qHash(blob.baData));
+}
+
+QString HelperAssistant::_clearLeftoverStream(const QString &sInput, qint64 nOffset, qint64 nSize, const QString &sOutput)
+{
+    if ((nOffset < 0) || (nSize < 64)) {
+        return QString();
+    }
+
+    QFile fileIn(sInput);
+
+    if (!fileIn.open(QIODevice::ReadOnly) || !fileIn.seek(nOffset)) {
+        return QString();
+    }
+
+    QByteArray baStream = fileIn.read(nSize);
+    fileIn.close();
+
+    QFile fileOut(sOutput);
+
+    if ((baStream.size() != nSize) || !fileOut.open(QIODevice::ReadWrite)) {
+        return QString();
+    }
+
+    // the rebuild moved the sections around: find the same bytes again (only if they occur exactly once)
+    QByteArray baAll = fileOut.readAll();
+    qint64 nFound = baAll.indexOf(baStream);
+
+    if ((nFound < 0) || (baAll.indexOf(baStream, nFound + 1) >= 0)) {
+        return QString();
+    }
+
+    fileOut.seek(nFound);
+    fileOut.write(QByteArray((qsizetype)nSize, '\0'));
+
+    XPE pe(&fileOut);
+
+    if (pe.isValid()) {
+        pe.fixCheckSum();
+    }
+
+    fileOut.close();
+
+    return tr("Cleared the leftover compressed data in the result (%1 bytes at offset 0x%2): the packer's code no longer runs, so nothing reads it.")
+        .arg(nSize)
+        .arg(nFound, 0, 16);
+}
+
+static bool _hasRwxSection(const HelperEvidence::RESULT &evidence)
+{
+    for (const HelperEvidence::SECTION &section : evidence.listSections) {
+        if ((section.nIndex >= 0) && section.bWrite && section.bExecute) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static bool _hasAntiAnalysis(const HelperEvidence::RESULT &evidence, QStringList *pListTitles)
+{
+    for (const HelperEvidence::INDICATOR &indicator : evidence.listIndicators) {
+        if ((indicator.category == HelperEvidence::CATEGORY_ANTIANALYSIS) && (indicator.severity >= HelperEvidence::SEVERITY_MEDIUM)) {
+            if (pListTitles && !pListTitles->contains(indicator.sTitle)) {
+                pListTitles->append(indicator.sTitle);
+            }
+        }
+    }
+
+    return pListTitles ? !pListTitles->isEmpty() : false;
+}
+
+HelperAssistant::HelperAssistant()
+{
+    m_bIsValid = false;
+    m_options = {};
+    m_options.tlsMode = TLS_NEUTRALIZE;
+    m_options.bDecode = true;
+    m_original = {};
+    m_data = {};
+}
+
+void HelperAssistant::clear()
+{
+    m_bIsValid = false;
+    m_original = {};
+    m_sWorkFolder.clear();
+    m_sHeadline.clear();
+    m_data = {};
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Plan
+
+HelperAssistant::STEP HelperAssistant::_makeStep(KIND kind, qint32 nLayer, const QString &sWhy, bool bFallback) const
+{
+    STEP result = {};
+    result.kind = kind;
+    result.nLayer = nLayer;
+    result.sWhy = sWhy;
+    result.bFallback = bFallback;
+    result.status = STEP_TODO;
+
+    switch (kind) {
+        case KIND_REPAIR_UPX:
+            result.sTitle = tr("Repair the UPX header");
+            result.sWhat = tr("Some malware renames UPX's sections or wipes its \"UPX!\" marker so that normal unpackers refuse the file. "
+                              "This puts the names and the marker back in a copy, then tries DiE's UPX unpacker on it.");
+            break;
+        case KIND_UNPACK_BUILTIN:
+            result.sTitle = tr("Unpack with DiE's built-in unpacker");
+            result.sWhat = tr("DiE knows how this packer compresses files and reverses it directly, which gives back the original program.");
+            break;
+        case KIND_DECOMPRESS_REBUILD:
+            result.sTitle = tr("Decompress and rebuild");
+            result.sWhat = tr("Finds the compressed copy of the original program inside the file, decompresses it and builds a new EXE/DLL around it, "
+                              "with the real entry point. For UPX it also restores the original imports, relocations and section names from data UPX keeps.");
+            break;
+        case KIND_EXTERNAL_UPX:
+            result.sTitle = tr("Run the official upx -d on a copy");
+            result.sWhat = tr("Uses the upx.exe set in Options -> Helper. It only ever sees a copy of the file.");
+            break;
+        case KIND_CHECK:
+            result.sTitle = tr("Check the result");
+            result.sWhat = tr("Scans the new file again with DiE and the Helper. If it is clean, unpacking is done. If another packer shows up inside "
+                              "(a second layer), steps for it are added to the plan.");
+            break;
+        case KIND_MANUAL_GUIDE:
+            result.sTitle = tr("Write a manual guide");
+            result.sWhat = tr("Static methods cannot finish this file. This writes step-by-step instructions, with this file's real addresses, "
+                              "for finishing the job yourself in a debugger inside a virtual machine. DiE never runs the file.");
+            break;
+        case KIND_IMPORTS:
+            result.sTitle = tr("Rebuild the import table (if missing)");
+            result.sWhat = tr("The import table tells Windows and analysis tools which system functions the program uses. Packers hide it; "
+                              "this rebuilds it from leftovers in the file when the unpacked file still lacks one.");
+            break;
+        case KIND_FLAGS:
+            result.sTitle = tr("Restore normal section flags");
+            result.sWhat = tr("Packers make sections writable AND executable so their stub can write code into them. This sets code back to "
+                              "read + execute and data back to read + write, as a normal compiler does.");
+            break;
+        case KIND_TLS:
+            result.sWhat = tr("TLS callbacks are code that runs before the program's entry point; malware hides anti-debug checks there. "
+                              "\"Neutralize\" stops the callbacks but keeps the TLS data (rarely breaks the program). "
+                              "\"Remove\" deletes the whole TLS directory (more likely to break programs that use thread-local variables).");
+            break;
+        case KIND_DECODE:
+            result.sTitle = tr("Decode hidden strings and API hashes");
+            result.sWhat = tr("Recovers text the program scrambled (web addresses, registry keys, ...) and turns API-hash numbers back into "
+                              "Windows function names. The results go into the report; the file is not changed.");
+            break;
+        case KIND_NET_NAMES:
+            result.sTitle = tr("List the scrambled .NET names");
+            result.sWhat = tr(".NET programs keep the names of their classes and methods; obfuscators replace them with unreadable ones. This lists "
+                              "every scrambled name with a readable stand-in (Class_0001, method_0007, ...), plus obfuscator markers, encrypted method "
+                              "bodies and the program's own text strings. The results go into the report; the file is not changed.");
+            break;
+        case KIND_LIBRARIES:
+            result.sTitle = tr("Recognise library functions");
+            result.sWhat = tr("Programs carry copies of the libraries they were built with (the C runtime, zlib, OpenSSL...). This recognises those "
+                              "functions by their bytes and names them, so what is left to read is the program's own code. The results go into the "
+                              "report; the file is not changed.");
+            break;
+        case KIND_SAVE:
+            result.sTitle = tr("Save the final file");
+            result.sWhat = tr("Copies the last result to <name>.clean.<ext> with a correct checksum.");
+            break;
+        case KIND_REPORT:
+            result.sTitle = tr("Write the report");
+            result.sWhat = tr("An HTML report with every step, the before/after comparison, what is left, the manual guide and the decoded strings.");
+            break;
+    }
+
+    if (nLayer > 1) {
+        result.sTitle = tr("Layer %1: %2").arg(nLayer).arg(result.sTitle);
+    }
+
+    return result;
+}
+
+void HelperAssistant::_updateCleanupTitles()
+{
+    for (STEP &step : m_data.listSteps) {
+        if (step.kind == KIND_TLS) {
+            if (m_options.tlsMode == TLS_NEUTRALIZE) {
+                step.sTitle = tr("Neutralize TLS callbacks");
+            } else if (m_options.tlsMode == TLS_REMOVE) {
+                step.sTitle = tr("Remove the TLS directory");
+            } else {
+                step.sTitle = tr("TLS callbacks: leave as is");
+            }
+
+            step.bMayBreak = (m_options.tlsMode != TLS_LEAVE);
+        }
+    }
+}
+
+bool HelperAssistant::_isNetObfuscated(const STATE &state)
+{
+    return state.evidence.bIsNET && ((state.evidence.nNetObfuscatedNames > 0) || !state.verdict.listNamedObfuscators.isEmpty() || (state.verdict.nObfuscationScore >= 25));
+}
+
+bool HelperAssistant::_isPacked(const STATE &state)
+{
+    return !state.verdict.listNamedPackers.isEmpty() || (state.verdict.nPackingScore >= 50);
+}
+
+QString HelperAssistant::_protectedSummary(const STATE &state)
+{
+    if (!state.verdict.listNamedPackers.isEmpty()) {
+        return state.verdict.listNamedPackers.join(", ");
+    }
+
+    return tr("unknown packer, packing score %1/100").arg(state.verdict.nPackingScore);
+}
+
+bool HelperAssistant::_isProtector(const STATE &state, QString *psName) const
+{
+    // a named protector / virtualizer: compression is not the main trick, so static decompression cannot remove it
+    for (const XScanEngine::SCANSTRUCT &record : state.listRecords) {
+        if (record.sName.isEmpty() || record.bIsHeuristic || record.bIsAHeuristic) {
+            continue;
+        }
+
+        QString sType = record.sType.toLower();
+
+        if (sType.contains("protect") || sType.contains("virtualiz")) {
+            if (psName) {
+                *psName = record.sName;
+            }
+
+            return true;
+        }
+    }
+
+    return false;
+}
+
+QList<HelperAssistant::STEP> HelperAssistant::_planLayer(const STATE &state, qint32 nLayer) const
+{
+    QList<STEP> listResult;
+    QString sPacker = state.verdict.listNamedPackers.value(0);
+    QString sProtector;
+    bool bIsUpx = state.unpacker.sPacker.startsWith("UPX") || sPacker.startsWith("UPX", Qt::CaseInsensitive);
+    bool bExternalUpx = !m_options.sUpxPath.isEmpty();
+
+    if (state.evidence.bIsNET) {
+        listResult.append(_makeStep(KIND_MANUAL_GUIDE, nLayer, tr("This is a .NET program. The assistant does not unpack .NET packers yet, so it explains how to do it by hand.")));
+        return listResult;
+    }
+
+    if (state.unpacker.bAvailable) {
+        listResult.append(_makeStep(KIND_UNPACK_BUILTIN, nLayer, tr("DiE recognises %1 and has a built-in unpacker for it.").arg(state.unpacker.sPacker)));
+        listResult.append(_makeStep(KIND_DECOMPRESS_REBUILD, nLayer,
+                                    tr("Fallback: if the built-in unpacker fails (for example on a newer %1 version), the compressed data is decoded directly.").arg(state.unpacker.sPacker),
+                                    true));
+
+        if (bIsUpx && bExternalUpx) {
+            listResult.append(_makeStep(KIND_EXTERNAL_UPX, nLayer, tr("Last fallback: the official UPX tool, which you configured."), true));
+        }
+    } else if (state.unpacker.bLooksLikeBrokenUpx || bIsUpx) {
+        listResult.append(_makeStep(KIND_REPAIR_UPX, nLayer, tr("The file has UPX's layout and entry code, but its section names or \"UPX!\" marker were changed.")));
+        listResult.append(_makeStep(KIND_DECOMPRESS_REBUILD, nLayer, tr("Unpacks the repaired file by decoding UPX's compressed data directly (needed when DiE's UPX unpacker does not support the version).")));
+
+        if (bExternalUpx) {
+            listResult.append(_makeStep(KIND_EXTERNAL_UPX, nLayer, tr("Last fallback: the official UPX tool, which you configured, on the repaired copy."), true));
+        }
+    } else if (_isProtector(state, &sProtector)) {
+        listResult.append(_makeStep(KIND_MANUAL_GUIDE, nLayer,
+                                    tr("%1 is a protector: it encrypts and virtualizes code and fights debuggers. That cannot be undone by reading the file, "
+                                       "so the assistant explains how to do it by hand.")
+                                        .arg(sProtector)));
+        return listResult;
+    } else if (!sPacker.isEmpty()) {
+        listResult.append(_makeStep(KIND_DECOMPRESS_REBUILD, nLayer,
+                                    tr("DiE names %1 but has no built-in unpacker for it. The generic decompressor tries the usual algorithms "
+                                       "(NRV2B/D/E, LZMA, aPLib, zlib, deflate, LZNT1) on the data the entry code points at.")
+                                        .arg(sPacker)));
+    } else {
+        listResult.append(_makeStep(KIND_DECOMPRESS_REBUILD, nLayer,
+                                    tr("No signature matched, but the evidence says packed (packing score %1/100). The generic decompressor tries the usual "
+                                       "algorithms (NRV2B/D/E, LZMA, aPLib, zlib, deflate, LZNT1) on the data the entry code points at.")
+                                        .arg(state.verdict.nPackingScore)));
+    }
+
+    STEP check = _makeStep(KIND_CHECK, nLayer, tr("Packers can be stacked; only a fresh scan shows whether the result is really clean."));
+    check.sInputPackers = state.verdict.listNamedPackers.join(", ");
+    check.nInputScore = state.verdict.nPackingScore;
+    listResult.append(check);
+
+    return listResult;
+}
+
+QList<HelperAssistant::STEP> HelperAssistant::_planCleanup(const STATE &state, bool bAfterUnpack) const
+{
+    QList<STEP> listResult;
+    const HelperEvidence::RESULT &evidence = state.evidence;
+    bool bHasTls = !evidence.listTLSCallbacks.isEmpty();
+
+    if (bAfterUnpack && !evidence.bIsNET) {
+        listResult.append(_makeStep(KIND_IMPORTS, 0, tr("After unpacking, the import table is often missing or still the packer's own small one.")));
+        listResult.append(_makeStep(KIND_FLAGS, 0, tr("Packed files almost always have writable + executable sections, and unpacked copies keep them.")));
+        listResult.append(_makeStep(KIND_TLS, 0, tr("Runs if the unpacked file has TLS callbacks.")));
+    } else {
+        if (_hasRwxSection(evidence) && !evidence.bIsNET) {
+            listResult.append(_makeStep(KIND_FLAGS, 0, tr("The file has writable + executable sections, which normal compilers do not produce.")));
+        }
+
+        if (bHasTls) {
+            listResult.append(_makeStep(KIND_TLS, 0, tr("The file has %1 TLS callback(s): code that runs before the entry point.").arg(evidence.listTLSCallbacks.count())));
+        }
+    }
+
+    bool bObfuscated = (state.verdict.nObfuscationScore >= 25) || !state.verdict.listNamedObfuscators.isEmpty();
+
+    if (evidence.bIsNET) {
+        // .NET: the native decoders (stack strings, API hashes) find nothing; the names are what is scrambled
+        if (m_options.bDecode && (!listResult.isEmpty() || bObfuscated || _isNetObfuscated(state))) {
+            listResult.append(_makeStep(KIND_NET_NAMES, 0,
+                                        (evidence.nNetObfuscatedNames > 0)
+                                            ? tr("%1 of the program's names are scrambled.").arg(evidence.nNetObfuscatedNames)
+                                            : tr("The file shows obfuscation signs (score %1/100).").arg(state.verdict.nObfuscationScore)));
+        }
+    } else if (m_options.bDecode) {
+        // always for native files: the quick checks behind the verdict cannot see strings built on the stack, XOR-encoded
+        // data or API hashes; only this deeper scan can
+        QString sWhy;
+
+        if (bObfuscated) {
+            sWhy = tr("The file shows obfuscation signs (score %1/100).").arg(state.verdict.nObfuscationScore);
+        } else if (bAfterUnpack) {
+            sWhy = tr("Hidden strings often only become readable after unpacking.");
+        } else {
+            sWhy = tr("The quick checks found no obfuscation, but they cannot see strings built on the stack, encoded data or API hashes; this scan can.");
+        }
+
+        listResult.append(_makeStep(KIND_DECODE, 0, sWhy));
+        listResult.append(_makeStep(KIND_LIBRARIES, 0, tr("Naming the library code separates it from the program's own code: the part worth reading.")));
+    }
+
+    if (!listResult.isEmpty()) {
+        bool bChangesFile = false;
+
+        for (const STEP &step : listResult) {
+            bChangesFile |= (step.kind == KIND_IMPORTS) || (step.kind == KIND_FLAGS) || (step.kind == KIND_TLS);
+        }
+
+        if (bChangesFile) {
+            listResult.append(_makeStep(KIND_SAVE, 0, tr("The result of all steps, under a clear name.")));
+        }
+
+        listResult.append(_makeStep(KIND_REPORT, 0, tr("A record of what was done and what is left.")));
+    }
+
+    return listResult;
+}
+
+void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords, const OPTIONS &options,
+                            const HelperHints &hints)
+{
+    clear();
+
+    m_options = options;
+    m_hints = hints;
+
+    if (sFileName.isEmpty() || !evidence.bIsValid) {
+        return;
+    }
+
+    m_original.sFileName = sFileName;
+    m_original.evidence = evidence;
+    m_original.listRecords = listRecords;
+    m_original.verdict = HelperVerdict::compute(evidence, listRecords);
+    m_original.unpacker = HelperUnpacker::detect(sFileName);
+    m_original.upx = HelperUpx::readPackHeader(sFileName);
+    m_original.bDatabaseLoaded = true;
+    m_data.current = m_original;
+    m_bIsValid = true;
+
+    bool bPacked = _isPacked(m_original);
+    QList<STEP> listLayer;
+    QString sProtector;
+
+    bool bNetObfuscated = !bPacked && evidence.bIsNET && _isNetObfuscated(m_original);
+
+    if (bPacked) {
+        listLayer = _planLayer(m_original, 1);
+    }
+
+    bool bCanUnpack = false;
+
+    for (const STEP &step : listLayer) {
+        bCanUnpack |= _isUnpackKind(step.kind);
+    }
+
+    m_data.listSteps = listLayer;
+
+    if (bCanUnpack) {
+        m_data.listSteps.append(_planCleanup(m_original, true));
+    } else if (bPacked) {
+        m_data.listSteps.append(_makeStep(KIND_REPORT, 0, tr("A record of what was found and the manual guide.")));
+    } else {
+        m_data.listSteps.append(_planCleanup(m_original, false));
+
+        if (bNetObfuscated) {
+            // obfuscated .NET: list the names, then explain how to read and clean the code (before the report)
+            QString sWhy = m_original.verdict.listNamedObfuscators.isEmpty()
+                               ? tr("The obfuscation is in the .NET names; this explains how to read the code anyway and how to clean it.")
+                               : tr("%1 obfuscates .NET code; this explains how to read the code anyway and how to clean it.").arg(m_original.verdict.listNamedObfuscators.first());
+
+            if (!m_data.listSteps.isEmpty() && (m_data.listSteps.last().kind == KIND_REPORT)) {
+                m_data.listSteps.insert(m_data.listSteps.count() - 1, _makeStep(KIND_MANUAL_GUIDE, 0, sWhy));
+            } else {
+                m_data.listSteps.append(_makeStep(KIND_MANUAL_GUIDE, 0, sWhy));
+                m_data.listSteps.append(_makeStep(KIND_REPORT, 0, tr("A record of what was found and the guide.")));
+            }
+        }
+    }
+
+    _updateCleanupTitles();
+
+    // --- the one sentence on top of the plan
+    qint32 nSteps = m_data.listSteps.count();
+    QString sName = m_original.verdict.listNamedPackers.value(0);
+
+    if (bCanUnpack) {
+        if (!sName.isEmpty()) {
+            m_sHeadline = tr("%1 detected. The plan below unpacks it and cleans the result (%2 steps; fallbacks only run if needed).").arg(sName).arg(nSteps);
+        } else {
+            m_sHeadline = tr("Packed by an unknown packer (packing score %1/100). The plan tries to decompress and rebuild it (%2 steps).")
+                              .arg(m_original.verdict.nPackingScore)
+                              .arg(nSteps);
+        }
+    } else if (bPacked && evidence.bIsNET) {
+        m_sHeadline = tr("Packed .NET program. Automatic .NET unpacking is not part of the assistant yet; it writes a manual guide.");
+    } else if (bPacked && _isProtector(m_original, &sProtector)) {
+        m_sHeadline = tr("%1 is a protector: it cannot be removed by static analysis. The assistant writes a manual guide with this file's addresses.").arg(sProtector);
+    } else if (bNetObfuscated) {
+        bool bChangesFile = false;
+
+        for (const STEP &step : m_data.listSteps) {
+            bChangesFile |= (step.kind == KIND_SAVE);
+        }
+
+        m_sHeadline = tr("Not packed: there is nothing to unpack. This .NET program is obfuscated in its names%1. The assistant lists them with readable "
+                         "stand-ins and explains how to read the code.%2")
+                          .arg((evidence.nNetObfuscatedNames > 0) ? tr(" (%1 scrambled)").arg(evidence.nNetObfuscatedNames) : QString())
+                          .arg(bChangesFile ? QString() : tr(" No new file is written: renaming the names in a copy is not part of the assistant yet."));
+    } else if (nSteps > 0) {
+        bool bLookOnly = true;
+
+        for (const STEP &step : m_data.listSteps) {
+            bLookOnly &= (step.kind == KIND_DECODE) || (step.kind == KIND_LIBRARIES) || (step.kind == KIND_REPORT);
+        }
+
+        m_sHeadline = bLookOnly ? tr("Not packed, and the quick checks found no obfuscation. The steps look deeper: hidden strings and API hashes "
+                                     "(the quick checks cannot see them), and the known library code, so the program's own code stands out.")
+                                : tr("Not packed. %1 step(s) apply to clean it up and document it.").arg(nSteps);
+    } else {
+        m_sHeadline = tr("Already clean: nothing to unpack or repair.");
+    }
+
+    m_data.mapLayerDone.clear();
+}
+
+void HelperAssistant::setOptions(const OPTIONS &options)
+{
+    bool bDecodeChanged = (options.bDecode != m_options.bDecode);
+    m_options = options;
+
+    if (isStarted() || !m_bIsValid) {
+        _updateCleanupTitles();
+        return;
+    }
+
+    if (bDecodeChanged) {
+        // the decode steps decide whether there is a plan at all for a clean file: plan again from the same inputs
+        STATE original = m_original;
+        HelperHints hints = m_hints;
+        start(original.sFileName, original.evidence, original.listRecords, options, hints);
+        return;
+    }
+
+    _updateCleanupTitles();
+}
+
+void HelperAssistant::setWorkFolder(const QString &sFolder)
+{
+    m_sWorkFolder = sFolder;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// State
+
+bool HelperAssistant::isValid() const
+{
+    return m_bIsValid;
+}
+
+bool HelperAssistant::isStarted() const
+{
+    for (const STEP &step : m_data.listSteps) {
+        if (step.status != STEP_TODO) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool HelperAssistant::isFinished() const
+{
+    return m_bIsValid && hasWork() && (getNextIndex() == -1);
+}
+
+bool HelperAssistant::hasWork() const
+{
+    return !m_data.listSteps.isEmpty();
+}
+
+QList<HelperAssistant::STEP> HelperAssistant::getSteps() const
+{
+    return m_data.listSteps;
+}
+
+qint32 HelperAssistant::getNextIndex() const
+{
+    for (qint32 i = 0; i < m_data.listSteps.count(); i++) {
+        if (m_data.listSteps.at(i).status == STEP_TODO) {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+QString HelperAssistant::getHeadline() const
+{
+    return m_sHeadline;
+}
+
+QString HelperAssistant::getWorkFolder() const
+{
+    return m_sWorkFolder;
+}
+
+QString HelperAssistant::getOriginalFileName() const
+{
+    return m_original.sFileName;
+}
+
+QString HelperAssistant::getFinalFileName() const
+{
+    return m_data.sFinalFileName;
+}
+
+QString HelperAssistant::getReportFileName() const
+{
+    return m_data.sReportFileName;
+}
+
+bool HelperAssistant::isStillPacked() const
+{
+    return _isPacked(m_data.current);
+}
+
+const HelperAssistant::STATE &HelperAssistant::getOriginalState() const
+{
+    return m_original;
+}
+
+const HelperAssistant::STATE &HelperAssistant::getCurrentState() const
+{
+    return m_data.current;
+}
+
+QStringList HelperAssistant::getWhatsLeft() const
+{
+    return m_data.listWhatsLeft;
+}
+
+QStringList HelperAssistant::getManualGuide() const
+{
+    return m_data.listGuide;
+}
+
+QString HelperAssistant::kindToString(KIND kind)
+{
+    switch (kind) {
+        case KIND_REPAIR_UPX: return tr("unpack");
+        case KIND_UNPACK_BUILTIN: return tr("unpack");
+        case KIND_DECOMPRESS_REBUILD: return tr("unpack");
+        case KIND_EXTERNAL_UPX: return tr("unpack");
+        case KIND_CHECK: return tr("check");
+        case KIND_MANUAL_GUIDE: return tr("guide");
+        case KIND_IMPORTS: return tr("clean-up");
+        case KIND_FLAGS: return tr("clean-up");
+        case KIND_TLS: return tr("clean-up");
+        case KIND_DECODE: return tr("decode");
+        case KIND_NET_NAMES: return tr("decode");
+        case KIND_LIBRARIES: return tr("decode");
+        case KIND_SAVE: return tr("save");
+        case KIND_REPORT: return tr("report");
+    }
+
+    return QString();
+}
+
+QString HelperAssistant::statusToString(STATUS status)
+{
+    switch (status) {
+        case STEP_TODO: return tr("to do");
+        case STEP_DONE: return tr("done");
+        case STEP_FAILED: return tr("failed");
+        case STEP_SKIPPED: return tr("skipped");
+    }
+
+    return QString();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Run
+
+QString HelperAssistant::_newFileName(const QString &sSlug)
+{
+    m_data.nFileCounter++;
+    QString sSuffix = QFileInfo(m_original.sFileName).suffix();
+
+    if (sSuffix.isEmpty()) {
+        sSuffix = m_original.evidence.bIsDll ? QString("dll") : QString("exe");
+    }
+
+    QString sFileName = QDir(m_sWorkFolder).filePath(QString("%1_%2.%3").arg(m_data.nFileCounter, 2, 10, QChar('0')).arg(sSlug, sSuffix));
+    QFile::remove(sFileName);
+
+    return sFileName;
+}
+
+HelperAssistant::STATE HelperAssistant::_analyze(const QString &sFileName, XBinary::PDSTRUCT *pPdStruct) const
+{
+    STATE result = {};
+    result.sFileName = sFileName;
+    result.evidence = HelperEvidence::analyze(sFileName);
+    result.listRecords = HelperScan::scanFile(sFileName, m_options.scanOptions, pPdStruct, &result.bDatabaseLoaded);
+    result.verdict = HelperVerdict::compute(result.evidence, result.listRecords);
+    result.unpacker = HelperUnpacker::detect(sFileName);
+    result.upx = HelperUpx::readPackHeader(sFileName);
+
+    return result;
+}
+
+static void _setCurrentFile(HelperAssistant::STATE *pState, const QString &sFileName)
+{
+    // a quick refresh after a step wrote a file (no DiE scan: the "Check" step does that)
+    pState->sFileName = sFileName;
+    pState->evidence = HelperEvidence::analyze(sFileName);
+    pState->listRecords.clear();
+    pState->verdict = HelperVerdict::compute(pState->evidence, pState->listRecords);
+    pState->unpacker = HelperUnpacker::detect(sFileName);
+    pState->upx = HelperUpx::readPackHeader(sFileName);
+}
+
+bool HelperAssistant::runNext(XBinary::PDSTRUCT *pPdStruct)
+{
+    if (!m_bIsValid || m_sWorkFolder.isEmpty()) {
+        return false;
+    }
+
+    qint32 nIndex = getNextIndex();
+
+    if (nIndex == -1) {
+        return false;
+    }
+
+    RUNDATA snapshot = m_data;
+
+    _runStep(nIndex, pPdStruct);
+
+    if (!XBinary::isPdStructNotCanceled(pPdStruct)) {
+        // undo the half-done step completely; it stays pending
+        m_data = snapshot;
+        m_data.listSteps[nIndex].sResult = tr("Cancelled. Press \"Next step\" or the main button to run it again.");
+        return false;
+    }
+
+    // the fallbacks of a layer that is unpacked now are not needed: mark them at once, so "next" is a step that runs
+    for (STEP &step : m_data.listSteps) {
+        if ((step.status == STEP_TODO) && _isUnpackKind(step.kind) && m_data.mapLayerDone.value(step.nLayer)) {
+            step.status = STEP_SKIPPED;
+            step.sResult = tr("Not needed: an earlier step already unpacked this layer.");
+        }
+    }
+
+    return true;
+}
+
+void HelperAssistant::runAll(XBinary::PDSTRUCT *pPdStruct)
+{
+    qint32 nProgressIndex = XBinary::getFreeIndex(pPdStruct);
+    XBinary::setPdStructInit(pPdStruct, nProgressIndex, m_data.listSteps.count());
+
+    while (XBinary::isPdStructNotCanceled(pPdStruct)) {
+        qint32 nIndex = getNextIndex();
+
+        if (nIndex == -1) {
+            break;
+        }
+
+        XBinary::setPdStructTotal(pPdStruct, nProgressIndex, m_data.listSteps.count());
+        XBinary::setPdStructCurrent(pPdStruct, nProgressIndex, nIndex);
+        XBinary::setPdStructStatus(pPdStruct, nProgressIndex, tr("Step %1 of %2: %3").arg(nIndex + 1).arg(m_data.listSteps.count()).arg(m_data.listSteps.at(nIndex).sTitle));
+
+        if (!runNext(pPdStruct)) {
+            break;
+        }
+    }
+
+    XBinary::setPdStructFinished(pPdStruct, nProgressIndex);
+}
+
+void HelperAssistant::_runStep(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
+{
+    KIND kind = m_data.listSteps.at(nIndex).kind;
+
+    switch (kind) {
+        case KIND_REPAIR_UPX:
+        case KIND_UNPACK_BUILTIN: _runUnpack(&m_data.listSteps[nIndex], pPdStruct); break;
+        case KIND_DECOMPRESS_REBUILD: _runDecompress(&m_data.listSteps[nIndex], pPdStruct); break;
+        case KIND_EXTERNAL_UPX: _runExternalUpx(&m_data.listSteps[nIndex], pPdStruct); break;
+        case KIND_CHECK: _runCheck(nIndex, pPdStruct); break;  // may insert steps
+        case KIND_MANUAL_GUIDE: {
+            m_data.listGuide = _buildManualGuide(m_data.current);
+            STEP &step = m_data.listSteps[nIndex];
+            step.status = STEP_DONE;
+            step.sResult = tr("%1 instructions written (shown below and in the report).").arg(m_data.listGuide.count());
+            step.listLog = m_data.listGuide;
+            break;
+        }
+        case KIND_IMPORTS:
+        case KIND_FLAGS:
+        case KIND_TLS: _runCleanup(&m_data.listSteps[nIndex], pPdStruct); break;
+        case KIND_DECODE: _runDecode(&m_data.listSteps[nIndex], pPdStruct); break;
+        case KIND_NET_NAMES: _runNetNames(&m_data.listSteps[nIndex], pPdStruct); break;
+        case KIND_LIBRARIES: _runLibraries(&m_data.listSteps[nIndex], pPdStruct); break;
+        case KIND_SAVE: _runSave(&m_data.listSteps[nIndex]); break;
+        case KIND_REPORT: _runReport(&m_data.listSteps[nIndex]); break;
+    }
+}
+
+void HelperAssistant::_runUnpack(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
+{
+    bool bRepair = (pStep->kind == KIND_REPAIR_UPX);
+    QString sInput = m_data.current.sFileName;
+    QString sOutput = _newFileName(bRepair ? QString("repaired") : QString("unpacked"));
+
+    HelperUnpacker::RESULT result = bRepair ? HelperUnpacker::repairUpx(sInput, sOutput, pPdStruct) : HelperUnpacker::unpack(sInput, sOutput, pPdStruct);
+    pStep->listLog = result.listLog;
+
+    if (!result.bSuccess || !QFileInfo::exists(sOutput)) {
+        pStep->status = STEP_FAILED;
+        pStep->sResult = result.sError.isEmpty() ? tr("The unpacker produced no file.") : result.sError;
+        QFile::remove(sOutput);
+        return;
+    }
+
+    pStep->status = STEP_DONE;
+    pStep->sOutput = sOutput;
+    _setCurrentFile(&m_data.current, sOutput);
+
+    if (bRepair && m_data.current.upx.bIsValid) {
+        pStep->sResult = tr("Header repaired. The file is still packed; the next step unpacks it.");
+    } else {
+        m_data.mapLayerDone[pStep->nLayer] = true;
+        pStep->sResult = tr("Unpacked: %1 (%2 bytes).").arg(QFileInfo(sOutput).fileName()).arg(QFileInfo(sOutput).size());
+    }
+}
+
+void HelperAssistant::_runDecompress(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
+{
+    QString sInput = m_data.current.sFileName;
+    HelperDecompressor::RESULT scan = HelperDecompressor::scan(sInput, pPdStruct);
+    pStep->listLog = scan.listLog.mid(0, 40);
+
+    if (!scan.bIsValid) {
+        pStep->status = STEP_FAILED;
+        pStep->sResult = scan.sError;
+        return;
+    }
+
+    // UPX: the stream whose size matches the pack header is the payload; otherwise the best-scored blob
+    HelperUpx::PACKINFO packInfo = HelperUpx::readPackHeader(sInput);
+    qint32 nChosen = -1;
+    bool bIsUpxStream = false;
+
+    if (packInfo.bIsValid) {
+        for (qint32 i = 0; i < scan.listBlobs.count(); i++) {
+            if ((qint64)packInfo.nUncompressedSize == scan.listBlobs.at(i).baData.size()) {
+                nChosen = i;
+                bIsUpxStream = true;
+                break;
+            }
+        }
+    }
+
+    if (nChosen == -1) {
+        for (qint32 i = 0; i < scan.listBlobs.count(); i++) {
+            const HelperDecompressor::BLOB &candidate = scan.listBlobs.at(i);
+
+            if (m_data.stUsedBlobs.contains(_blobKey(candidate))) {
+                // the same data an earlier layer already decompressed: a leftover, not a new layer
+                pStep->listLog.append(tr("Skipped %1 at %2: same data as an earlier layer").arg(HelperDecompressor::algoToString(candidate.algo), _hex(candidate.nOffset)));
+                continue;
+            }
+
+            if ((candidate.nScore >= N_MIN_BLOB_SCORE) && (candidate.baData.size() >= N_MIN_BLOB_SIZE)) {
+                nChosen = i;
+                break;
+            }
+        }
+    }
+
+    if (nChosen == -1) {
+        pStep->status = STEP_FAILED;
+        pStep->sResult = scan.listBlobs.isEmpty() ? tr("No compressed data recognised (tried NRV2B/D/E, LZMA, aPLib, zlib, deflate, LZNT1). The data may be encrypted rather than compressed.")
+                                                  : tr("Only weak candidates found (best score %1/100); none is reliable enough to build a file from.").arg(scan.listBlobs.first().nScore);
+        return;
+    }
+
+    HelperDecompressor::BLOB blob = scan.listBlobs.at(nChosen);
+    m_data.stUsedBlobs.insert(_blobKey(blob));
+    QString sOutput = _newFileName(QString("rebuilt"));
+    pStep->listLog.append(tr("Chosen: %1 at %2 -> %3 bytes (score %4) %5")
+                              .arg(HelperDecompressor::algoToString(blob.algo), _hex(blob.nOffset))
+                              .arg(blob.baData.size())
+                              .arg(blob.nScore)
+                              .arg(blob.sDetails));
+
+    // a complete EXE/DLL inside (droppers, "packers" that compress the whole file): that file IS the result
+    if (blob.baData.startsWith("MZ") && blob.sDetails.contains("PE image")) {
+        QFile file(sOutput);
+
+        if (file.open(QIODevice::WriteOnly) && (file.write(blob.baData) == blob.baData.size())) {
+            file.close();
+            pStep->status = STEP_DONE;
+            pStep->sOutput = sOutput;
+            pStep->sResult = tr("The compressed data is a complete EXE/DLL (%1, %2 bytes); saved it as the result.").arg(HelperDecompressor::algoToString(blob.algo)).arg(blob.baData.size());
+            m_data.mapLayerDone[pStep->nLayer] = true;
+            _setCurrentFile(&m_data.current, sOutput);
+        } else {
+            pStep->status = STEP_FAILED;
+            pStep->sResult = tr("Cannot write %1").arg(sOutput);
+        }
+
+        return;
+    }
+
+    // entry point of the result: the best original-entry-point candidate of the static OEP finder
+    HelperOepFinder::RESULT oep = HelperOepFinder::find(sInput, pPdStruct);
+    qint64 nOepRVA = oep.listCandidates.isEmpty() ? -1 : oep.listCandidates.first().nRVA;
+
+    HelperRebuild::OPTIONS options = {};
+    options.nOEP = (nOepRVA >= 0) ? (XADDR)(m_data.current.evidence.nImageBase + nOepRVA) : 0;
+    options.nTargetRVA = -1;
+    // only when the import table is missing: a complete one (e.g. restored by an outer UPX layer) must not be
+    // replaced by a leftover loader table found in the packer's data
+    options.bRebuildImports = (m_data.current.evidence.nImportFunctions <= N_IMPORTS_COMPLETE);
+    options.bFixChecksum = true;
+    options.bRestoreCharacteristics = true;
+
+    QByteArray baData = blob.baData;
+    QStringList listUpxLog;
+    QList<HelperUpx::ORIGINAL_SECTION> listOriginalSections;
+    qint64 nUpxStreamRVA = -1;
+
+    if (bIsUpxStream) {
+        for (const HelperEvidence::SECTION &section : m_data.current.evidence.listSections) {
+            if ((section.nIndex >= 0) && (section.nRawSize == 0)) {
+                nUpxStreamRVA = section.nRVA;
+                break;
+            }
+        }
+
+        bIsUpxStream = (nUpxStreamRVA > 0) && HelperUpx::unfilter(&baData, nUpxStreamRVA, packInfo, &listOriginalSections, &listUpxLog);
+    }
+
+    if (bIsUpxStream) {
+        options.bRebuildImports = false;  // UPX's own packed import list is used instead (finishRebuiltFile)
+    }
+
+    HelperRebuild::RESULT rebuild = HelperRebuild::rebuildWithBlob(sInput, sOutput, baData, options, pPdStruct);
+
+    if (rebuild.bSuccess && bIsUpxStream) {
+        HelperUpx::finishRebuiltFile(sOutput, sInput, baData, nUpxStreamRVA, listOriginalSections, &listUpxLog);
+    } else if (rebuild.bSuccess) {
+        // the packer's code no longer runs (the entry point is the original one), so its compressed data is dead
+        // weight; left in place it would still look "packed" and be decompressed again as a fake second layer
+        QString sCleared = _clearLeftoverStream(sInput, blob.nOffset, blob.nCompressedSize, sOutput);
+
+        if (!sCleared.isEmpty()) {
+            listUpxLog.append(sCleared);
+        }
+    }
+
+    pStep->listLog.append(tr("Entry point: %1").arg((nOepRVA >= 0) ? QString("%1 (%2)").arg(_hex(options.nOEP), oep.listCandidates.first().sRule) : tr("unchanged (no candidate)")));
+    pStep->listLog.append(listUpxLog);
+    pStep->listLog.append(rebuild.listLog);
+
+    if (!rebuild.bSuccess) {
+        pStep->status = STEP_FAILED;
+        pStep->sResult = rebuild.sError;
+        QFile::remove(sOutput);
+        return;
+    }
+
+    pStep->status = STEP_DONE;
+    pStep->sOutput = sOutput;
+    pStep->sResult = tr("%1 data at %2 decompressed (%3 -> %4 bytes)%5; entry point %6.")
+                         .arg(HelperDecompressor::algoToString(blob.algo), _hex(blob.nOffset))
+                         .arg(blob.nCompressedSize)
+                         .arg(blob.baData.size())
+                         .arg(bIsUpxStream ? tr(", UPX imports/relocations/section names restored") : QString())
+                         .arg((nOepRVA >= 0) ? _hex(options.nOEP) : tr("unchanged"));
+    m_data.mapLayerDone[pStep->nLayer] = true;
+    _setCurrentFile(&m_data.current, sOutput);
+}
+
+void HelperAssistant::_runExternalUpx(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
+{
+    if (!QFileInfo(m_options.sUpxPath).isFile()) {
+        pStep->status = STEP_FAILED;
+        pStep->sResult = tr("upx.exe not found: %1 (Options -> Helper)").arg(QDir::toNativeSeparators(m_options.sUpxPath));
+        return;
+    }
+
+    QString sOutput = _newFileName(QString("upx_d"));
+    QString sCopy = sOutput + QString(".input.tmp");  // the tool only ever gets a copy
+    QFile::remove(sCopy);
+
+    if (!QFile::copy(m_data.current.sFileName, sCopy)) {
+        pStep->status = STEP_FAILED;
+        pStep->sResult = tr("Cannot create a working copy in %1").arg(QDir::toNativeSeparators(m_sWorkFolder));
+        return;
+    }
+
+    QStringList listArguments = {"-d", "-o", sOutput, sCopy};
+    pStep->listLog.append(QString("%1 %2").arg(QDir::toNativeSeparators(m_options.sUpxPath), listArguments.join(' ')));
+
+    QProcess process;
+    process.setProcessChannelMode(QProcess::MergedChannels);
+    process.start(m_options.sUpxPath, listArguments);
+    qint32 nExitCode = -1;
+
+    if (process.waitForStarted(10000)) {
+        bool bCancelled = false;
+
+        while (!process.waitForFinished(200)) {
+            if (!XBinary::isPdStructNotCanceled(pPdStruct)) {
+                process.kill();
+                process.waitForFinished(2000);
+                bCancelled = true;
+                break;
+            }
+        }
+
+        if (!bCancelled) {
+            nExitCode = process.exitCode();
+            pStep->listLog.append(QString::fromLocal8Bit(process.readAll()).trimmed().split('\n'));
+        }
+    } else {
+        pStep->listLog.append(tr("Cannot start: %1").arg(process.errorString()));
+    }
+
+    QFile::remove(sCopy);
+
+    if ((nExitCode != 0) || !QFileInfo::exists(sOutput)) {
+        pStep->status = STEP_FAILED;
+        pStep->sResult = tr("upx -d failed (exit code %1).").arg(nExitCode);
+        QFile::remove(sOutput);
+        return;
+    }
+
+    pStep->status = STEP_DONE;
+    pStep->sOutput = sOutput;
+    pStep->sResult = tr("Unpacked by upx -d: %1.").arg(QFileInfo(sOutput).fileName());
+    m_data.mapLayerDone[pStep->nLayer] = true;
+    _setCurrentFile(&m_data.current, sOutput);
+}
+
+void HelperAssistant::_runCheck(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
+{
+    qint32 nLayer = m_data.listSteps.at(nIndex).nLayer;
+    STATE before = m_data.current;  // the layer's input when nothing worked; the unpacked file otherwise
+
+    if (!m_data.mapLayerDone.value(nLayer)) {
+        STEP &step = m_data.listSteps[nIndex];
+        step.status = STEP_FAILED;
+        step.sResult = tr("No static method could unpack this layer.");
+        m_data.listWhatsLeft.append(tr("Layer %1 (%2) is still packed: static unpacking failed. Follow the manual guide.").arg(nLayer).arg(_protectedSummary(before)));
+        m_data.listSteps.insert(nIndex + 1, _makeStep(KIND_MANUAL_GUIDE, nLayer, tr("Static unpacking failed for this layer.")));
+        return;
+    }
+
+    STATE result = _analyze(m_data.current.sFileName, pPdStruct);
+    m_data.current = result;
+
+    STEP &step = m_data.listSteps[nIndex];
+    step.listLog.append(tr("File: %1").arg(QFileInfo(result.sFileName).fileName()));
+    step.listLog.append(tr("Verdict: %1 (packing %2/100, obfuscation %3/100)").arg(result.verdict.sShort).arg(result.verdict.nPackingScore).arg(result.verdict.nObfuscationScore));
+
+    for (const XScanEngine::SCANSTRUCT &record : result.listRecords) {
+        if (!record.sName.isEmpty()) {
+            step.listLog.append(tr("DiE: %1").arg(HelperVerdict::getRecordTitle(record)));
+        }
+    }
+
+    if (!result.bDatabaseLoaded) {
+        step.listLog.append(tr("The DiE database could not be loaded; the check used the Helper evidence only."));
+    }
+
+    if (!_isPacked(result)) {
+        step.status = STEP_DONE;
+        step.sResult = (result.verdict.nPackingScore < 25)
+                           ? tr("Clean: %1 (packing score %2/100).").arg(result.verdict.sShort).arg(result.verdict.nPackingScore)
+                           : tr("Unpacked: no packer is left, only weak signs (packing score %1/100), usually leftovers of the packer's own sections.")
+                                 .arg(result.verdict.nPackingScore);
+        return;
+    }
+
+    // still packed: progress = another packer name, or a clearly lower packing score than this layer's input
+    bool bProgress = (result.verdict.listNamedPackers.join(", ") != step.sInputPackers) || (result.verdict.nPackingScore <= step.nInputScore - N_PROGRESS_SCORE);
+
+    if (bProgress && (nLayer < N_MAX_LAYERS)) {
+        step.status = STEP_DONE;
+        step.sResult = tr("Another layer found inside: %1. Steps for it were added below.").arg(_protectedSummary(result));
+
+        QList<STEP> listNew = _planLayer(result, nLayer + 1);  // ends with its own CHECK, or is a manual guide
+
+        for (qint32 i = 0; i < listNew.count(); i++) {
+            m_data.listSteps.insert(nIndex + 1 + i, listNew.at(i));  // (invalidates "step")
+        }
+
+        return;
+    }
+
+    step.status = STEP_DONE;
+    step.sResult = bProgress ? tr("Still packed after %1 layers (%2).").arg(nLayer).arg(_protectedSummary(result))
+                             : tr("Still looks packed (%1): unpacking made no visible progress.").arg(_protectedSummary(result));
+    m_data.listWhatsLeft.append(tr("The result still looks packed (%1). Follow the manual guide.").arg(_protectedSummary(result)));
+    m_data.listSteps.insert(nIndex + 1, _makeStep(KIND_MANUAL_GUIDE, nLayer, tr("The automatic steps did not get a clean file.")));
+}
+
+void HelperAssistant::_runCleanup(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
+{
+    const STATE &state = m_data.current;
+
+    if (_isPacked(state)) {
+        pStep->status = STEP_SKIPPED;
+        pStep->sResult = tr("Not done: the file is still packed, and its unpacking code needs it as it is.");
+        return;
+    }
+
+    QString sInput = state.sFileName;
+    HelperPeSurgery::RESULT result = {};
+    QString sOutput;
+
+    if (pStep->kind == KIND_IMPORTS) {
+        if (state.evidence.nImportFunctions > N_IMPORTS_COMPLETE) {
+            pStep->status = STEP_SKIPPED;
+            pStep->sResult = tr("Not needed: the import table lists %1 functions from %2 libraries.").arg(state.evidence.nImportFunctions).arg(state.evidence.nImportLibraries);
+            return;
+        }
+
+        sOutput = _newFileName(QString("imports"));
+        HelperRebuild::RESULT rebuild = HelperRebuild::reconstructImports(sInput, sOutput, pPdStruct);
+        result.bSuccess = rebuild.bSuccess;
+        result.sError = rebuild.sError;
+        result.listLog = rebuild.listLog;
+
+        if (!rebuild.bSuccess) {
+            pStep->status = STEP_SKIPPED;
+            pStep->sResult = tr("Could not rebuild: %1").arg(rebuild.sError);
+            pStep->listLog = rebuild.listLog;
+            m_data.listWhatsLeft.append(tr("The import table is missing (%1 functions) and no leftover import data was found. To restore it by hand: inside a virtual machine, "
+                                           "run the ORIGINAL file in x64dbg to its original entry point, then use Scylla (IAT Autosearch, Get Imports, Dump, Fix Dump).")
+                                            .arg(state.evidence.nImportFunctions));
+            QFile::remove(sOutput);
+            return;
+        }
+    } else if (pStep->kind == KIND_FLAGS) {
+        if (!_hasRwxSection(state.evidence)) {
+            pStep->status = STEP_SKIPPED;
+            pStep->sResult = tr("Not needed: no section is writable and executable.");
+            return;
+        }
+
+        sOutput = _newFileName(QString("flags"));
+        result = HelperPeSurgery::restoreSectionFlags(sInput, sOutput);
+
+        if (!result.bSuccess) {
+            pStep->status = STEP_SKIPPED;
+            pStep->sResult = result.sError;
+            pStep->listLog = result.listLog;
+            QFile::remove(sOutput);
+            return;
+        }
+    } else if (pStep->kind == KIND_TLS) {
+        if (state.evidence.listTLSCallbacks.isEmpty()) {
+            pStep->status = STEP_SKIPPED;
+            pStep->sResult = tr("Not needed: the file has no TLS callbacks.");
+            return;
+        }
+
+        if (m_options.tlsMode == TLS_LEAVE) {
+            pStep->status = STEP_SKIPPED;
+            pStep->sResult = tr("Left as is (your choice): %1 TLS callback(s) still run before the entry point.").arg(state.evidence.listTLSCallbacks.count());
+            m_data.listWhatsLeft.append(tr("%1 TLS callback(s) were left in place; they run before the entry point (often anti-debug).").arg(state.evidence.listTLSCallbacks.count()));
+            return;
+        }
+
+        sOutput = _newFileName((m_options.tlsMode == TLS_NEUTRALIZE) ? QString("tls_neutralized") : QString("tls_removed"));
+        result = (m_options.tlsMode == TLS_NEUTRALIZE) ? HelperPeSurgery::neutralizeTlsCallbacks(sInput, sOutput) : HelperPeSurgery::removeTls(sInput, sOutput);
+
+        if (!result.bSuccess) {
+            pStep->status = STEP_FAILED;
+            pStep->sResult = result.sError;
+            pStep->listLog = result.listLog;
+            QFile::remove(sOutput);
+            return;
+        }
+    }
+
+    pStep->status = STEP_DONE;
+    pStep->sOutput = sOutput;
+    pStep->listLog = result.listLog;
+    pStep->sResult = result.listLog.isEmpty() ? tr("Done.") : result.listLog.value((result.listLog.count() > 1) ? 1 : 0);
+
+    if (pStep->bMayBreak) {
+        pStep->sResult += QString(" ") + tr("(May change how the program behaves.)");
+    }
+
+    _setCurrentFile(&m_data.current, sOutput);
+}
+
+void HelperAssistant::_runDecode(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
+{
+    const STATE &state = m_data.current;
+
+    if (_isPacked(state)) {
+        pStep->status = STEP_SKIPPED;
+        pStep->sResult = tr("Not done: the file is still packed, so its strings are still compressed.");
+        return;
+    }
+
+    m_data.listDecoded.clear();
+
+    HelperStrings::RESULT strings = HelperStrings::recover(state.sFileName, pPdStruct);
+    qint32 nStrings = 0;
+
+    if (strings.bIsValid) {
+        HelperReport::EXTRA extra = {};
+        extra.sTitle = tr("Recovered strings");
+        extra.listHeaders = {tr("Score"), tr("Method"), tr("Address"), tr("String")};
+
+        for (const HelperStrings::RECORD &record : strings.listRecords) {
+            if (extra.listRows.count() >= N_REPORT_STRINGS) {
+                break;
+            }
+
+            extra.listRows.append({QString::number(record.nScore), record.sMethod, ((record.nAddress != (XADDR)-1) && record.nAddress) ? _hex(record.nAddress) : QString(), record.sString});
+        }
+
+        nStrings = strings.listRecords.count();
+        m_data.nDecodedStrings = nStrings;
+        m_data.listDecoded.append(extra);
+    } else {
+        pStep->listLog.append(tr("Strings: %1").arg(strings.sError));
+    }
+
+    HelperApiHash::RESULT hashes = HelperApiHash::scan(state.sFileName, pPdStruct);
+    qint32 nHashes = 0;
+    qint32 nCallSites = 0;
+
+    if (hashes.bIsValid) {
+        HelperReport::EXTRA extra = {};
+        extra.sTitle = tr("API hashes and dynamic API calls");
+        extra.listHeaders = {tr("Kind"), tr("Address"), tr("Value / callee"), tr("API / argument")};
+
+        for (const HelperApiHash::HIT &hit : hashes.listHits) {
+            extra.listRows.append({tr("hash (%1)").arg(hit.sAlgorithm), _hex(hit.nAddress ? hit.nAddress : hit.nOffset), QString("0x%1").arg(hit.nHash, 8, 16, QChar('0')),
+                                   hit.sLibrary.isEmpty() ? hit.sFunction : QString("%1!%2").arg(hit.sLibrary, hit.sFunction)});
+        }
+
+        for (const HelperApiHash::CALLSITE &callSite : hashes.listCallSites) {
+            extra.listRows.append({tr("call site"), _hex(callSite.nAddress), callSite.sCallee, callSite.sArgument});
+        }
+
+        nHashes = hashes.listHits.count();
+        nCallSites = hashes.listCallSites.count();
+
+        QStringList listHashed;
+
+        for (const HelperApiHash::HIT &hit : hashes.listHits) {
+            if (!listHashed.contains(hit.sFunction)) {
+                listHashed.append(hit.sFunction);
+            }
+        }
+
+        m_data.listHashedApis = listHashed;
+
+        if (!extra.listRows.isEmpty()) {
+            m_data.listDecoded.append(extra);
+        }
+
+        if (!hashes.sError.isEmpty()) {
+            pStep->listLog.append(tr("API hashes: %1").arg(hashes.sError));
+        }
+    } else {
+        pStep->listLog.append(tr("API hashes: %1").arg(hashes.sError));
+    }
+
+    pStep->status = STEP_DONE;
+    pStep->sResult = tr("%1 hidden string(s), %2 API hash(es), %3 dynamic API call(s) found; they are in the report.").arg(nStrings).arg(nHashes).arg(nCallSites);
+
+    for (qint32 i = 0; (i < strings.listRecords.count()) && (i < 15); i++) {
+        pStep->listLog.append(QString("%1: %2").arg(strings.listRecords.at(i).sMethod, strings.listRecords.at(i).sString));
+    }
+}
+
+void HelperAssistant::_runNetNames(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
+{
+    const STATE &state = m_data.current;
+    HelperNetInfo::RESULT net = HelperNetInfo::analyze(state.sFileName, pPdStruct);
+
+    if (!net.bIsValid) {
+        pStep->status = STEP_FAILED;
+        pStep->sResult = net.sError;
+        return;
+    }
+
+    m_data.listDecoded.clear();
+
+    qint32 nObfuscated = 0;
+    HelperReport::EXTRA names = {};
+    names.sTitle = tr("Scrambled .NET names and readable stand-ins");
+    names.listHeaders = {tr("Kind"), tr("Scrambled name"), tr("Readable stand-in")};
+
+    for (const HelperNetInfo::NAME &name : net.listNames) {
+        if (name.bObfuscated) {
+            nObfuscated++;
+
+            if (names.listRows.count() < N_REPORT_NAMES) {
+                names.listRows.append({name.sKind, name.sOriginal, name.sAlias});
+            }
+
+            if (pStep->listLog.count() < 15) {
+                pStep->listLog.append(QString("%1 %2 -> %3").arg(name.sKind, name.sOriginal, name.sAlias));
+            }
+        }
+    }
+
+    if (!names.listRows.isEmpty()) {
+        m_data.listDecoded.append(names);
+    }
+
+    if (!net.listMarkers.isEmpty()) {
+        HelperReport::EXTRA markers = {};
+        markers.sTitle = tr("Obfuscator / protector markers");
+        markers.listHeaders = {tr("Marker"), tr("Evidence")};
+
+        for (const HelperNetInfo::MARKER &marker : net.listMarkers) {
+            markers.listRows.append({marker.sName, marker.sDetails});
+            pStep->listLog.append(tr("Marker: %1 (%2)").arg(marker.sName, marker.sDetails));
+        }
+
+        m_data.listDecoded.append(markers);
+    }
+
+    if (!net.listTopEntropyMethods.isEmpty()) {
+        HelperReport::EXTRA methods = {};
+        methods.sTitle = tr("Method bodies with the highest entropy (encrypted ones stand out above ~7)");
+        methods.listHeaders = {tr("Method"), tr("IL size"), tr("Entropy"), tr("File offset")};
+
+        for (const HelperNetInfo::METHOD &method : net.listTopEntropyMethods) {
+            methods.listRows.append({method.sName, QString::number(method.nSize), QString::number(method.dEntropy, 'f', 2), _hex(method.nOffset)});
+        }
+
+        m_data.listDecoded.append(methods);
+    }
+
+    if (!net.listUserStrings.isEmpty()) {
+        HelperReport::EXTRA strings = {};
+        strings.sTitle = tr("The program's own text strings (#US heap)");
+        strings.listHeaders = {tr("String")};
+
+        for (const QString &sString : net.listUserStrings) {
+            if (strings.listRows.count() >= N_REPORT_STRINGS) {
+                break;
+            }
+
+            strings.listRows.append({sString});
+        }
+
+        m_data.listDecoded.append(strings);
+    }
+
+    if (nObfuscated > 0) {
+        m_data.listWhatsLeft.append(tr("%1 .NET names are still scrambled in the file. Read the code in ILSpy (it never runs the file) with the readable "
+                                       "stand-ins from the report next to it. A copy with readable names needs de4dot (archived; its string decryption runs "
+                                       "code from the sample, so only inside a virtual machine) until the assistant can rename them itself.")
+                                        .arg(nObfuscated));
+    }
+
+    pStep->status = STEP_DONE;
+    pStep->sResult = tr("%1 scrambled name(s) of %2, %3 marker(s), %4 text string(s); listed in the report with readable stand-ins.")
+                         .arg(nObfuscated)
+                         .arg(net.listNames.count())
+                         .arg(net.listMarkers.count())
+                         .arg(net.listUserStrings.count());
+}
+
+void HelperAssistant::_runLibraries(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
+{
+    const STATE &state = m_data.current;
+
+    if (_isPacked(state)) {
+        pStep->status = STEP_SKIPPED;
+        pStep->sResult = tr("Not done: the file is still packed, so its code is still compressed.");
+        return;
+    }
+
+    HelperLibSigs::RESULT result = HelperLibSigs::identify(state.sFileName, pPdStruct);
+    pStep->listLog = result.listLog;
+
+    if (!result.bIsValid) {
+        pStep->status = STEP_SKIPPED;
+        pStep->sResult = result.sError;
+        return;
+    }
+
+    QStringList listLibraries;
+
+    if (!result.listLibraries.isEmpty()) {
+        HelperReport::EXTRA libraries = {};
+        libraries.sTitle = tr("Library code inside the file (recognised by signatures)");
+        libraries.listHeaders = {tr("Library"), tr("Functions recognised"), tr("Signature set")};
+
+        for (const HelperLibSigs::LIBRARY &library : result.listLibraries) {
+            QString sName = library.sDescription.isEmpty() ? library.sKey : library.sDescription;
+            libraries.listRows.append({sName, QString::number(library.nFunctions), library.sKey});
+            listLibraries.append(QString("%1 (%2)").arg(sName.section(';', 0, 0)).arg(library.nFunctions));
+        }
+
+        m_data.listDecoded.append(libraries);
+
+        HelperReport::EXTRA functions = {};
+        functions.sTitle = tr("Library functions");
+        functions.listHeaders = {tr("Address"), tr("Name"), tr("Library"), tr("Size")};
+
+        for (const HelperLibSigs::MATCH &match : result.listMatches) {
+            functions.listRows.append({_hex(match.nAddress), match.sName, match.sLibrary, QString::number(match.nSize)});
+        }
+
+        m_data.listDecoded.append(functions);
+    }
+
+    pStep->status = STEP_DONE;
+
+    if (result.listMatches.isEmpty()) {
+        pStep->sResult = result.sAdvice.isEmpty() ? tr("No library function recognised (%1 signature(s) tried).").arg(result.nSignatures) : result.sAdvice;
+    } else {
+        pStep->sResult = tr("%1 library function(s) named: %2. Built with %3.")
+                             .arg(result.listMatches.count())
+                             .arg(listLibraries.join(", "))
+                             .arg(result.listToolchains.isEmpty() ? tr("an unknown toolchain") : HelperLibSigs::toolchainsToString(result.listToolchains));
+
+        if (!result.sAdvice.isEmpty()) {
+            pStep->sResult += QString(" ") + result.sAdvice;
+        }
+    }
+}
+
+void HelperAssistant::_runSave(STEP *pStep)
+{
+    if (m_data.current.sFileName == m_original.sFileName) {
+        pStep->status = STEP_SKIPPED;
+        pStep->sResult = tr("Nothing was changed, so there is no new file.");
+        return;
+    }
+
+    QFileInfo fileInfo(m_original.sFileName);
+    bool bPacked = _isPacked(m_data.current);
+    QString sSuffix = fileInfo.suffix().isEmpty() ? QString() : QString(".") + fileInfo.suffix();
+    QString sFinal = QDir(m_sWorkFolder).filePath(QString("%1.%2%3").arg(fileInfo.completeBaseName(), bPacked ? QString("partial") : QString("clean"), sSuffix));
+
+    HelperPeSurgery::RESULT result = HelperPeSurgery::fixChecksum(m_data.current.sFileName, sFinal);
+    pStep->listLog = result.listLog;
+
+    if (!result.bSuccess) {
+        pStep->status = STEP_FAILED;
+        pStep->sResult = result.sError;
+        return;
+    }
+
+    pStep->status = STEP_DONE;
+    pStep->sOutput = sFinal;
+    pStep->sResult = bPacked ? tr("Saved %1 (partly unpacked: still packed).").arg(QFileInfo(sFinal).fileName()) : tr("Saved %1.").arg(QFileInfo(sFinal).fileName());
+    m_data.sFinalFileName = sFinal;
+
+    // the final verdict comes from a full scan of the saved file
+    m_data.current = _analyze(sFinal, nullptr);
+}
+
+void HelperAssistant::_addRemainingClues()
+{
+    // "What is left" must also name what the steps did not touch: anti-analysis and obfuscation clues that are
+    // still in the final file (the decoders only write the report, they do not change code)
+    const STATE &state = m_data.current;
+
+    if (_isPacked(state)) {
+        return;  // the manual guide covers a still-packed file
+    }
+
+    // a lone low-severity clue (IsDebuggerPresent, which every MSVC runtime imports) is normal, not something "left"
+    bool bRealAntiAnalysis = false;
+
+    for (const HelperEvidence::INDICATOR &indicator : state.evidence.listIndicators) {
+        bRealAntiAnalysis |= (indicator.category == HelperEvidence::CATEGORY_ANTIANALYSIS) && (indicator.severity >= HelperEvidence::SEVERITY_MEDIUM) &&
+                             (indicator.sId != QString("tls_callbacks"));
+    }
+
+    for (const HelperEvidence::INDICATOR &indicator : state.evidence.listIndicators) {
+        bool bAnti = (indicator.category == HelperEvidence::CATEGORY_ANTIANALYSIS) && (bRealAntiAnalysis || (indicator.severity >= HelperEvidence::SEVERITY_MEDIUM));
+        bool bObfuscation = (indicator.category == HelperEvidence::CATEGORY_OBFUSCATION) && (indicator.severity >= HelperEvidence::SEVERITY_MEDIUM);
+
+        if ((!bAnti && !bObfuscation) || (indicator.sId == QString("tls_callbacks")) || (indicator.sId == QString("net_obfuscated_names"))) {
+            continue;  // TLS and .NET names have their own steps and messages
+        }
+
+        QString sAdvice;
+
+        if (indicator.sId == QString("antidebug_imports")) {
+            sAdvice = tr("The program can still detect a debugger; the checks are in its code. When debugging it (in a VM), ScyllaHide hides the debugger.");
+        } else if (indicator.sId == QString("timing_checks")) {
+            sAdvice = tr("Timing checks can still notice single-stepping; prefer breakpoints over stepping through them.");
+        } else if (indicator.sId == QString("dynamic_api_resolution")) {
+            sAdvice = tr("Some functions are still looked up at run time; the report's \"dynamic API calls\" table shows the names that could be recovered.");
+        } else {
+            sAdvice = tr("Still present in the file.");
+        }
+
+        QString sItem = tr("%1 (%2): %3").arg(indicator.sTitle, indicator.sDetails, sAdvice);
+
+        if (!m_data.listWhatsLeft.contains(sItem)) {
+            m_data.listWhatsLeft.append(sItem);
+        }
+    }
+
+    if (!m_data.listHashedApis.isEmpty()) {
+        m_data.listWhatsLeft.append(tr("%1 Windows function(s) are found by hash at run time (%2): they do not appear in the import table, so other "
+                                       "tools will not show them. The report names them.")
+                                        .arg(m_data.listHashedApis.count())
+                                        .arg(QStringList(m_data.listHashedApis.mid(0, 8)).join(", ")));
+    }
+
+    if (m_data.nDecodedStrings > 0) {
+        m_data.listWhatsLeft.append(tr("%1 hidden string(s) were recovered for the report, but they stay hidden inside the file (built on the stack "
+                                       "or encoded): the program still rebuilds them itself when it runs.")
+                                        .arg(m_data.nDecodedStrings));
+    }
+}
+
+void HelperAssistant::_runReport(STEP *pStep)
+{
+    _addRemainingClues();
+
+    QList<HelperReport::EXTRA> listExtras;
+
+    {
+        HelperReport::EXTRA extra = {};
+        extra.sTitle = tr("Unpack Assistant: steps");
+        extra.listHeaders = {tr("#"), tr("Step"), tr("Status"), tr("Result"), tr("Why")};
+
+        for (qint32 i = 0; i < m_data.listSteps.count(); i++) {
+            const STEP &step = m_data.listSteps.at(i);
+            QString sTitle = step.sTitle + (step.bMayBreak ? tr(" [may break the program]") : QString());
+            QString sStatus = (step.kind == KIND_REPORT) ? tr("done") : statusToString(step.status);
+            QString sResult = (step.kind == KIND_REPORT) ? tr("This report.") : step.sResult;
+            extra.listRows.append({QString::number(i + 1), sTitle, sStatus, sResult, step.sWhy});
+        }
+
+        listExtras.append(extra);
+    }
+
+    {
+        const STATE &before = m_original;
+        const STATE &after = m_data.current;
+
+        auto describe = [](const STATE &state, qint32 nField) -> QString {
+            const HelperEvidence::RESULT &evidence = state.evidence;
+
+            switch (nField) {
+                case 0: return QFileInfo(state.sFileName).fileName();
+                case 1: return state.verdict.sShort;
+                case 2: return QString::number(state.verdict.nPackingScore);
+                case 3: return QString::number(state.verdict.nObfuscationScore);
+                case 4: {
+                    QStringList listNames;
+
+                    for (const HelperEvidence::SECTION &section : evidence.listSections) {
+                        if (section.nIndex >= 0) {
+                            listNames.append(QString("%1%2").arg(section.sName, (section.bWrite && section.bExecute) ? QString("(RWX)") : QString()));
+                        }
+                    }
+
+                    return listNames.join(", ");
+                }
+                case 5: return QString("%1 / %2").arg(evidence.nImportLibraries).arg(evidence.nImportFunctions);
+                case 6: return QString("RVA 0x%1").arg(evidence.nEntryPointRVA, 0, 16);
+                case 7: return QString::number(evidence.listTLSCallbacks.count());
+                case 8: return QString::number(evidence.dFileEntropy, 'f', 2);
+                case 9: return QString::number(evidence.nFileSize);
+            }
+
+            return QString();
+        };
+
+        HelperReport::EXTRA extra = {};
+        extra.sTitle = tr("Before / after");
+        extra.listHeaders = {QString(), tr("Before"), tr("After")};
+        QStringList listFields = {tr("File"),    tr("Verdict"),        tr("Packing score"),  tr("Obfuscation score"), tr("Sections"), tr("Import libraries / functions"),
+                                  tr("Entry point"), tr("TLS callbacks"), tr("File entropy"), tr("Size (bytes)")};
+
+        for (qint32 i = 0; i < listFields.count(); i++) {
+            extra.listRows.append({listFields.at(i), describe(before, i), describe(after, i)});
+        }
+
+        listExtras.append(extra);
+    }
+
+    {
+        HelperReport::EXTRA extra = {};
+        extra.sTitle = tr("What is left");
+        extra.listHeaders = {tr("Item")};
+
+        for (const QString &sItem : m_data.listWhatsLeft) {
+            extra.listRows.append({sItem});
+        }
+
+        if (extra.listRows.isEmpty()) {
+            extra.listRows.append({tr("Nothing: every planned step worked.")});
+        }
+
+        listExtras.append(extra);
+    }
+
+    if (!m_data.listGuide.isEmpty()) {
+        HelperReport::EXTRA extra = {};
+        extra.sTitle = tr("Manual guide (do this yourself, inside a virtual machine)");
+        extra.listHeaders = {tr("#"), tr("Instruction")};
+
+        for (qint32 i = 0; i < m_data.listGuide.count(); i++) {
+            extra.listRows.append({QString::number(i + 1), m_data.listGuide.at(i)});
+        }
+
+        listExtras.append(extra);
+    }
+
+    listExtras.append(m_data.listDecoded);
+
+    {
+        HelperReport::EXTRA extra = {};
+        extra.sTitle = tr("Step log");
+        extra.listHeaders = {tr("#"), tr("Step"), tr("Log")};
+
+        for (qint32 i = 0; i < m_data.listSteps.count(); i++) {
+            const STEP &step = m_data.listSteps.at(i);
+
+            if ((step.kind == KIND_MANUAL_GUIDE) || (step.kind == KIND_REPORT)) {
+                continue;
+            }
+
+            for (const QString &sLine : step.listLog) {
+                extra.listRows.append({QString::number(i + 1), step.sTitle, sLine});
+            }
+        }
+
+        listExtras.append(extra);
+    }
+
+    QFileInfo fileInfo(m_original.sFileName);
+    QString sReport = QDir(m_sWorkFolder).filePath(QString("%1.assistant-report.html").arg(fileInfo.completeBaseName()));
+    QString sContent = HelperReport::build(HelperReport::FORMAT_HTML, m_original.sFileName, m_original.evidence, m_original.listRecords, listExtras);
+
+    if (!HelperReport::save(sReport, sContent)) {
+        pStep->status = STEP_FAILED;
+        pStep->sResult = tr("Cannot write %1").arg(QDir::toNativeSeparators(sReport));
+        return;
+    }
+
+    pStep->status = STEP_DONE;
+    pStep->sOutput = sReport;
+    pStep->sResult = tr("Saved %1.").arg(QFileInfo(sReport).fileName());
+    m_data.sReportFileName = sReport;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Manual guide: concrete instructions for the user's own work in a debugger (DiE never runs anything)
+
+QStringList HelperAssistant::_buildManualGuide(const STATE &state) const
+{
+    QStringList listResult;
+    const HelperEvidence::RESULT &evidence = state.evidence;
+    QString sFile = QFileInfo(state.sFileName).fileName();
+
+    // the hint of the most specific detection (named first), else the generic approach
+    HelperHints::HINT hint = {};
+    bool bHint = false;
+    QString sDetection;
+
+    for (qint32 nPass = 0; (nPass < 2) && !bHint; nPass++) {
+        for (const XScanEngine::SCANSTRUCT &record : state.listRecords) {
+            bool bHeuristic = record.bIsHeuristic || record.bIsAHeuristic;
+
+            if (record.sName.isEmpty() || (bHeuristic != (nPass == 1))) {
+                continue;
+            }
+
+            if ((HelperHints::isPackingType(record.sType) || HelperVerdict::isObfuscatorType(record.sType, record.sName)) && m_hints.lookup(record.sName, &hint)) {
+                bHint = true;
+                sDetection = record.sName;
+                break;
+            }
+        }
+    }
+
+    if (!bHint && !evidence.bIsNET) {
+        bHint = m_hints.getGeneric(&hint);  // the generic hint is about native stubs (PUSHAD, tail jumps)
+    }
+
+    if (evidence.bIsNET) {
+        bool bPacked = _isPacked(state);
+
+        listResult.append(tr("Read the code first, without running anything: open %1 in ILSpy (free, maintained, it only reads the file). It shows the C# "
+                             "code; scrambled names stay scrambled, so keep the report's table of readable stand-ins next to it.")
+                              .arg(sFile));
+        listResult.append(tr("In ILSpy, start at the program's entry point (the assembly's root node shows it) and at <Module>'s static constructor: "
+                             "obfuscators put their string decryption and anti-tamper code there."));
+        listResult.append(tr("Look for encrypted text: calls to one small method that returns a string from a number (string decryption), large byte arrays, "
+                             "and Assembly.Load(byte[]) loading code from a resource (a hidden or packed assembly)."));
+        listResult.append(tr("The steps below RUN the program: do them only inside a virtual machine without network access, with a snapshot to go back to. "
+                             "DiE never runs it."));
+        listResult.append(tr("To get a copy with readable names and decrypted strings, run de4dot (or a maintained fork) on a copy inside the VM. Warning: "
+                             "de4dot is archived (no updates since 2020) and its string decryption RUNS code from the sample."));
+
+        if (bPacked) {
+            listResult.append(tr("For a packed .NET file: in dnSpyEx (ILSpy cannot debug), break when the real assembly gets loaded (Debug -> Windows -> "
+                                 "Modules shows it appear), then right-click the module and choose Save Module. Open that file in DiE and run the assistant again."));
+        } else {
+            listResult.append(tr("To watch values at run time (decrypted strings, keys), debug it in dnSpyEx inside the VM; ILSpy is for reading only."));
+        }
+    } else {
+        listResult.append(tr("Do this only inside a virtual machine without network access, with a snapshot to go back to: these steps RUN the program. DiE never runs it."));
+        QString sDebugger = evidence.bIs64 ? QString("x64dbg") : QString("x32dbg");
+        listResult.append(tr("Open %1 in %2. Its entry point is 0x%3 (RVA 0x%4); the debugger stops there first.")
+                              .arg(sFile, sDebugger)
+                              .arg(evidence.nEntryPointAddress, 0, 16)
+                              .arg(evidence.nEntryPointRVA, 0, 16));
+
+        QStringList listAnti;
+
+        if (_hasAntiAnalysis(evidence, &listAnti) || !evidence.listTLSCallbacks.isEmpty()) {
+            listResult.append(tr("The file has anti-analysis tricks%1. Install ScyllaHide and enable it (Plugins -> ScyllaHide -> Options) before running, so the program "
+                                 "cannot see the debugger.")
+                                  .arg(listAnti.isEmpty() ? QString() : QString(" (%1)").arg(listAnti.mid(0, 3).join(", "))));
+        }
+
+        if (!evidence.listTLSCallbacks.isEmpty()) {
+            QStringList listCallbacks;
+
+            for (XADDR nCallback : evidence.listTLSCallbacks) {
+                listCallbacks.append(_hex(nCallback));
+            }
+
+            listResult.append(tr("It has TLS callbacks at %1: they run BEFORE the entry point. In Options -> Preferences -> Events, tick \"TLS Callbacks\" so the debugger stops on them.")
+                                  .arg(listCallbacks.join(", ")));
+        }
+
+        HelperOepFinder::RESULT oep = HelperOepFinder::find(state.sFileName);
+        bool bTail = !oep.listCandidates.isEmpty() && (oep.listCandidates.first().nConfidence >= 40) && oep.listCandidates.first().nJumpSiteAddress;
+
+        if (bTail) {
+            const HelperOepFinder::CANDIDATE &candidate = oep.listCandidates.first();
+            listResult.append(tr("The static OEP finder found the final jump of the unpacking code: \"%1\" at 0x%2, which goes to 0x%3 (confidence %4%). "
+                                 "Go to 0x%2 (Ctrl+G), set a hardware breakpoint on execution there (right-click -> Breakpoint -> Set Hardware on Execution), "
+                                 "press F9 to run, then F7 once: you are now at the original entry point (OEP), 0x%3.")
+                                  .arg(candidate.sRule)
+                                  .arg(candidate.nJumpSiteAddress, 0, 16)
+                                  .arg(candidate.nAddress, 0, 16)
+                                  .arg(candidate.nConfidence));
+        } else {
+            if (bHint && !hint.sOepPattern.isEmpty()) {
+                listResult.append(tr("How this packer reaches its original entry point (OEP): %1").arg(hint.sOepPattern));
+            }
+
+            QString sFirstSection;
+            XADDR nFirstSection = 0;
+
+            for (const HelperEvidence::SECTION &section : evidence.listSections) {
+                if (section.nIndex >= 0) {
+                    sFirstSection = section.sName;
+                    nFirstSection = evidence.nImageBase + section.nRVA;
+                    break;
+                }
+            }
+
+            listResult.append(tr("No final jump was found statically. Generic way: in the Memory Map tab, right-click the first section (%1 at 0x%2) -> Set Memory Breakpoint "
+                                 "on Execute, then press F9 (several times if the program stops elsewhere). When execution lands in that section, you are at the OEP.")
+                                  .arg(sFirstSection.isEmpty() ? tr("first section") : sFirstSection)
+                                  .arg(nFirstSection, 0, 16));
+        }
+
+        listResult.append(tr("At the OEP, open Scylla (Plugins -> Scylla). Check that the OEP field shows the current address, click \"IAT Autosearch\", then \"Get Imports\". "
+                             "Right-click any entries marked invalid and cut them."));
+        listResult.append(tr("Click \"Dump\" to save the memory image, then \"Fix Dump\" and pick that dump: Scylla writes a *_SCY file with a working import table."));
+
+        if (evidence.bIsDll) {
+            listResult.append(tr("This is a DLL: x64dbg loads DLLs directly through its loader. Stop at the DLL's own entry point, and in Scylla pick the DLL's module "
+                                 "(not the loader) before dumping."));
+        }
+    }
+
+    if (bHint) {
+        for (const QString &sTip : hint.listTryFirst) {
+            // the generic hint (no detection matched one) gets no packer name in front
+            listResult.append(sDetection.isEmpty() ? tr("Tip: %1").arg(sTip) : tr("Tip for %1: %2").arg(sDetection, sTip));
+        }
+
+        if (!hint.listTools.isEmpty()) {
+            listResult.append(tr("Tools that help: %1").arg(hint.listTools.join("; ")));
+        }
+
+        for (const QString &sPitfall : hint.listPitfalls) {
+            listResult.append(tr("Watch out: %1").arg(sPitfall));
+        }
+    }
+
+    QString sAllNames = (state.verdict.listNamedPackers + state.verdict.listNamedObfuscators).join(" ");
+
+    if (sAllNames.contains("VMProtect", Qt::CaseInsensitive) || sAllNames.contains("Themida", Qt::CaseInsensitive) || sAllNames.contains("WinLicense", Qt::CaseInsensitive) ||
+        sAllNames.contains("Code Virtualizer", Qt::CaseInsensitive) || sAllNames.contains("Enigma", Qt::CaseInsensitive)) {
+        listResult.append(tr("This protector can turn parts of the code into its own virtual-machine code. Those parts cannot be turned back into the original "
+                             "instructions; expect a dump that runs but stays partly unreadable."));
+    }
+
+    if (!evidence.bIsNET) {
+        listResult.append(tr("Open the fixed dump in DiE and run the Unpack Assistant on it again: it finishes the clean-up (section flags, TLS, strings, report)."));
+    }
+
+    return listResult;
+}
