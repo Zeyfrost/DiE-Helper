@@ -24,6 +24,7 @@
 #include <QVBoxLayout>
 
 #include "dialogpe.h"
+#include "helperannotate.h"
 #include "helperapihash.h"
 #include "helperbatch.h"
 #include "helperdetailsview.h"
@@ -254,6 +255,7 @@ QWidget *HelperActions::createToolBar(QWidget *pParent)
 
     m_pMenuExport = addMenuButton(tr("Export"), tr("Save things out of the file, write reports and signatures, scan folders"));
     _addAction(m_pMenuExport, tr("Report..."), tr("HTML / Markdown / JSON with everything shown here"), SLOT(onReport()));
+    _addAction(m_pMenuExport, tr("Ghidra / IDA scripts..."), tr("names and comments with the findings, for your disassembler"), SLOT(onAnnotate()));
     _addAction(m_pMenuExport, tr("Custom signature..."), tr("teach DiE to recognise this packer next time"), SLOT(onSignature()));
     m_pMenuExport->addSeparator();
     _addAction(m_pMenuExport, tr("Extract embedded files..."), tr("files hidden inside (DiE's extractor)"), SLOT(onExtract()));
@@ -1398,6 +1400,70 @@ void HelperActions::onReport()
     bool bSaved = HelperReport::save(sOutput, sContent);
 
     _finishFileAction(sTitle, bSaved, tr("Cannot write %1").arg(sOutput), QStringList(tr("%1 result table(s) included").arg(listExtras.count())), sOutput);
+}
+
+void HelperActions::onAnnotate()
+{
+    const QString sTitle = tr("Ghidra / IDA scripts");
+
+    if (!_isReady(sTitle)) {
+        return;
+    }
+
+    QFileInfo fileInfo(m_sFileName);
+    QString sFolder = HelperSettings::getOutputFolder();
+
+    if (sFolder.isEmpty()) {
+        sFolder = QFileDialog::getExistingDirectory(m_pParentWidget, tr("Where should the scripts go?"), fileInfo.absolutePath());
+
+        if (sFolder.isEmpty()) {
+            return;
+        }
+    }
+
+    // <name>.ghidra.py / <name>.ida.py, or <name>_2... when an earlier pair is there
+    QString sBaseName = fileInfo.completeBaseName();
+
+    for (qint32 i = 2; (QFileInfo::exists(QDir(sFolder).filePath(sBaseName + ".ghidra.py")) || QFileInfo::exists(QDir(sFolder).filePath(sBaseName + ".ida.py"))) && (i < 1000);
+         i++) {
+        sBaseName = QString("%1_%2").arg(fileInfo.completeBaseName()).arg(i);
+    }
+
+    QString sInput = m_sFileName;
+    QStringList listLog;
+    HelperAnnotate::RESULT result = {};
+
+    if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) {
+            HelperAnnotate::INPUT input = HelperAnnotate::collect(sInput, &listLog, pPdStruct);
+
+            if (XBinary::isPdStructNotCanceled(pPdStruct)) {
+                result = HelperAnnotate::write(input, sFolder, sBaseName);
+            }
+        })) {
+        _showCancelled(sTitle);
+        return;
+    }
+
+    listLog = result.listLog + listLog;
+
+    if (!result.bSuccess) {
+        _finishFolderAction(sTitle, false, result.sError, listLog, sFolder);
+        return;
+    }
+
+    _log(sTitle, listLog);
+
+    QString sLogHtml = QString("<pre style='font-size:small'>%1</pre>").arg(listLog.join("\n").toHtmlEscaped());
+    QString sHtml = QString("<h3>%1</h3><p style='color:#46aa5a'><b>%2</b> %3</p><p>%4<br>%5</p><p>%6</p>%7")
+                        .arg(sTitle.toHtmlEscaped(), tr("Done."),
+                             tr("%1 name(s) and %2 comment(s).").arg(result.nLabels).arg(result.nComments).toHtmlEscaped(),
+                             HelperDetailsView::linkTo("folder", result.sGhidraScript, QFileInfo(result.sGhidraScript).fileName()),
+                             HelperDetailsView::linkTo("folder", result.sIdaScript, QFileInfo(result.sIdaScript).fileName()),
+                             tr("Open this file in Ghidra (Script Manager) or IDA (File -> Script file) and run the matching script. It only adds names and "
+                                "comments; it checks the entry-point bytes first, so it refuses a different file.")
+                                 .toHtmlEscaped(),
+                             sLogHtml);
+    emit resultReady(QString("result:") + sTitle, tr("%1: done").arg(sTitle), sHtml);
 }
 
 void HelperActions::onSignature()

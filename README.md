@@ -9,7 +9,7 @@ What it adds to DiE:
 - **Deobfuscation views**: recovered strings, API-hash resolution, and a .NET view for obfuscated names.
 - **.NET back to C#**: extracts what a .NET program carries (single-file bundles, Costura.Fody libraries, assemblies hidden in resources), writes a copy with readable names in place of scrambled ones, and decompiles it to a C# project with ILSpy's `ilspycmd` (metadata writer and renamer adapted from [vmpeel](https://github.com/EGKrb/vmpeel)).
 - **Library functions**: recognises the library code inside a program (Visual C++ runtime, zlib, OpenSSL, MinGW runtimes...) by signatures and names it, so the program's own code stands out (signature format and matching ported from [Sextant](https://github.com/EGKrb/sextant)).
-- **Tools**: PE edits on copies, HTML/Markdown/JSON reports, a custom-signature maker, batch scanning, and optional external tools (upx, de4dot).
+- **Tools**: PE edits on copies, HTML/Markdown/JSON reports, Ghidra / IDA scripts, a custom-signature maker, batch scanning, and optional external tools (upx, de4dot).
 
 Build: see [Build (Windows, MSVC)](#build-windows-msvc). Details of every feature are in the section below.
 
@@ -85,7 +85,7 @@ unobfuscated EXE/DLL. For a clean file the plan says so and the main button stay
 - **Clean-up** on the unpacked file, each only when needed: rebuild a missing import table, restore normal section
   flags (no RWX), and **TLS tricks** (option): *Neutralize callbacks* (callbacks stop, TLS data stays; rarely
   breaks), *Remove TLS directory* (more likely to break), or *Leave as is*.
-- **Decode** (option): hidden strings, API hashes and recognised library functions go into the report; the file is
+- **Decode** (option): hidden strings, API hashes and recognised library functions go into the report and into Ghidra / IDA scripts; the file is
   not changed. Clean-looking native files get these steps too ("Look deeper"): the quick checks cannot see them.
 - **.NET programs** get their own plan: **extract the files the program carries** (a single-file bundle's
   application and libraries, Costura.Fody's compressed libraries, assemblies inside resources), **give the scrambled
@@ -113,7 +113,7 @@ sections and the same imports as the original program.
 ### Tools menus: static unpacking and deobfuscation (in the Packing tab)
 All analysis is static: no sample is ever run. Every tool reads the original and writes a new copy.
 The tools are grouped in four menus: **Unpack** (built-in unpack, Repair UPX, Decompress & rebuild, Find OEP, upx -d),
-**Decode** (Strings, API hashes, .NET view, library functions, .NET extract / readable names / decompile to C#, de4dot), **Repair PE** (PE edits on a copy) and **Export** (report,
+**Decode** (Strings, API hashes, .NET view, library functions, .NET extract / readable names / decompile to C#, de4dot), **Repair PE** (PE edits on a copy) and **Export** (report, Ghidra / IDA scripts,
 signature, extraction, batch scan). Each entry says what it does; entries that do not apply to the file are greyed out.
 By default a *Save as* dialog asks where; **Options -> Helper -> Auto folder** writes results there without asking.
 Results open in **Details**: tables with clickable *Location* cells, or a file result with **Open in DiE**,
@@ -130,7 +130,7 @@ Results open in **Details**: tables with clickable *Location* cells, or a file r
 | **.NET** | Obfuscated type/method names with readable aliases, obfuscator markers (ConfuserEx, Dotfuscator, SmartAssembly, Babel, Agile.NET, .NET Reactor, ...), encrypted/high-entropy method bodies, user strings. |
 | **.NET: extract / readable names / decompile to C#** | *Extract carried files*: single-file bundle entries (compressed ones inflated), Costura.Fody files, resources (PE files to `assemblies\`). *Readable names*: a copy with every scrambled name replaced; the new metadata goes into a section of its own and the copy is read back before it is saved. *Decompile to C#*: a C# project written by `ilspycmd` (install with `dotnet tool install -g ilspycmd`; found automatically or set in Options -> Helper). Tested: the decompiled C# of a renamed copy with interfaces, overrides, generics, properties and events compiles with no error. |
 | **Repair PE** | Set entry point (pre-filled with the best OEP), rebuild imports (static), restore section flags (drop RWX), rename section, remove TLS callbacks, strip overlay, fix checksum. (The Assistant also has a gentler TLS option that only stops the callbacks.) |
-| **Export** | Report (HTML/Markdown/JSON), **custom signature** (EP pattern with wildcards -> `db_custom/PE/<type>_<name>.2.sg`), extract embedded files (DiE's extractor), save overlay / a section, **batch scan** a folder (table + CSV). |
+| **Export** | Report (HTML/Markdown/JSON), **Ghidra / IDA scripts** (`<name>.ghidra.py` / `<name>.ida.py`: library function names, recovered strings, API hashes, the entry point and TLS callbacks as names and comments), **custom signature** (EP pattern with wildcards -> `db_custom/PE/<type>_<name>.2.sg`), extract embedded files (DiE's extractor), save overlay / a section, **batch scan** a folder (table + CSV). |
 | **Library functions** | Names the library code inside the file (Decode menu): the Visual C++ runtime (signatures made once from your local Visual Studio / Build Tools, never shipped) and MinGW / Clang / GCC builds of zlib, OpenSSL, SQLite, curl, libxml2, zstd, xz, bzip2, Brotli, PCRE2... (Sextant's signature pack, about 50 MB, downloaded on request in **Options -> Helper**). Results: a table of addresses and names, and the libraries with their function counts. Measured against linker maps and symbol tables: about 70% of the Visual C++ runtime's functions named, **no wrong name** on any test program. |
 | **External tools** | Optional, set in Options -> Helper: `upx -d` and a custom command line (`%in%` / `%out%`) appear under Unpack, `de4dot` under Decode. They only ever see a copy. `ilspycmd` (for *Decompile to C#*) only reads the file. |
 
@@ -205,6 +205,7 @@ They are for scanning only.
 | Library-function signatures (Sextant format, pack download) / Visual C++ runtime signatures from the local Visual Studio | `helperlibsigs.*` / `helpermsvcsigs.*` |
 | .NET metadata writer / extract, rename, decompile (adapted from vmpeel) | `helpernetmeta.*` / `helpernetclean.*` |
 | PE image in memory for the writers | `helperpeimage.*` |
+| Ghidra / IDA scripts | `helperannotate.*` |
 | Report / signature maker / batch scan | `helperreport.*`, `helpersignaturemaker.*`, `helperbatch.*` |
 | Hints loader / Options page / settings | `src/gui/helper/helperhints.*`, `helperoptionswidget.*`, `helpersettings.*` |
 | Build list + install rules | `src/gui/helper/helper.cmake` |

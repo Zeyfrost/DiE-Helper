@@ -73,6 +73,7 @@ private:
     void _updateView(bool bAfterRun = false);
     QString _getStepHtml(const HelperAssistant::STEP &step) const;
     QString _getSummaryHtml() const;
+    QString _getSignChangesHtml() const;  // which signs the run removed and which are left
     HelperAssistant::OPTIONS _getOptions() const;
 
     XShortcuts *m_pShortcuts;

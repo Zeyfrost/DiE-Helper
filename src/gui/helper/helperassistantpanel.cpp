@@ -209,6 +209,7 @@ bool HelperAssistantPanel::planChangesFile() const
             case HelperAssistant::KIND_NET_NAMES:
             case HelperAssistant::KIND_LIBRARIES:
             case HelperAssistant::KIND_NET_DECOMPILE:
+            case HelperAssistant::KIND_ANNOTATE:
             case HelperAssistant::KIND_MANUAL_GUIDE:
             case HelperAssistant::KIND_REPORT:
             case HelperAssistant::KIND_CHECK: break;
@@ -463,6 +464,12 @@ void HelperAssistantPanel::_updateView(bool bAfterRun)
         listLines.append(tr("<b>Before:</b> <span style='color:%1'>%2</span> &nbsp; <b>Now:</b> <span style='color:%3'>%4</span>")
                              .arg(before.verdict.color.name(), before.verdict.sShort.toHtmlEscaped(), after.verdict.color.name(), after.verdict.sShort.toHtmlEscaped()));
 
+        QString sSigns = _getSignChangesHtml();
+
+        if (!sSigns.isEmpty()) {
+            listLines.append(sSigns);
+        }
+
         if (!sResult.isEmpty()) {
             listLines.append(tr("<b>%1</b> %2").arg(m_assistant.getFinalFileName().isEmpty() ? tr("Latest file:") : tr("Result file:"),
                                                      QDir::toNativeSeparators(sResult).toHtmlEscaped()));
@@ -489,6 +496,94 @@ void HelperAssistantPanel::onStepSelected()
     showSelectedStep();
 }
 
+QString HelperAssistantPanel::_getSignChangesHtml() const
+{
+    // the one-line status only names the kind of signs ("+ anti-analysis"): say which ones went and which are still there
+    const HelperAssistant::STATE &before = m_assistant.getOriginalState();
+    const HelperAssistant::STATE &after = m_assistant.getCurrentState();
+
+    if (before.sFileName == after.sFileName) {
+        return QString();  // no new file yet: nothing to compare
+    }
+
+    QSet<QString> stBefore;
+    QSet<QString> stAfter;
+    QStringList listRemoved;
+    QStringList listKept;
+    QStringList listNew;
+    // DiE's own detections are only known for a file that was scanned again ("Check the result")
+    bool bRescanned = !after.listRecords.isEmpty();
+
+    auto isSign = [&](const HelperEvidence::INDICATOR &indicator) {
+        if ((indicator.category == HelperEvidence::CATEGORY_INFO) || (indicator.severity == HelperEvidence::SEVERITY_INFO)) {
+            return false;
+        }
+
+        if (!bRescanned && (indicator.sId == "die_detection")) {
+            return false;
+        }
+
+        // a lone low-severity IsDebuggerPresent is the Visual C++ runtime's ("What is left" leaves it out too)
+        return !((indicator.sId == "antidebug_imports") && (indicator.severity == HelperEvidence::SEVERITY_LOW));
+    };
+
+    auto keyOf = [](const HelperEvidence::INDICATOR &indicator) { return indicator.sId + "|" + indicator.sTitle; };
+
+    QMap<QString, QString> mapAfterDetails;
+
+    for (const HelperEvidence::INDICATOR &indicator : after.verdict.listIndicators) {
+        if (isSign(indicator)) {
+            stAfter.insert(keyOf(indicator));
+            mapAfterDetails.insert(keyOf(indicator), indicator.sDetails);
+        }
+    }
+
+    for (const HelperEvidence::INDICATOR &indicator : before.verdict.listIndicators) {
+        if (!isSign(indicator) || stBefore.contains(keyOf(indicator))) {
+            continue;
+        }
+
+        stBefore.insert(keyOf(indicator));
+
+        if (!stAfter.contains(keyOf(indicator))) {
+            listRemoved.append(indicator.sTitle);
+        } else if (mapAfterDetails.value(keyOf(indicator)) != indicator.sDetails) {
+            // the same kind of sign, but about other things now (UPX0/UPX1 -> the rebuild's .udata): say what it is about now
+            listKept.append(QString("%1 (%2)").arg(indicator.sTitle, mapAfterDetails.value(keyOf(indicator))));
+        } else {
+            listKept.append(indicator.sTitle);
+        }
+    }
+
+    for (const HelperEvidence::INDICATOR &indicator : after.verdict.listIndicators) {
+        if (isSign(indicator) && !stBefore.contains(keyOf(indicator)) && !listNew.contains(indicator.sTitle)) {
+            listNew.append(indicator.sTitle);
+        }
+    }
+
+    QStringList listLines;
+
+    if (!listRemoved.isEmpty()) {
+        listLines.append(QString("<b>%1</b> %2").arg(tr("Signs removed:"), listRemoved.join(", ").toHtmlEscaped()));
+    }
+
+    if (!listKept.isEmpty()) {
+        listLines.append(QString("<b>%1</b> %2").arg(tr("Signs still there:"), listKept.join(", ").toHtmlEscaped()));
+    }
+
+    if (!listNew.isEmpty()) {
+        // after unpacking, signs the packer hid (imports, strings) can show up: they were in the program all along
+        bool bWasPacked = !before.verdict.listNamedPackers.isEmpty() || (before.verdict.nPackingScore >= 50);
+        listLines.append(QString("<b>%1</b> %2").arg(bWasPacked ? tr("Now visible (the packer hid them):") : tr("New signs:"), listNew.join(", ").toHtmlEscaped()));
+    }
+
+    if (!listKept.isEmpty() && (before.verdict.sShort == after.verdict.sShort)) {
+        listLines.append(tr("(The status stays the same while any sign of its kind is left; \"What is left\" says what each one means.)").toHtmlEscaped());
+    }
+
+    return listLines.join("<br>");
+}
+
 QString HelperAssistantPanel::_getSummaryHtml() const
 {
     // what a finished run produced, and what to do next
@@ -500,6 +595,12 @@ QString HelperAssistantPanel::_getSummaryHtml() const
     sHtml += QString("<p><b>%1</b> <span style='color:%2'>%3</span><br><b>%4</b> <span style='color:%5'>%6</span></p>")
                  .arg(tr("Before:"), before.verdict.color.name(), before.verdict.sShort.toHtmlEscaped(), tr("Now:"), after.verdict.color.name(),
                       after.verdict.sShort.toHtmlEscaped());
+
+    QString sSigns = _getSignChangesHtml();
+
+    if (!sSigns.isEmpty()) {
+        sHtml += QString("<p>%1</p>").arg(sSigns);
+    }
 
     qint32 nDone = 0;
     qint32 nFailed = 0;
@@ -528,6 +629,18 @@ QString HelperAssistantPanel::_getSummaryHtml() const
 
     if (!m_assistant.getSourceFolder().isEmpty()) {
         sHtml += QString("<p><b>%1</b> %2</p>").arg(tr("C# source:"), HelperDetailsView::linkTo("file", m_assistant.getSourceFolder(), QDir::toNativeSeparators(m_assistant.getSourceFolder())));
+    }
+
+    const QStringList listScripts = m_assistant.getAnnotationScripts();
+
+    if (!listScripts.isEmpty()) {
+        QStringList listLinks;
+
+        for (const QString &sScript : listScripts) {
+            listLinks.append(HelperDetailsView::linkTo("folder", sScript, QFileInfo(sScript).fileName()));
+        }
+
+        sHtml += QString("<p><b>%1</b> %2</p>").arg(tr("Ghidra / IDA scripts:"), listLinks.join(" &middot; "));
     }
 
     if (!m_assistant.getReportFileName().isEmpty()) {

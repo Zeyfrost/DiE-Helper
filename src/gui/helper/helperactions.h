@@ -76,6 +76,7 @@ private slots:
     void onRebuildImports();
     void onExtract();
     void onReport();
+    void onAnnotate();
     void onSignature();
     void onBatch();
     void onExternalTool(qint32 nTool);
