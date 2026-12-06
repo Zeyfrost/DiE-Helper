@@ -17,6 +17,7 @@
 #include "helperhints.h"
 #include "helperlibsigs.h"
 #include "helpermsvcsigs.h"
+#include "helpernetclean.h"
 #include "helpersettings.h"
 #include "xoptions.h"
 
@@ -68,6 +69,8 @@ HelperOptionsWidget::HelperOptionsWidget(QWidget *pParent) : QWidget(pParent)
     m_pLineEditUpx->setPlaceholderText(tr("empty = button hidden"));
     m_pLineEditDe4dot->setPlaceholderText(tr("empty = button hidden"));
     m_pLineEditCustomTool->setPlaceholderText(tr("empty = button hidden"));
+    m_pLineEditIlSpy = _addPathRow(pGroupTools, pToolsLayout, 5, QString("ilspycmd"), false, sExeFilter);
+    m_pLineEditIlSpy->setToolTip(tr("ILSpy's command-line decompiler (.NET -> C#). Install: dotnet tool install -g ilspycmd. It only reads the file."));
 
     // --- library-function signatures (Sextant's format): the pack is downloaded on request, Visual C++ ones made here
     QGroupBox *pGroupSigs = new QGroupBox(tr("Library-function signatures (name zlib, OpenSSL, C runtime... functions)"), this);
@@ -166,6 +169,7 @@ void HelperOptionsWidget::save()
     HelperSettings::setToolPath(HelperSettings::TOOL_UPX, m_pLineEditUpx->text());
     HelperSettings::setToolPath(HelperSettings::TOOL_DE4DOT, m_pLineEditDe4dot->text());
     HelperSettings::setToolPath(HelperSettings::TOOL_CUSTOM, m_pLineEditCustomTool->text());
+    HelperSettings::setToolPath(HelperSettings::TOOL_ILSPYCMD, m_pLineEditIlSpy->text());
     HelperSettings::setCustomToolName(m_pLineEditCustomName->text());
     HelperSettings::setCustomToolArguments(m_pLineEditCustomArguments->text());
 }
@@ -183,6 +187,11 @@ void HelperOptionsWidget::reload()
     m_pLineEditUpx->setText(HelperSettings::getToolPath(HelperSettings::TOOL_UPX));
     m_pLineEditDe4dot->setText(HelperSettings::getToolPath(HelperSettings::TOOL_DE4DOT));
     m_pLineEditCustomTool->setText(HelperSettings::getToolPath(HelperSettings::TOOL_CUSTOM));
+    m_pLineEditIlSpy->setText(HelperSettings::getToolPath(HelperSettings::TOOL_ILSPYCMD));
+    {
+        QString sFound = HelperSettings::getToolPath(HelperSettings::TOOL_ILSPYCMD).isEmpty() ? HelperNetClean::findIlSpyCmd() : QString();
+        m_pLineEditIlSpy->setPlaceholderText(sFound.isEmpty() ? tr("empty = found automatically (not installed now)") : tr("empty = found automatically: %1").arg(QDir::toNativeSeparators(sFound)));
+    }
     m_pLineEditCustomName->setText(HelperSettings::getCustomToolName());
     m_pLineEditCustomArguments->setText(HelperSettings::getCustomToolArguments());
     updateStatus();

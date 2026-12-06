@@ -62,6 +62,9 @@ private slots:
     void onApiHashes();
     void onNetInfo();
     void onLibraries();
+    void onNetRename();
+    void onNetUnwrap();
+    void onNetDecompile();
     void onSetEntryPoint();
     void onStripOverlay();
     void onSaveOverlay();
@@ -80,6 +83,9 @@ private slots:
 private:
     bool _run(const QString &sTitle, const std::function<void(XBinary::PDSTRUCT *)> &function);
     QString _getOutputFileName(const QString &sSuffix, const QString &sFilter);
+    QString _getOutputFolder(const QString &sSuffix);  // a new folder <name>.<suffix> (not created); empty if cancelled
+    void _finishFolderAction(const QString &sTitle, bool bSuccess, const QString &sError, const QStringList &listLog, const QString &sFolder);
+    bool _isNetBundle() const;
     void _finishFileAction(const QString &sTitle, bool bSuccess, const QString &sError, const QStringList &listLog, const QString &sOutput);
     void _showError(const QString &sTitle, const QString &sError);
     void _showCancelled(const QString &sTitle);
@@ -118,6 +124,9 @@ private:
     QAction *m_pActionApiHashes;
     QAction *m_pActionNet;
     QAction *m_pActionLibraries;
+    QAction *m_pActionNetRename;
+    QAction *m_pActionNetUnwrap;
+    QAction *m_pActionNetDecompile;
     QList<QAction *> m_listExternalActions;  // configured external tools, rebuilt by _updateButtons
 };
 

@@ -34,6 +34,7 @@ private:
     QLineEdit *m_pLineEditUpx;
     QLineEdit *m_pLineEditDe4dot;
     QLineEdit *m_pLineEditCustomTool;
+    QLineEdit *m_pLineEditIlSpy;
     QLineEdit *m_pLineEditCustomName;
     QLineEdit *m_pLineEditCustomArguments;
 };

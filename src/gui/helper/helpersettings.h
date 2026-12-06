@@ -10,6 +10,7 @@ public:
         TOOL_UPX = 0,   // upx.exe        (static unpack: upx -d)
         TOOL_DE4DOT,    // de4dot.exe     (.NET deobfuscation / renaming)
         TOOL_CUSTOM,    // any other tool (command line template)
+        TOOL_ILSPYCMD,  // ilspycmd(.exe) (.NET -> C# project, reads the file only)
         __TOOL_SIZE
     };
 
