@@ -9,10 +9,14 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QVBoxLayout>
 
+#include "helperactions.h"
 #include "helperhints.h"
+#include "helperlibsigs.h"
+#include "helpermsvcsigs.h"
 #include "helpersettings.h"
 #include "xoptions.h"
 
@@ -65,9 +69,60 @@ HelperOptionsWidget::HelperOptionsWidget(QWidget *pParent) : QWidget(pParent)
     m_pLineEditDe4dot->setPlaceholderText(tr("empty = button hidden"));
     m_pLineEditCustomTool->setPlaceholderText(tr("empty = button hidden"));
 
+    // --- library-function signatures (Sextant's format): the pack is downloaded on request, Visual C++ ones made here
+    QGroupBox *pGroupSigs = new QGroupBox(tr("Library-function signatures (name zlib, OpenSSL, C runtime... functions)"), this);
+    QVBoxLayout *pSigsLayout = new QVBoxLayout(pGroupSigs);
+    m_pLabelSigs = new QLabel(pGroupSigs);
+    m_pLabelSigs->setWordWrap(true);
+    m_pLabelSigs->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    QPushButton *pButtonDownload = new QPushButton(tr("Download signature pack (about 50 MB)"), pGroupSigs);
+    pButtonDownload->setToolTip(tr("MinGW / Clang / GCC builds of common libraries, from Sextant's releases on GitHub (github.com/EGKrb/sextant)"));
+    QPushButton *pButtonMsvc = new QPushButton(tr("Make Visual C++ signatures again"), pGroupSigs);
+    pButtonMsvc->setToolTip(tr("From the Visual Studio / Build Tools installed here (made automatically the first time a Visual C++ program needs them)"));
+    QHBoxLayout *pSigsButtons = new QHBoxLayout;
+    pSigsButtons->addWidget(pButtonDownload);
+    pSigsButtons->addWidget(pButtonMsvc);
+    pSigsButtons->addStretch(1);
+    QLabel *pLabelSigsNote = new QLabel(tr("Stored in %1. Downloading and making them reads data only; nothing is executed.").arg(QDir::toNativeSeparators(HelperLibSigs::getSigsFolder())),
+                                        pGroupSigs);
+    pLabelSigsNote->setWordWrap(true);
+    pSigsLayout->addWidget(m_pLabelSigs);
+    pSigsLayout->addLayout(pSigsButtons);
+    pSigsLayout->addWidget(pLabelSigsNote);
+
+    connect(pButtonDownload, &QPushButton::clicked, this, [this]() {
+        QStringList listLog;
+        QString sError;
+        bool bResult = false;
+        HelperActions::runInBackground(this, nullptr, nullptr, tr("Downloading the signature pack"),
+                                       [&](XBinary::PDSTRUCT *pPdStruct) { bResult = HelperLibSigs::downloadPack(&listLog, &sError, pPdStruct); });
+
+        if (bResult) {
+            QMessageBox::information(this, tr("Signature pack"), listLog.join("\n"));
+        } else {
+            QMessageBox::warning(this, tr("Signature pack"), sError);
+        }
+
+        _updateSigsStatus();
+    });
+
+    connect(pButtonMsvc, &QPushButton::clicked, this, [this]() {
+        if (!HelperMsvcSigs::isVisualStudioPresent()) {
+            QMessageBox::information(this, tr("Visual C++ signatures"), tr("No Visual Studio or Build Tools installation with the C++ libraries was found."));
+            return;
+        }
+
+        QStringList listLog;
+        HelperActions::runInBackground(this, nullptr, nullptr, tr("Making the Visual C++ signatures"),
+                                       [&](XBinary::PDSTRUCT *pPdStruct) { HelperMsvcSigs::makeAll(QString(), &listLog, pPdStruct, true); });
+        QMessageBox::information(this, tr("Visual C++ signatures"), listLog.isEmpty() ? tr("Nothing was made.") : listLog.join("\n"));
+        _updateSigsStatus();
+    });
+
     pMainLayout->addWidget(pGroupHints);
     pMainLayout->addWidget(pGroupOutput);
     pMainLayout->addWidget(pGroupTools);
+    pMainLayout->addWidget(pGroupSigs);
     pMainLayout->addStretch();
 
     connect(pButtonBrowse, SIGNAL(clicked()), this, SLOT(browseSlot()));
@@ -131,6 +186,12 @@ void HelperOptionsWidget::reload()
     m_pLineEditCustomName->setText(HelperSettings::getCustomToolName());
     m_pLineEditCustomArguments->setText(HelperSettings::getCustomToolArguments());
     updateStatus();
+    _updateSigsStatus();
+}
+
+void HelperOptionsWidget::_updateSigsStatus()
+{
+    m_pLabelSigs->setText(HelperLibSigs::getStatusText());
 }
 
 void HelperOptionsWidget::browseSlot()

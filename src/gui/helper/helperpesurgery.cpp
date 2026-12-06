@@ -250,6 +250,64 @@ HelperPeSurgery::RESULT HelperPeSurgery::removeTls(const QString &sInput, const 
     return result;
 }
 
+HelperPeSurgery::RESULT HelperPeSurgery::neutralizeTlsCallbacks(const QString &sInput, const QString &sOutput)
+{
+    RESULT result = {};
+    QFile file;
+
+    if (_openCopy(sInput, sOutput, &file, &result)) {
+        XPE pe(&file);
+
+        if (!pe.isTLSPresent()) {
+            result.sError = QString("The file has no TLS directory");
+        } else {
+            XBinary::_MEMORY_MAP memoryMap = pe.getMemoryMap();
+            QList<XADDR> listCallbacks = pe.getTLS_CallbacksList(&memoryMap);
+            quint64 nArray = pe.getTLS_AddressOfCallBacks();
+            qint32 nPointerSize = pe.is64() ? 8 : 4;
+
+            if (listCallbacks.isEmpty() || (nArray == 0)) {
+                result.sError = QString("The TLS directory has no callbacks");
+            } else {
+                // The slot after the last callback is the list terminator: zero, and without a relocation entry
+                // (only real pointers are relocated), so it stays zero when the image is loaded at another base.
+                XADDR nTerminator = (XADDR)nArray + (XADDR)listCallbacks.count() * nPointerSize;
+                qint64 nTerminatorOffset = XBinary::addressToOffset(&memoryMap, nTerminator);
+                quint64 nValue = (nTerminatorOffset < 0) ? 1 : (pe.is64() ? pe.read_uint64(nTerminatorOffset) : pe.read_uint32(nTerminatorOffset));
+
+                if (nValue != 0) {
+                    result.sError = QString("The end of the TLS callback list (0x%1) is not a readable zero slot").arg(nTerminator, 0, 16);
+                } else {
+                    pe.setTLS_AddressOfCallBacks(nTerminator);
+                    pe.fixCheckSum();
+
+                    QStringList listAddresses;
+
+                    for (XADDR nCallback : listCallbacks) {
+                        listAddresses.append(QString("0x%1").arg(nCallback, 0, 16));
+                    }
+
+                    result.listLog.append(QString("TLS AddressOfCallBacks 0x%1 -> 0x%2 (the empty end of the list): %3 callback(s) will no longer run (%4)")
+                                              .arg(nArray, 0, 16)
+                                              .arg(nTerminator, 0, 16)
+                                              .arg(listCallbacks.count())
+                                              .arg(listAddresses.join(", ")));
+                    result.listLog.append(QString("TLS data is kept, so __declspec(thread) variables still work"));
+                    result.bSuccess = true;
+                }
+            }
+        }
+
+        file.close();
+
+        if (!result.bSuccess) {
+            QFile::remove(sOutput);
+        }
+    }
+
+    return result;
+}
+
 HelperPeSurgery::RESULT HelperPeSurgery::fixChecksum(const QString &sInput, const QString &sOutput)
 {
     RESULT result = {};

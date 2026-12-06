@@ -1,0 +1,181 @@
+// DiE Helper (fork addition): the Unpack Assistant engine. From DiE's detections and the file evidence it plans
+// the steps that take a packed EXE/DLL back as close as possible to the original program (unpack with fallbacks,
+// re-check for further layers, clean-up, decoded strings, report) and runs them one by one or all at once.
+// Every step reads the previous file and writes a NEW one in the work folder; the original is never touched and
+// nothing is ever executed. When static methods are exhausted, it writes a manual guide with the real addresses.
+// No GUI code; steps run on a worker thread.
+#ifndef HELPERASSISTANT_H
+#define HELPERASSISTANT_H
+
+#include <QCoreApplication>
+#include <QMap>
+#include <QSet>
+#include <QStringList>
+
+#include "helperdecompressor.h"
+#include "helperevidence.h"
+#include "helperhints.h"
+#include "helperreport.h"
+#include "helperunpacker.h"
+#include "helperupx.h"
+#include "helperverdict.h"
+#include "xscanengine.h"
+
+class HelperAssistant {
+    Q_DECLARE_TR_FUNCTIONS(HelperAssistant)
+
+public:
+    enum TLS_MODE {
+        TLS_NEUTRALIZE = 0,  // stop the callbacks, keep TLS data (rarely breaks the program)
+        TLS_REMOVE,          // clear the TLS directory (more likely to break it)
+        TLS_LEAVE
+    };
+
+    enum KIND {
+        KIND_REPAIR_UPX = 0,      // unpack steps: alternatives of one layer, tried in order until one works
+        KIND_UNPACK_BUILTIN,
+        KIND_DECOMPRESS_REBUILD,
+        KIND_EXTERNAL_UPX,
+        KIND_CHECK,               // re-scan the result: clean, another layer, or stuck
+        KIND_MANUAL_GUIDE,        // static methods are exhausted: what to do by hand
+        KIND_IMPORTS,             // clean-up
+        KIND_FLAGS,
+        KIND_TLS,
+        KIND_DECODE,              // strings + API hashes, for the report only
+        KIND_NET_NAMES,           // .NET: scrambled names with readable stand-ins, markers, user strings (report only)
+        KIND_LIBRARIES,           // known library functions (signatures), for the report only
+        KIND_SAVE,                // the final file
+        KIND_REPORT
+    };
+
+    enum STATUS {
+        STEP_TODO = 0,
+        STEP_DONE,
+        STEP_FAILED,
+        STEP_SKIPPED
+    };
+
+    struct STEP {
+        KIND kind;
+        qint32 nLayer;        // 1.. for unpack / check steps, 0 otherwise
+        QString sTitle;
+        QString sWhat;        // what it does, in plain words
+        QString sWhy;         // why it is in the plan
+        bool bMayBreak;       // changes how the program behaves (marked in the GUI and the report)
+        bool bFallback;       // only runs if the previous unpack step of the layer failed
+        STATUS status;
+        QString sResult;      // one line
+        QStringList listLog;
+        QString sOutput;      // file written by this step
+        // KIND_CHECK: the layer's input, to tell progress from "nothing changed"
+        QString sInputPackers;
+        qint32 nInputScore;
+    };
+
+    struct OPTIONS {
+        TLS_MODE tlsMode;
+        bool bDecode;
+        XScanEngine::SCAN_OPTIONS scanOptions;
+        QString sUpxPath;     // external upx.exe, empty = not configured
+    };
+
+    // What the assistant knows about one file (the original or a result)
+    struct STATE {
+        QString sFileName;
+        HelperEvidence::RESULT evidence;
+        QList<XScanEngine::SCANSTRUCT> listRecords;
+        HelperVerdict::RESULT verdict;
+        HelperUnpacker::INFO unpacker;
+        HelperUpx::PACKINFO upx;
+        bool bDatabaseLoaded;
+    };
+
+    HelperAssistant();
+
+    // GUI thread: builds the plan for the file (reads only a few header bytes besides what is passed in)
+    void start(const QString &sFileName, const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords, const OPTIONS &options,
+               const HelperHints &hints);
+    void clear();
+    // The TLS choice and the decode option may change until the first step ran
+    void setOptions(const OPTIONS &options);
+    void setWorkFolder(const QString &sFolder);
+
+    bool isValid() const;
+    bool isStarted() const;   // at least one step ran
+    bool isFinished() const;  // no pending step left
+    bool hasWork() const;     // the plan has steps at all
+
+    // Worker thread. runNext: the next step (skipped fallbacks are marked on the way). Both stop when cancelled;
+    // a cancelled step stays pending.
+    bool runNext(XBinary::PDSTRUCT *pPdStruct);
+    void runAll(XBinary::PDSTRUCT *pPdStruct);
+
+    QList<STEP> getSteps() const;
+    qint32 getNextIndex() const;
+    QString getHeadline() const;       // one plain sentence
+    QString getWorkFolder() const;
+    QString getOriginalFileName() const;
+    QString getFinalFileName() const;  // empty until the final file is saved
+    QString getReportFileName() const;
+    bool isStillPacked() const;        // the last result still looks packed
+    const STATE &getOriginalState() const;
+    const STATE &getCurrentState() const;
+    QStringList getWhatsLeft() const;
+    QStringList getManualGuide() const;
+
+    static QString kindToString(KIND kind);
+    static QString statusToString(STATUS status);
+
+private:
+    struct RUNDATA {
+        QList<STEP> listSteps;
+        STATE current;               // state of the newest file
+        QMap<qint32, bool> mapLayerDone;
+        QStringList listWhatsLeft;
+        QStringList listGuide;
+        QList<HelperReport::EXTRA> listDecoded;
+        QSet<QByteArray> stUsedBlobs;  // decompressed streams already used by a layer
+        qint32 nDecodedStrings;        // hidden strings the decode step recovered (they stay encoded in the file)
+        QStringList listHashedApis;    // functions the code finds by hash (not in the import table)
+        QString sFinalFileName;
+        QString sReportFileName;
+        qint32 nFileCounter;
+    };
+
+    QList<STEP> _planLayer(const STATE &state, qint32 nLayer) const;
+    QList<STEP> _planCleanup(const STATE &state, bool bAfterUnpack) const;
+    STEP _makeStep(KIND kind, qint32 nLayer, const QString &sWhy, bool bFallback = false) const;
+    void _updateCleanupTitles();
+    STATE _analyze(const QString &sFileName, XBinary::PDSTRUCT *pPdStruct) const;
+    void _runStep(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct);
+    void _runUnpack(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
+    void _runDecompress(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
+    void _runExternalUpx(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
+    void _runCheck(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct);
+    void _runCleanup(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
+    void _runDecode(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
+    void _runNetNames(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
+    void _runLibraries(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
+    static bool _isNetObfuscated(const STATE &state);
+    void _runSave(STEP *pStep);
+    void _runReport(STEP *pStep);
+    void _addRemainingClues();
+    QStringList _buildManualGuide(const STATE &state) const;
+    QString _newFileName(const QString &sSlug);
+    bool _isProtector(const STATE &state, QString *psName) const;
+
+    static bool _isPacked(const STATE &state);
+    static QString _protectedSummary(const STATE &state);
+    static QByteArray _blobKey(const HelperDecompressor::BLOB &blob);
+    static QString _clearLeftoverStream(const QString &sInput, qint64 nOffset, qint64 nSize, const QString &sOutput);
+
+    bool m_bIsValid;
+    OPTIONS m_options;
+    HelperHints m_hints;
+    STATE m_original;
+    QString m_sWorkFolder;
+    QString m_sHeadline;
+    RUNDATA m_data;
+};
+
+#endif  // HELPERASSISTANT_H

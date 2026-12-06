@@ -10,6 +10,7 @@
 #include "helperupx.h"
 
 #include <QFile>
+#include <QSet>
 #include <cstring>
 
 #include "xpe.h"
@@ -557,6 +558,172 @@ bool HelperUpx::_rebuildImports(const QString &sRebuiltFile, const QString &sPac
     return true;
 }
 
+static quint32 _alignUp(quint32 nValue, quint32 nAlignment)
+{
+    return nAlignment ? ((nValue + nAlignment - 1) / nAlignment) * nAlignment : nValue;
+}
+
+bool HelperUpx::_splitIntoOriginalSections(XPE *pPE, const QByteArray &baStream, const HEADERS &headers, QStringList *pListLog)
+{
+    // The rebuild puts the whole image into UPX's first section (UPX0 and the spill-over after it): one big section
+    // instead of .text/.rdata/.data/... That hides the original layout (names, flags, per-section entropy, and a
+    // packer layer inside). UPX keeps the original section table in its stream, so the merged range is cut back
+    // into those sections when the rebuilt sections map file offsets to RVAs linearly (they do, by construction).
+    const unsigned char *pData = (const unsigned char *)baStream.constData();
+    QList<XPE_DEF::IMAGE_SECTION_HEADER> listOriginal;
+
+    for (qint32 i = 0; i < headers.nSections; i++) {
+        XPE_DEF::IMAGE_SECTION_HEADER header = {};
+        memcpy(&header, pData + headers.nSectionTable + (qint64)i * 40, 40);
+        listOriginal.append(header);
+    }
+
+    QList<XPE_DEF::IMAGE_SECTION_HEADER> listCurrent = pPE->getSectionHeaders();
+    quint32 nSectionAlignment = pPE->getOptionalHeader_SectionAlignment();
+
+    if (listOriginal.isEmpty() || listCurrent.isEmpty() || !nSectionAlignment) {
+        return false;
+    }
+
+    for (qint32 i = 1; i < listOriginal.count(); i++) {
+        if (listOriginal.at(i).VirtualAddress < listOriginal.at(i - 1).VirtualAddress + listOriginal.at(i - 1).Misc.VirtualSize) {
+            pListLog->append(QString("Section layout: the original section table is not in address order; kept the rebuilt layout"));
+            return false;
+        }
+    }
+
+    quint32 nFirstVA = listOriginal.first().VirtualAddress;
+    quint32 nLastEnd = _alignUp(listOriginal.last().VirtualAddress + listOriginal.last().Misc.VirtualSize, nSectionAlignment);
+
+    // the merged range: rebuilt sections k..m, contiguous, one constant (raw offset - RVA), covering all original sections
+    qint32 k = -1;
+
+    for (qint32 i = 0; i < listCurrent.count(); i++) {
+        if (listCurrent.at(i).VirtualAddress == nFirstVA) {
+            k = i;
+            break;
+        }
+    }
+
+    if ((k == -1) || (listCurrent.at(k).SizeOfRawData == 0)) {
+        pListLog->append(QString("Section layout: no rebuilt section starts at the first original section (0x%1); kept the rebuilt layout").arg(nFirstVA, 0, 16));
+        return false;
+    }
+
+    qint64 nDelta = (qint64)listCurrent.at(k).PointerToRawData - (qint64)listCurrent.at(k).VirtualAddress;
+    qint32 m = k;
+
+    while (_alignUp(listCurrent.at(m).VirtualAddress + listCurrent.at(m).Misc.VirtualSize, nSectionAlignment) < nLastEnd) {
+        const XPE_DEF::IMAGE_SECTION_HEADER &previous = listCurrent.at(m);
+
+        if (m + 1 >= listCurrent.count()) {
+            return false;
+        }
+
+        const XPE_DEF::IMAGE_SECTION_HEADER &next = listCurrent.at(m + 1);
+        bool bContiguous = (next.VirtualAddress == _alignUp(previous.VirtualAddress + previous.Misc.VirtualSize, nSectionAlignment)) &&
+                           ((qint64)next.PointerToRawData - (qint64)next.VirtualAddress == nDelta) && (next.PointerToRawData == previous.PointerToRawData + previous.SizeOfRawData);
+
+        if (!bContiguous) {
+            pListLog->append(QString("Section layout: the rebuilt sections are not one linear block; kept the rebuilt layout"));
+            return false;
+        }
+
+        m++;
+    }
+
+    quint32 nMergedEnd = _alignUp(listCurrent.at(m).VirtualAddress + listCurrent.at(m).Misc.VirtualSize, nSectionAlignment);
+    qint64 nRawEnd = (qint64)listCurrent.at(m).PointerToRawData + listCurrent.at(m).SizeOfRawData;
+
+    QList<XPE_DEF::IMAGE_SECTION_HEADER> listNew = listCurrent.mid(0, k);
+    QStringList listDescriptions;
+
+    for (qint32 i = 0; i < listOriginal.count(); i++) {
+        XPE_DEF::IMAGE_SECTION_HEADER header = listOriginal.at(i);
+        quint32 nNextVA = (i + 1 < listOriginal.count()) ? listOriginal.at(i + 1).VirtualAddress : nLastEnd;
+        qint64 nRaw = (qint64)header.VirtualAddress + nDelta;
+        qint64 nRawSize = qMin<qint64>(qMin<qint64>(header.SizeOfRawData, nNextVA - header.VirtualAddress), nRawEnd - nRaw);
+
+        if ((header.SizeOfRawData == 0) || (nRawSize <= 0)) {
+            header.PointerToRawData = 0;  // virtual only, as in the original
+            header.SizeOfRawData = 0;
+        } else {
+            header.PointerToRawData = (quint32)nRaw;
+            header.SizeOfRawData = (quint32)nRawSize;
+        }
+
+        header.PointerToRelocations = 0;
+        header.PointerToLinenumbers = 0;
+        header.NumberOfRelocations = 0;
+        header.NumberOfLinenumbers = 0;
+        listNew.append(header);
+
+        quint32 nFlags = header.Characteristics;
+        listDescriptions.append(QString("%1 %2%3%4")
+                                    .arg(_sectionName(header), (nFlags & XPE_DEF::S_IMAGE_SCN_MEM_READ) ? "R" : "-", (nFlags & XPE_DEF::S_IMAGE_SCN_MEM_WRITE) ? "W" : "-",
+                                         (nFlags & XPE_DEF::S_IMAGE_SCN_MEM_EXECUTE) ? "X" : "-"));
+    }
+
+    if (nLastEnd < nMergedEnd) {
+        // what follows the original image in the merged block: UPX's own data (stored headers, packed imports/relocations)
+        XPE_DEF::IMAGE_SECTION_HEADER tail = {};
+        memcpy(tail.Name, ".udata", 6);
+        tail.VirtualAddress = nLastEnd;
+        tail.Misc.VirtualSize = nMergedEnd - nLastEnd;
+        qint64 nRaw = (qint64)nLastEnd + nDelta;
+
+        if (nRaw < nRawEnd) {
+            tail.PointerToRawData = (quint32)nRaw;
+            tail.SizeOfRawData = (quint32)(nRawEnd - nRaw);
+        }
+
+        tail.Characteristics = 0x00000040 /* IMAGE_SCN_CNT_INITIALIZED_DATA */ | XPE_DEF::S_IMAGE_SCN_MEM_READ | XPE_DEF::S_IMAGE_SCN_MEM_WRITE;
+        listNew.append(tail);
+    }
+
+    listNew.append(listCurrent.mid(m + 1));
+
+    // room for the longer section table in front of the first section's data
+    qint64 nTable = pPE->getSectionsTableOffset();
+    qint64 nLimit = pPE->getOptionalHeader_SizeOfHeaders();
+
+    for (const XPE_DEF::IMAGE_SECTION_HEADER &header : listNew) {
+        if (header.PointerToRawData && (header.PointerToRawData < nLimit)) {
+            nLimit = header.PointerToRawData;
+        }
+    }
+
+    if (nTable + (qint64)listNew.count() * 40 > nLimit) {
+        pListLog->append(QString("Section layout: no room for %1 section headers; kept the rebuilt layout").arg(listNew.count()));
+        return false;
+    }
+
+    for (qint32 i = 0; i < listNew.count(); i++) {
+        pPE->write_array(nTable + (qint64)i * 40, QByteArray((const char *)&listNew.at(i), 40));
+    }
+
+    for (qint32 i = listNew.count(); i < listCurrent.count(); i++) {
+        pPE->write_array(nTable + (qint64)i * 40, QByteArray(40, '\0'));
+    }
+
+    pPE->setFileHeader_NumberOfSections((quint16)listNew.count());
+    pListLog->append(QString("Restored the original section layout and flags: %1").arg(listDescriptions.join(", ")));
+
+    return true;
+}
+
+qint64 HelperUpx::getOriginalEntryPoint(const QByteArray &baStream)
+{
+    HEADERS headers = _getHeaders(baStream);
+
+    if (!headers.bIsValid) {
+        return -1;
+    }
+
+    // AddressOfEntryPoint: optional header + 16
+    return _readLE32((const unsigned char *)baStream.constData() + headers.nNT + 24 + 16);
+}
+
 bool HelperUpx::finishRebuiltFile(const QString &sRebuiltFile, const QString &sPackedFile, const QByteArray &baStream, qint64 nStreamRVA,
                                   const QList<ORIGINAL_SECTION> &listOriginalSections, QStringList *pListLog)
 {
@@ -580,10 +747,30 @@ bool HelperUpx::finishRebuiltFile(const QString &sRebuiltFile, const QString &sP
         return false;
     }
 
-    // section names: exact VA match first; leftover "UPXn" sections take the name of the original section that
-    // starts inside them (they now hold the tail of the image), so no UPX names remain
+    // the original entry point, from the headers UPX stored (more reliable than following the stub's tail jump)
+    qint64 nOriginalEntryPoint = getOriginalEntryPoint(baStream);
+
+    if ((nOriginalEntryPoint > 0) && ((quint32)nOriginalEntryPoint != pe.getOptionalHeader_AddressOfEntryPoint())) {
+        pListLog->append(QString("Entry point set from UPX's stored headers: RVA 0x%1 (was 0x%2)").arg(nOriginalEntryPoint, 0, 16).arg(pe.getOptionalHeader_AddressOfEntryPoint(), 0, 16));
+        pe.setOptionalHeader_AddressOfEntryPoint((quint32)nOriginalEntryPoint);
+    }
+
+    _splitIntoOriginalSections(&pe, baStream, headers, pListLog);
+
+    // section names: exact VA match first; leftover packer sections take the name of the original section that
+    // starts inside them (they now hold the tail of the image), so no UPX names remain. UPX keeps only ".rsrc"
+    // under its own name; anything else that is not an original name is a leftover, whatever it was renamed to
+    // ("UPX1", or "abc1" in a tampered file).
     QList<XPE_DEF::IMAGE_SECTION_HEADER> listSections = pe.getSectionHeaders();
     QStringList listRenamed;
+    QSet<QString> stOriginalNames;
+
+    for (const ORIGINAL_SECTION &original : listOriginalSections) {
+        stOriginalNames.insert(original.sName);
+    }
+
+    QSet<QString> stUsedNames;  // leftovers get unique names: repeated names make scanners call the file packed
+    qint32 nLeftover = 0;
 
     for (qint32 i = 0; i < listSections.count(); i++) {
         QString sOld = _sectionName(listSections.at(i));
@@ -598,7 +785,10 @@ bool HelperUpx::finishRebuiltFile(const QString &sRebuiltFile, const QString &sP
             }
         }
 
-        if (sNew.isEmpty() && sOld.startsWith("UPX")) {
+        // ".rsrc" is the one name UPX keeps, ".idata" is the import section rebuilt above
+        bool bKeep = (sOld == QString(".rsrc")) || (sOld == QString(".idata")) || stOriginalNames.contains(sOld);
+
+        if (sNew.isEmpty() && !bKeep) {
             for (const ORIGINAL_SECTION &original : listOriginalSections) {
                 if ((original.nVirtualAddress > nVA) && (original.nVirtualAddress < nEnd)) {
                     sNew = original.sName;
@@ -606,8 +796,10 @@ bool HelperUpx::finishRebuiltFile(const QString &sRebuiltFile, const QString &sP
                 }
             }
 
-            if (sNew.isEmpty()) {
-                sNew = QString(".udata");  // nothing original inside: the packer's own loader data
+            if (sNew.isEmpty() || stUsedNames.contains(sNew)) {
+                // nothing original inside: the packer's own loader data
+                sNew = (nLeftover == 0) ? QString(".udata") : QString(".udata%1").arg(nLeftover);
+                nLeftover++;
             }
         }
 
@@ -615,6 +807,8 @@ bool HelperUpx::finishRebuiltFile(const QString &sRebuiltFile, const QString &sP
             pe.setSection_NameAsString(i, sNew.left(8));
             listRenamed.append(QString("%1 -> %2").arg(sOld, sNew.left(8)));
         }
+
+        stUsedNames.insert(sNew.isEmpty() ? sOld : sNew.left(8));
     }
 
     if (!listRenamed.isEmpty()) {

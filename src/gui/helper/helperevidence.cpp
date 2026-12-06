@@ -6,6 +6,7 @@
 
 #include <algorithm>
 
+#include "helperlibsigs.h"
 #include "xcliassembly.h"
 #include "xpe.h"
 
@@ -324,6 +325,15 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
     const qint64 nFileSize = result.nFileSize;
 
     XBinary::_MEMORY_MAP memoryMap = pe.getMemoryMap();
+    {
+        // "built with": only when the file says it (Rich header, GCC / Clang traits), not a guess
+        bool bCertain = false;
+        QStringList listToolchains = HelperLibSigs::detectToolchains(&pe, &memoryMap, &bCertain);
+
+        if (bCertain) {
+            result.listToolchains = listToolchains;
+        }
+    }
 
     // ---- headers
     qint64 nHeadersSize = pe.getOptionalHeader_SizeOfHeaders();

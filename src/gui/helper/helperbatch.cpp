@@ -24,6 +24,7 @@
 
 #include "die_script.h"
 #include "helperevidence.h"
+#include "helperscan.h"
 #include "helperverdict.h"
 #include "xformats.h"
 #include "xoptions.h"
@@ -158,28 +159,7 @@ void HelperBatchDialog::onStartClicked()
         settings.listMasks.append(QString("*"));
     }
 
-    quint64 nFlags = XScanEngine::SF_HEURISTICSCAN | XScanEngine::SF_VERBOSE;
-    quint64 nDatabases = XScanEngine::DATABASE_MAIN;
-    QString sMainDatabasePath = QString("$data/db");
-    QString sCustomDatabasePath = QString("$data/db_custom");
-
-    if (m_pOptions) {
-        nFlags |= XScanEngine::getScanFlagsFromGlobalOptions(m_pOptions);
-        nDatabases = XScanEngine::getDatabasesFromGlobalOptions(m_pOptions);
-
-        if (m_pOptions->isIDPresent(XOptions::ID_SCAN_DIE_DATABASE_MAIN_PATH)) {
-            sMainDatabasePath = m_pOptions->getValue(XOptions::ID_SCAN_DIE_DATABASE_MAIN_PATH).toString();
-        }
-
-        if (m_pOptions->isIDPresent(XOptions::ID_SCAN_DIE_DATABASE_CUSTOM_PATH)) {
-            sCustomDatabasePath = m_pOptions->getValue(XOptions::ID_SCAN_DIE_DATABASE_CUSTOM_PATH).toString();
-        }
-    }
-
-    settings.scanOptions = XScanEngine::getDefaultOptions(nFlags);  // bShowType/Version/Info = true
-    XScanEngine::setDatabases(&settings.scanOptions, nDatabases);
-    settings.scanOptions.sMainDatabasePath = sMainDatabasePath;
-    settings.scanOptions.sCustomDatabasePath = sCustomDatabasePath;
+    settings.scanOptions = HelperScan::getScanOptions(m_pOptions);
 
     // --- reset the view
     m_sRootFolder = settings.sFolder;

@@ -24,6 +24,9 @@ public:
     static RESULT renameSection(const QString &sInput, const QString &sOutput, qint32 nSection, const QString &sName);
     // Clears the TLS data directory so TLS callbacks are not run by the loader (anti-debug tricks live there)
     static RESULT removeTls(const QString &sInput, const QString &sOutput);
+    // Keeps the TLS directory and TLS data, but points AddressOfCallBacks at the zero slot that ends the callback
+    // list, so no callback runs. Gentler than removeTls: __declspec(thread) variables keep working.
+    static RESULT neutralizeTlsCallbacks(const QString &sInput, const QString &sOutput);
     static RESULT fixChecksum(const QString &sInput, const QString &sOutput);
 
 private:

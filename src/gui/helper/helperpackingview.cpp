@@ -1,33 +1,36 @@
-// DiE Helper (fork addition): the "Packing" tab beside DiE's detection list. Shows at a glance HOW an
-// EXE/DLL is packed or obfuscated: verdict, section map, ranked indicators with clickable locations,
-// and a collapsible "How to unpack" hint.
+// DiE Helper (fork addition): the "Packing" tab beside DiE's detection list, as one page: status card, section map,
+// tools with inline progress, the Unpack Assistant's plan beside a details panel, and the evidence list.
 #include "helperpackingview.h"
 
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <algorithm>
+#include <QFrame>
+#include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
+#include <QPushButton>
 #include <QRegularExpression>
-#include <QPlainTextEdit>
 #include <QSet>
 #include <QSplitter>
-#include <QTabWidget>
 #include <QTime>
-#include <QTextBrowser>
 #include <QToolButton>
 #include <QTreeWidget>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QtConcurrent>
 
 #include "dialoghexview.h"
 #include "dialogmultidisasm.h"
+#include "helperassistantpanel.h"
+#include "helperdetailsview.h"
+#include "helperlibsigs.h"
+#include "helperprogress.h"
 #include "helpersectionmap.h"
 #include "helpersettings.h"
 #include "xoptions.h"
 #include "xshortcuts.h"
-
 
 HelperPackingView::HelperPackingView(QWidget *pParent) : QWidget(pParent)
 {
@@ -43,10 +46,44 @@ HelperPackingView::HelperPackingView(QWidget *pParent) : QWidget(pParent)
     pLayout->setContentsMargins(4, 4, 4, 4);
     pLayout->setSpacing(4);
 
-    m_pLabelVerdict = new QLabel(this);
+    // --- status card: what the file is, and the one button that moves it forward
+    m_pFrameCard = new QFrame(this);
+    m_pFrameCard->setObjectName("helperCard");
+
+    m_pLabelVerdict = new QLabel(m_pFrameCard);
     m_pLabelVerdict->setWordWrap(true);
     m_pLabelVerdict->setTextFormat(Qt::RichText);
 
+    m_pLabelFacts = new QLabel(m_pFrameCard);
+    m_pLabelFacts->setWordWrap(true);
+    m_pLabelFacts->setTextFormat(Qt::RichText);
+
+    m_pLabelEntryPoint = new QLabel(m_pFrameCard);
+    m_pLabelEntryPoint->setTextFormat(Qt::RichText);
+    m_pLabelEntryPoint->setWordWrap(true);
+    m_pLabelEntryPoint->setTextInteractionFlags(Qt::TextBrowserInteraction);
+
+    m_pPushButtonMain = new QPushButton(m_pFrameCard);
+    QFont fontMain = m_pPushButtonMain->font();
+    fontMain.setBold(true);
+    fontMain.setPointSizeF(fontMain.pointSizeF() * 1.15);
+    m_pPushButtonMain->setFont(fontMain);
+    m_pPushButtonMain->setMinimumHeight(36);
+    m_pPushButtonMain->setMinimumWidth(200);
+    m_pPushButtonMain->setVisible(false);
+
+    QVBoxLayout *pLayoutCardText = new QVBoxLayout;
+    pLayoutCardText->setSpacing(2);
+    pLayoutCardText->addWidget(m_pLabelVerdict);
+    pLayoutCardText->addWidget(m_pLabelFacts);
+    pLayoutCardText->addWidget(m_pLabelEntryPoint);
+
+    QHBoxLayout *pLayoutCard = new QHBoxLayout(m_pFrameCard);
+    pLayoutCard->setContentsMargins(10, 6, 10, 6);
+    pLayoutCard->addLayout(pLayoutCardText, 1);
+    pLayoutCard->addWidget(m_pPushButtonMain, 0, Qt::AlignVCenter);
+
+    // --- section map
     m_pSectionMap = new HelperSectionMap(this);
 
     m_pLabelLegend = new QLabel(this);
@@ -63,15 +100,45 @@ HelperPackingView::HelperPackingView(QWidget *pParent) : QWidget(pParent)
         listParts.append(swatch(HelperSectionMap::entropyToColor(7.5), tr("packed/encrypted &ge;7.2")));
         listParts.append(QString("&#9636;&nbsp;%1").arg(tr("virtual only")));
         listParts.append(QString("<span style='color:#ffdc00'>&#9650;</span>&nbsp;%1").arg(tr("entry point")));
+        listParts.append(tr("(click a section for its bytes)"));
         m_pLabelLegend->setText(QString("<small>%1</small>").arg(listParts.join("&nbsp;&nbsp; ")));
     }
 
-    m_pLabelEntryPoint = new QLabel(this);
-    m_pLabelEntryPoint->setTextFormat(Qt::RichText);
-    m_pLabelEntryPoint->setWordWrap(true);
-    m_pLabelEntryPoint->setTextInteractionFlags(Qt::TextBrowserInteraction);
+    // --- tools (grouped menus) and the inline progress of whatever runs
+    m_pActions = new HelperActions(this);
+    m_pToolBar = m_pActions->createToolBar(this);
+    m_pProgress = new HelperProgress(this);
+    m_pActions->setProgress(m_pProgress);
 
-    m_pTreeIndicators = new QTreeWidget(this);
+    QHBoxLayout *pLayoutTools = new QHBoxLayout;
+    pLayoutTools->setContentsMargins(0, 0, 0, 0);
+    pLayoutTools->addWidget(m_pToolBar);
+    pLayoutTools->addWidget(m_pProgress, 1);
+
+    // --- plan | details
+    m_pAssistantPanel = new HelperAssistantPanel(this);
+    m_pAssistantPanel->setProgress(m_pProgress);
+    m_pDetails = new HelperDetailsView(this);
+
+    QSplitter *pSplitterWork = new QSplitter(Qt::Horizontal, this);
+    pSplitterWork->addWidget(m_pAssistantPanel);
+    pSplitterWork->addWidget(m_pDetails);
+    pSplitterWork->setStretchFactor(0, 1);
+    pSplitterWork->setStretchFactor(1, 1);
+    pSplitterWork->setChildrenCollapsible(false);
+
+    // --- evidence (collapsible)
+    QWidget *pWidgetEvidence = new QWidget(this);
+    m_pToolButtonEvidence = new QToolButton(pWidgetEvidence);
+    m_pToolButtonEvidence->setCheckable(true);
+    m_pToolButtonEvidence->setChecked(true);
+    m_pToolButtonEvidence->setArrowType(Qt::DownArrow);
+    m_pToolButtonEvidence->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_pToolButtonEvidence->setAutoRaise(true);
+    m_pToolButtonEvidence->setText(tr("Evidence"));
+    m_pToolButtonEvidence->setToolTip(tr("Why the file was flagged, strongest first. Click a row for an explanation, the Location cell to see the bytes."));
+
+    m_pTreeIndicators = new QTreeWidget(pWidgetEvidence);
     m_pTreeIndicators->setColumnCount(__COLUMN_SIZE);
     m_pTreeIndicators->setHeaderLabels({tr("Severity"), tr("Category"), tr("Indicator"), tr("Details"), tr("Location")});
     m_pTreeIndicators->setRootIsDecorated(false);
@@ -85,60 +152,52 @@ HelperPackingView::HelperPackingView(QWidget *pParent) : QWidget(pParent)
     m_pTreeIndicators->header()->setSectionResizeMode(COLUMN_DETAILS, QHeaderView::Stretch);
     m_pTreeIndicators->header()->setSectionResizeMode(COLUMN_LOCATION, QHeaderView::ResizeToContents);
 
-    // "How to unpack": a header button under the table; the text only takes space once expanded
-    m_pToolButtonHowTo = new QToolButton(this);
-    m_pToolButtonHowTo->setCheckable(true);
-    m_pToolButtonHowTo->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    m_pToolButtonHowTo->setArrowType(Qt::RightArrow);
-    m_pToolButtonHowTo->setAutoRaise(true);
-    m_pToolButtonHowTo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    m_pTextBrowserHint = new QTextBrowser(this);
-    m_pTextBrowserHint->setOpenLinks(false);
-    m_pTextBrowserHint->setVisible(false);
+    QVBoxLayout *pLayoutEvidence = new QVBoxLayout(pWidgetEvidence);
+    pLayoutEvidence->setContentsMargins(0, 0, 0, 0);
+    pLayoutEvidence->setSpacing(0);
+    pLayoutEvidence->addWidget(m_pToolButtonEvidence);
+    pLayoutEvidence->addWidget(m_pTreeIndicators, 1);
 
-    // results: the indicator list first, then one tab per action result, then the action log
-    m_pTabWidgetResults = new QTabWidget(this);
-    m_pTabWidgetResults->setDocumentMode(true);
-    m_pTabWidgetResults->addTab(m_pTreeIndicators, tr("Indicators"));
-    m_pTextEditLog = new QPlainTextEdit(this);
-    m_pTextEditLog->setReadOnly(true);
-    m_pTextEditLog->setLineWrapMode(QPlainTextEdit::NoWrap);
-    m_pTabWidgetResults->addTab(m_pTextEditLog, tr("Action log"));
+    m_pSplitterMain = new QSplitter(Qt::Vertical, this);
+    m_pSplitterMain->addWidget(pSplitterWork);
+    m_pSplitterMain->addWidget(pWidgetEvidence);
+    m_pSplitterMain->setStretchFactor(0, 3);
+    m_pSplitterMain->setStretchFactor(1, 1);
+    m_pSplitterMain->setChildrenCollapsible(false);
 
-    m_pSplitter = new QSplitter(Qt::Vertical, this);
-    m_pSplitter->addWidget(m_pTabWidgetResults);
-    m_pSplitter->addWidget(m_pTextBrowserHint);
-    m_pSplitter->setStretchFactor(0, 1);
-    m_pSplitter->setStretchFactor(1, 1);
-    m_pSplitter->setChildrenCollapsible(false);
-
-    // actions: unpack / find OEP / decompress / deobfuscate / PE tools ... (all static, all on copies)
-    m_pActions = new HelperActions(this);
-    QWidget *pToolBar = m_pActions->createToolBar(this);
-
-    pLayout->addWidget(m_pLabelVerdict);
+    pLayout->addWidget(m_pFrameCard);
     pLayout->addWidget(m_pSectionMap);
     pLayout->addWidget(m_pLabelLegend);
-    pLayout->addWidget(m_pLabelEntryPoint);
-    pLayout->addWidget(pToolBar);
-    pLayout->addWidget(m_pSplitter, 1);
-    pLayout->addWidget(m_pToolButtonHowTo);
+    pLayout->addLayout(pLayoutTools);
+    pLayout->addWidget(m_pSplitterMain, 1);
 
-    connect(m_pActions, &HelperActions::tableReady, this, &HelperPackingView::onTableReady);
-    connect(m_pActions, &HelperActions::logMessage, this, [this](const QString &sText) {
-        m_pTextEditLog->appendPlainText(QString("%1  %2").arg(QTime::currentTime().toString("HH:mm:ss"), sText));
-    });
+    // --- wiring
+    connect(m_pActions, &HelperActions::tableReady, m_pDetails, &HelperDetailsView::showTable);
+    connect(m_pActions, &HelperActions::resultReady, m_pDetails, &HelperDetailsView::showHtml);
+    connect(m_pActions, &HelperActions::logMessage, this,
+            [this](const QString &sText) { m_pDetails->appendLog(QString("%1  %2").arg(QTime::currentTime().toString("HH:mm:ss"), sText)); });
     connect(m_pActions, &HelperActions::openFileRequested, this, &HelperPackingView::openFileRequested);
 
+    connect(m_pAssistantPanel, &HelperAssistantPanel::detailsChanged, this, [this](const QString &sTitle, const QString &sHtml) { m_pDetails->showHtml("step", sTitle, sHtml); });
+    connect(m_pAssistantPanel, &HelperAssistantPanel::logMessage, this,
+            [this](const QString &sText) { m_pDetails->appendLog(QString("%1  %2").arg(QTime::currentTime().toString("HH:mm:ss"), sText)); });
+    connect(m_pAssistantPanel, &HelperAssistantPanel::openFileRequested, this, &HelperPackingView::openFileRequested);
+    connect(m_pAssistantPanel, SIGNAL(stateChanged()), this, SLOT(onAssistantStateChanged()));
+
+    connect(m_pDetails, &HelperDetailsView::linkActivated, this, &HelperPackingView::onDetailsLink);
+    connect(m_pDetails, &HelperDetailsView::locationActivated, this, &HelperPackingView::_openLocation);
+
+    connect(m_pProgress, SIGNAL(busyChanged(bool)), this, SLOT(onBusyChanged(bool)));
+    connect(m_pPushButtonMain, SIGNAL(clicked()), this, SLOT(onMainButton()));
+    connect(m_pToolButtonEvidence, SIGNAL(toggled(bool)), this, SLOT(onEvidenceToggled(bool)));
     connect(&m_watcher, SIGNAL(finished()), this, SLOT(onEvidenceFinished()));
     connect(m_pSectionMap, SIGNAL(sectionClicked(qint32)), this, SLOT(onSectionClicked(qint32)));
     connect(m_pSectionMap, SIGNAL(entryPointClicked()), this, SLOT(onEntryPointClicked()));
     connect(m_pTreeIndicators, SIGNAL(itemClicked(QTreeWidgetItem *, int)), this, SLOT(onIndicatorClicked(QTreeWidgetItem *, int)));
-    connect(m_pTreeIndicators, SIGNAL(itemDoubleClicked(QTreeWidgetItem *, int)), this, SLOT(onIndicatorDoubleClicked(QTreeWidgetItem *, int)));
     connect(m_pLabelEntryPoint, SIGNAL(linkActivated(QString)), this, SLOT(onLinkActivated(QString)));
-    connect(m_pToolButtonHowTo, SIGNAL(toggled(bool)), this, SLOT(onHowToToggled(bool)));
 
     m_hints.load(HelperSettings::resolveHintsPath());
+    _setCardColor(palette().color(QPalette::Mid));
     _refresh();
 }
 
@@ -147,84 +206,50 @@ void HelperPackingView::setGlobal(XShortcuts *pShortcuts, XOptions *pOptions)
     m_pShortcuts = pShortcuts;
     m_pOptions = pOptions;
     m_pActions->setGlobal(pShortcuts, pOptions);
+    m_pAssistantPanel->setGlobal(pShortcuts, pOptions);
 }
 
-void HelperPackingView::onTableReady(const HelperActions::TABLE &table)
+// ---------------------------------------------------------------------------------------------------------------
+// A job (assistant run or tool) works on the current file in the background: the tab locks its controls, and file
+// changes coming from DiE meanwhile are applied once the job is done.
+
+bool HelperPackingView::_deferIfBusy(const std::function<void()> &function)
 {
-    // one tab per result kind; a new run of the same action replaces its tab
-    QTreeWidget *pTree = nullptr;
-
-    for (qint32 i = 0; i < m_pTabWidgetResults->count(); i++) {
-        if (m_pTabWidgetResults->tabText(i).startsWith(table.sTitle + QString(" ("))) {
-            pTree = qobject_cast<QTreeWidget *>(m_pTabWidgetResults->widget(i));
-            m_pTabWidgetResults->setTabText(i, QString("%1 (%2)").arg(table.sTitle).arg(table.listRows.count()));
-            break;
-        }
+    if (!m_pProgress->isBusy()) {
+        return false;
     }
 
-    if (!pTree) {
-        pTree = new QTreeWidget(m_pTabWidgetResults);
-        pTree->setRootIsDecorated(false);
-        pTree->setAlternatingRowColors(true);
-        pTree->setUniformRowHeights(true);
-        pTree->setSortingEnabled(false);
-        m_pTabWidgetResults->insertTab(m_pTabWidgetResults->count() - 1, pTree, QString("%1 (%2)").arg(table.sTitle).arg(table.listRows.count()));
+    m_listDeferred.append(function);
 
-        // the last column holds the clickable location; same behaviour as the indicator list
-        connect(pTree, &QTreeWidget::itemClicked, this, [this, pTree](QTreeWidgetItem *pItem, int nColumn) {
-            if (nColumn == pTree->columnCount() - 1) {
-                _openLocation(pItem->data(0, Qt::UserRole).value<HelperEvidence::INDICATOR>());
-            }
-        });
-        connect(pTree, &QTreeWidget::itemDoubleClicked, this,
-                [this](QTreeWidgetItem *pItem, int) { _openLocation(pItem->data(0, Qt::UserRole).value<HelperEvidence::INDICATOR>()); });
-    }
+    return true;
+}
 
-    pTree->clear();
-    pTree->setColumnCount(table.listHeaders.count() + 1);
-    pTree->setHeaderLabels(table.listHeaders + QStringList(tr("Location")));
+void HelperPackingView::onBusyChanged(bool bBusy)
+{
+    m_pPushButtonMain->setEnabled(!bBusy);
+    m_pToolBar->setEnabled(!bBusy);
+    m_pSplitterMain->setEnabled(!bBusy);
+    m_pSectionMap->setEnabled(!bBusy);
+    m_pLabelEntryPoint->setEnabled(!bBusy);
 
-    for (qint32 i = 0; i < table.listRows.count(); i++) {
-        QTreeWidgetItem *pItem = new QTreeWidgetItem(pTree, table.listRows.at(i));
-        HelperEvidence::INDICATOR location = (i < table.listLocations.count()) ? table.listLocations.at(i) : HelperEvidence::INDICATOR();
-        qint32 nLocationColumn = table.listHeaders.count();
+    if (!bBusy) {
+        QList<std::function<void()>> listDeferred = m_listDeferred;
+        m_listDeferred.clear();
 
-        for (qint32 j = 0; j < table.listRows.at(i).count(); j++) {
-            pItem->setToolTip(j, table.listRows.at(i).at(j));
+        for (const std::function<void()> &function : listDeferred) {
+            function();
         }
-
-        if (location.location == HelperEvidence::LOCATION_HEX) {
-            pItem->setText(nLocationColumn, tr("hex 0x%1").arg(location.nOffset, 0, 16));
-        } else if (location.location == HelperEvidence::LOCATION_DISASM) {
-            pItem->setText(nLocationColumn, tr("disasm 0x%1").arg(location.nAddress, 0, 16));
-        }
-
-        if (location.location != HelperEvidence::LOCATION_NONE) {
-            QFont font = pItem->font(nLocationColumn);
-            font.setUnderline(true);
-            pItem->setFont(nLocationColumn, font);
-            pItem->setForeground(nLocationColumn, palette().color(QPalette::Link));
-        }
-
-        pItem->setData(0, Qt::UserRole, QVariant::fromValue(location));
     }
-
-    for (qint32 i = 0; i < pTree->columnCount(); i++) {
-        pTree->resizeColumnToContents(i);
-    }
-
-    m_pTabWidgetResults->setCurrentWidget(pTree);
 }
 
 void HelperPackingView::setFileName(const QString &sFileName)
 {
-    // results of the previous file's actions no longer apply
-    while (m_pTabWidgetResults->count() > 2) {
-        QWidget *pWidget = m_pTabWidgetResults->widget(1);
-        m_pTabWidgetResults->removeTab(1);
-        delete pWidget;
+    if (_deferIfBusy([this, sFileName]() { setFileName(sFileName); })) {
+        return;
     }
 
+    // results of the previous file's tools no longer apply
+    m_pDetails->clearHistory();
     m_pActions->setFileName(sFileName);
 
     m_sFileName = sFileName;
@@ -250,6 +275,10 @@ void HelperPackingView::reloadHints()
 
 void HelperPackingView::onResultsReady(const XScanEngine::SCAN_RESULT &scanResult)
 {
+    if (_deferIfBusy([this, scanResult]() { onResultsReady(scanResult); })) {
+        return;
+    }
+
     m_listRecords = scanResult.listRecords;
     m_bResultsReady = true;
     m_bHasSelectedRecord = false;
@@ -262,6 +291,10 @@ void HelperPackingView::onResultSelected(const XScanEngine::SCANSTRUCT &scanStru
         return;  // file type header row
     }
 
+    if (_deferIfBusy([this, scanStruct]() { onResultSelected(scanStruct); })) {
+        return;
+    }
+
     m_selectedRecord = scanStruct;
     m_bHasSelectedRecord = true;
     _updateHint();
@@ -269,6 +302,10 @@ void HelperPackingView::onResultSelected(const XScanEngine::SCANSTRUCT &scanStru
 
 void HelperPackingView::onScanCleared()
 {
+    if (_deferIfBusy([this]() { onScanCleared(); })) {
+        return;
+    }
+
     // a (re)scan started: DiE's detections are gone, the file evidence stays valid
     m_listRecords.clear();
     m_bResultsReady = false;
@@ -280,6 +317,16 @@ void HelperPackingView::onEvidenceFinished()
 {
     HelperEvidence::RESULT result = m_watcher.result();
 
+    if (_deferIfBusy([this, result]() {
+            if (result.sFileName == m_sFileName) {
+                m_evidence = result;
+                m_bEvidenceReady = true;
+                _refresh();
+            }
+        })) {
+        return;
+    }
+
     if (result.sFileName != m_sFileName) {
         return;  // stale: the file changed while it was being analysed
     }
@@ -289,49 +336,52 @@ void HelperPackingView::onEvidenceFinished()
     _refresh();
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+
+void HelperPackingView::_setCardColor(const QColor &color)
+{
+    m_pFrameCard->setStyleSheet(QString("QFrame#helperCard { border: 2px solid %1; border-radius: 6px; }").arg(color.name()));
+}
+
 void HelperPackingView::_refresh()
 {
     m_pTreeIndicators->clear();
     m_listShownIndicators.clear();
 
-    if (m_sFileName.isEmpty()) {
-        m_pLabelVerdict->setText(tr("Open a file to see how it is packed or obfuscated."));
-        m_pSectionMap->clear();
+    auto showEmpty = [this](const QString &sVerdict, const QString &sPlanMessage, const QString &sTabTitle) {
+        m_pLabelVerdict->setText(QString("<span style='font-size:large; font-weight:bold'>%1</span>").arg(sVerdict));
+        m_pLabelFacts->clear();
         m_pLabelEntryPoint->clear();
-        emit summaryChanged(tr("Packing"), palette().color(QPalette::WindowText));
+        m_pSectionMap->clear();
+        m_pAssistantPanel->setMessage(sPlanMessage);
+        m_pToolButtonEvidence->setText(tr("Evidence"));
+        _setCardColor(palette().color(QPalette::Mid));
+        emit summaryChanged(sTabTitle, palette().color(QPalette::WindowText));
         _updateHint();
+    };
+
+    if (m_sFileName.isEmpty()) {
+        showEmpty(tr("Open an EXE or DLL to see how it is packed or obfuscated."), tr("The plan to unpack and clean the file appears here."), tr("Packing"));
         return;
     }
 
     if (!m_bEvidenceReady) {
-        m_pLabelVerdict->setText(tr("Analysing %1 ...").arg(QFileInfo(m_sFileName).fileName().toHtmlEscaped()));
-        m_pSectionMap->clear();
-        m_pLabelEntryPoint->clear();
-        emit summaryChanged(tr("Packing ..."), palette().color(QPalette::WindowText));
-        _updateHint();
+        showEmpty(tr("Analysing %1 ...").arg(QFileInfo(m_sFileName).fileName().toHtmlEscaped()), tr("Analysing the file ..."), tr("Packing ..."));
         return;
     }
 
     if (!m_evidence.bIsValid) {
-        m_pLabelVerdict->setText(tr("Packing analysis is available for PE files (EXE/DLL) only.") +
-                                 (m_evidence.sError.isEmpty() ? QString() : QString(" <small>(%1)</small>").arg(m_evidence.sError.toHtmlEscaped())));
-        m_pSectionMap->clear();
-        m_pLabelEntryPoint->clear();
-        emit summaryChanged(tr("Packing: n/a"), palette().color(QPalette::WindowText));
-        _updateHint();
+        showEmpty(tr("Packing analysis is available for PE files (EXE/DLL) only.") +
+                      (m_evidence.sError.isEmpty() ? QString() : QString(" <small>(%1)</small>").arg(m_evidence.sError.toHtmlEscaped())),
+                  tr("The Unpack Assistant works on PE files (EXE/DLL) only."), tr("Packing: n/a"));
         return;
     }
 
     // --- DiE detections + file evidence -> ranked indicators, scores and verdict (shared with the batch scan)
     HelperVerdict::RESULT verdict = HelperVerdict::compute(m_evidence, m_listRecords);
     const QList<HelperEvidence::INDICATOR> &listAll = verdict.listIndicators;
-    qint32 nPackingScore = verdict.nPackingScore;
-    qint32 nObfuscationScore = verdict.nObfuscationScore;
-    QString sHeadline = verdict.sHeadlineHtml;
-    QString sTabTitle = verdict.sTabTitle;
-    QColor colorVerdict = verdict.color;
     m_verdict = verdict;
-    m_pActions->setContext(m_evidence, m_listRecords);  // enables the buttons that apply to this file
+    m_pActions->setContext(m_evidence, m_listRecords);  // enables the tools that apply to this file
 
     QStringList listFacts;
     listFacts.append(m_evidence.bIs64 ? "PE64" : "PE32");
@@ -341,12 +391,21 @@ void HelperPackingView::_refresh()
         listFacts.append(".NET");
     }
 
-    listFacts.append(tr("packing score %1/100").arg(nPackingScore));
-    listFacts.append(tr("obfuscation/anti-analysis score %1/100").arg(nObfuscationScore));
+    if (!m_evidence.bIsNET && !m_evidence.listToolchains.isEmpty()) {
+        listFacts.append(tr("built with %1").arg(HelperLibSigs::toolchainsToString(m_evidence.listToolchains)));
+    }
+
+    listFacts.append(tr("packing score %1/100").arg(verdict.nPackingScore));
+    listFacts.append(tr("obfuscation/anti-analysis score %1/100").arg(verdict.nObfuscationScore));
     listFacts.append(tr("file entropy %1").arg(m_evidence.dFileEntropy, 0, 'f', 2));
 
-    m_pLabelVerdict->setText(QString("<span style='font-size:large; font-weight:bold; color:%1'>%2</span><br><small>%3</small>")
-                                 .arg(colorVerdict.name(), sHeadline, listFacts.join(QString(" &middot; "))));
+    if (!m_bResultsReady) {
+        listFacts.append(tr("DiE scan running ..."));
+    }
+
+    m_pLabelVerdict->setText(QString("<span style='font-size:x-large; font-weight:bold; color:%1'>%2</span>").arg(verdict.color.name(), verdict.sHeadlineHtml));
+    m_pLabelFacts->setText(QString("<small>%1</small>").arg(listFacts.join(QString(" &middot; "))));
+    _setCardColor(verdict.color);
 
     m_pSectionMap->setData(m_evidence);
 
@@ -373,12 +432,15 @@ void HelperPackingView::_refresh()
 
         QString sOffset = (m_evidence.nEntryPointOffset >= 0) ? QString("0x%1").arg(m_evidence.nEntryPointOffset, 0, 16) : tr("not in file");
 
-        m_pLabelEntryPoint->setText(tr("<b>Entry point</b> RVA 0x%1 (offset %2) in %3 &nbsp; <code>%4</code> &nbsp; <a href='ep:disasm'>disassemble</a> &middot; <a href='ep:hex'>hex</a>")
+        m_pLabelEntryPoint->setText(tr("<small><b>Entry point</b> RVA 0x%1 (offset %2) in %3 &nbsp; <code>%4</code> &nbsp; <a href='ep:disasm'>disassemble</a> &middot; "
+                                       "<a href='ep:hex'>hex</a></small>")
                                         .arg(m_evidence.nEntryPointRVA, 0, 16)
                                         .arg(sOffset, sSection, listBytes.join(' ')));
     }
 
-    // --- indicator table
+    // --- evidence list
+    qint32 nStrong = 0;
+
     for (qint32 i = 0; i < listAll.count(); i++) {
         const HelperEvidence::INDICATOR &indicator = listAll.at(i);
 
@@ -395,6 +457,10 @@ void HelperPackingView::_refresh()
             QFont font = pItem->font(COLUMN_INDICATOR);
             font.setBold(true);
             pItem->setFont(COLUMN_INDICATOR, font);
+        }
+
+        if (indicator.severity >= HelperEvidence::SEVERITY_MEDIUM) {
+            nStrong++;
         }
 
         if (indicator.location == HelperEvidence::LOCATION_HEX) {
@@ -414,9 +480,66 @@ void HelperPackingView::_refresh()
         m_listShownIndicators.append(indicator);
     }
 
-    emit summaryChanged(sTabTitle, colorVerdict);
+    m_pToolButtonEvidence->setText(tr("Evidence: %1 indicator(s), %2 strong - why the file was flagged (click a row for an explanation)").arg(listAll.count()).arg(nStrong));
+
+    emit summaryChanged(verdict.sTabTitle, verdict.color);
+
+    // the plan uses the same detections
+    m_pAssistantPanel->setContext(m_sFileName, m_evidence, m_listRecords, m_hints);
 
     _updateHint();
+}
+
+void HelperPackingView::onAssistantStateChanged()
+{
+    // the main button always does the most useful next thing
+    if (m_pAssistantPanel->canRun()) {
+        if (m_pAssistantPanel->isStarted()) {
+            m_pPushButtonMain->setText(tr("Continue ▶"));
+            m_pPushButtonMain->setToolTip(tr("Run the remaining steps of the plan"));
+        } else if (m_pAssistantPanel->isOriginalPacked()) {
+            m_pPushButtonMain->setText(tr("Unpack && clean ▶"));
+            m_pPushButtonMain->setToolTip(tr("Run the whole plan below: unpack, check, clean up, report"));
+        } else if (!m_pAssistantPanel->planChangesFile()) {
+            m_pPushButtonMain->setText(tr("Look deeper ▶"));
+            m_pPushButtonMain->setToolTip(tr("Run the analysis steps below; the file is not changed, the findings go into the report"));
+        } else {
+            m_pPushButtonMain->setText(tr("Clean up ▶"));
+            m_pPushButtonMain->setToolTip(tr("Run the clean-up plan below"));
+        }
+
+        m_pPushButtonMain->setVisible(true);
+    } else if (!m_pAssistantPanel->getResultFileName().isEmpty()) {
+        m_pPushButtonMain->setText(tr("Open the result in DiE"));
+        m_pPushButtonMain->setToolTip(QDir::toNativeSeparators(m_pAssistantPanel->getResultFileName()));
+        m_pPushButtonMain->setVisible(true);
+    } else {
+        m_pPushButtonMain->setVisible(false);
+    }
+}
+
+void HelperPackingView::onMainButton()
+{
+    if (m_pAssistantPanel->canRun()) {
+        m_pAssistantPanel->runAll();
+    } else {
+        m_pAssistantPanel->openResult();
+    }
+}
+
+void HelperPackingView::onEvidenceToggled(bool bChecked)
+{
+    m_pToolButtonEvidence->setArrowType(bChecked ? Qt::DownArrow : Qt::RightArrow);
+    m_pTreeIndicators->setVisible(bChecked);
+
+    // collapsed: the plan and details take the space
+    QList<int> listSizes = m_pSplitterMain->sizes();
+
+    if (listSizes.count() == 2) {
+        qint32 nTotal = listSizes.at(0) + listSizes.at(1);
+        qint32 nBottom = bChecked ? nTotal / 4 : m_pToolButtonEvidence->sizeHint().height();
+        m_pSplitterMain->setSizes({nTotal - nBottom, nBottom});
+    }
 }
 
 qint32 HelperPackingView::_getBestDetectionIndex() const
@@ -486,31 +609,17 @@ void HelperPackingView::_updateHint()
         bIsFallback = bFound;
     }
 
+    // the plan shows this "how this packer works" text with its unpack and manual-guide steps
     if (!m_hints.isLoaded()) {
-        m_pToolButtonHowTo->setText(tr("How to unpack: hints file not loaded (Options -> Helper)"));
-        m_pToolButtonHowTo->setEnabled(true);
-        m_pTextBrowserHint->setHtml(QString("<p style='color:#d9534f'>%1</p>").arg(m_hints.getLastError().toHtmlEscaped()));
-        return;
+        m_pAssistantPanel->setHintHtml(QString("<p style='color:#d9534f'>%1 %2</p>")
+                                           .arg(tr("Hints file not loaded (Options &rarr; Helper):"), m_hints.getLastError().toHtmlEscaped()));
+    } else if (!bFound) {
+        m_pAssistantPanel->setHintHtml(
+            pRecord ? QString("<p>%1</p>").arg(tr("No hint for \"%1\". Add an entry with that name to hints.json (Options &rarr; Helper shows which file is used).").arg(pRecord->sName.toHtmlEscaped()))
+                    : QString());
+    } else {
+        m_pAssistantPanel->setHintHtml(_getHintHtml(pRecord, hint, bIsFallback));
     }
-
-    if (!bFound) {
-        QString sText = pRecord ? tr("How to unpack: no hint for \"%1\"").arg(pRecord->sName) : tr("How to unpack: nothing to unpack");
-        m_pToolButtonHowTo->setText(sText);
-        m_pTextBrowserHint->setHtml(pRecord ? QString("<p>%1</p>").arg(tr("Add an entry named \"%1\" to hints.json (Options &rarr; Helper shows which file is used).").arg(pRecord->sName.toHtmlEscaped()))
-                                            : QString());
-        m_pToolButtonHowTo->setEnabled(pRecord != nullptr);
-        return;
-    }
-
-    m_pToolButtonHowTo->setEnabled(true);
-    m_pToolButtonHowTo->setText(bIsFallback ? tr("How to unpack: generic approach (%1)").arg(pRecord ? pRecord->sName : tr("unknown packer")) : tr("How to unpack: %1").arg(hint.sName));
-    m_pTextBrowserHint->setHtml(_getHintHtml(pRecord, hint, bIsFallback));
-}
-
-void HelperPackingView::onHowToToggled(bool bChecked)
-{
-    m_pToolButtonHowTo->setArrowType(bChecked ? Qt::DownArrow : Qt::RightArrow);
-    m_pTextBrowserHint->setVisible(bChecked);
 }
 
 QString HelperPackingView::_getHintHtml(const XScanEngine::SCANSTRUCT *pRecord, const HelperHints::HINT &hint, bool bIsFallback) const
@@ -564,6 +673,42 @@ QString HelperPackingView::_getHintHtml(const XScanEngine::SCANSTRUCT *pRecord, 
     return sHtml;
 }
 
+QString HelperPackingView::_getIndicatorHtml(const HelperEvidence::INDICATOR &indicator) const
+{
+    QString sMeaning;
+
+    switch (indicator.category) {
+        case HelperEvidence::CATEGORY_PACKING:
+            sMeaning = tr("A sign that the file is compressed or encrypted and unpacks itself when it runs.");
+            break;
+        case HelperEvidence::CATEGORY_OBFUSCATION:
+            sMeaning = tr("A sign that code, names or strings were deliberately made hard to read.");
+            break;
+        case HelperEvidence::CATEGORY_ANTIANALYSIS:
+            sMeaning = tr("A sign that the program checks for debuggers, virtual machines or analysis tools.");
+            break;
+        default: sMeaning = tr("A neutral fact about the file, shown for context."); break;
+    }
+
+    QString sHtml = QString("<h3>%1</h3>").arg(indicator.sTitle.toHtmlEscaped());
+    sHtml += QString("<p><b style='color:%1'>%2</b> &middot; %3 &middot; %4</p>")
+                 .arg(_severityColor(indicator.severity).name(), HelperEvidence::severityToString(indicator.severity), HelperEvidence::categoryToString(indicator.category),
+                      tr("weight %1").arg(indicator.nWeight));
+    sHtml += QString("<p><b>%1</b> %2</p>").arg(tr("What it means:"), sMeaning.toHtmlEscaped());
+
+    if (!indicator.sDetails.isEmpty()) {
+        sHtml += QString("<p><b>%1</b> %2</p>").arg(tr("Found here:"), indicator.sDetails.toHtmlEscaped());
+    }
+
+    if (indicator.location == HelperEvidence::LOCATION_HEX) {
+        sHtml += QString("<p>%1</p>").arg(HelperDetailsView::linkTo("hex", QString("%1,%2").arg(indicator.nOffset).arg(indicator.nSize), tr("Show the bytes (hex view)")));
+    } else if (indicator.location == HelperEvidence::LOCATION_DISASM) {
+        sHtml += QString("<p>%1</p>").arg(HelperDetailsView::linkTo("disasm", QString::number(indicator.nAddress), tr("Show the code (disassembler)")));
+    }
+
+    return sHtml;
+}
+
 void HelperPackingView::onSectionClicked(qint32 nSectionIndex)
 {
     if ((nSectionIndex < 0) || (nSectionIndex >= m_evidence.listSections.count())) {
@@ -596,22 +741,39 @@ void HelperPackingView::onLinkActivated(const QString &sLink)
     }
 }
 
-void HelperPackingView::onIndicatorClicked(QTreeWidgetItem *pItem, int nColumn)
+void HelperPackingView::onDetailsLink(const QString &sScheme, const QString &sValue)
 {
-    // a single click opens only on the "Location" cell, so selecting rows stays harmless
-    if (nColumn == COLUMN_LOCATION) {
-        qint32 nIndex = m_pTreeIndicators->indexOfTopLevelItem(pItem);
-
-        if ((nIndex >= 0) && (nIndex < m_listShownIndicators.count())) {
-            _openLocation(m_listShownIndicators.at(nIndex));
-        }
+    if (sScheme == QString("open")) {
+        emit openFileRequested(sValue);
+    } else if (sScheme == QString("compare")) {
+        HelperActions::showCompareDialog(this, m_sFileName, sValue);
+    } else if (sScheme == QString("folder")) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(sValue).absolutePath()));
+    } else if (sScheme == QString("file")) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(sValue));  // e.g. the HTML report, in the default browser
+    } else if (sScheme == QString("hex")) {
+        QStringList listParts = sValue.split(',');
+        _openHex(listParts.value(0).toLongLong(), listParts.value(1).toLongLong());
+    } else if (sScheme == QString("disasm")) {
+        _openDisasm((XADDR)sValue.toULongLong());
     }
 }
 
-void HelperPackingView::onIndicatorDoubleClicked(QTreeWidgetItem *pItem, int nColumn)
+void HelperPackingView::onIndicatorClicked(QTreeWidgetItem *pItem, int nColumn)
 {
-    if (nColumn != COLUMN_LOCATION) {
-        onIndicatorClicked(pItem, COLUMN_LOCATION);
+    qint32 nIndex = m_pTreeIndicators->indexOfTopLevelItem(pItem);
+
+    if ((nIndex < 0) || (nIndex >= m_listShownIndicators.count())) {
+        return;
+    }
+
+    const HelperEvidence::INDICATOR &indicator = m_listShownIndicators.at(nIndex);
+
+    // the Location cell opens the bytes; anywhere else explains the indicator in the details panel
+    if (nColumn == COLUMN_LOCATION) {
+        _openLocation(indicator);
+    } else {
+        m_pDetails->showHtml("indicator", tr("Evidence: %1").arg(indicator.sTitle), _getIndicatorHtml(indicator));
     }
 }
 
@@ -674,7 +836,6 @@ void HelperPackingView::_openDisasm(XADDR nAddress)
 
     file.close();
 }
-
 
 QString HelperPackingView::_listToHtml(const QStringList &listItems, bool bOrdered)
 {

@@ -25,7 +25,9 @@ private slots:
 
 private:
     QLineEdit *_addPathRow(QWidget *pParent, class QGridLayout *pLayout, qint32 nRow, const QString &sLabel, bool bFolder, const QString &sFilter);
+    void _updateSigsStatus();
 
+    QLabel *m_pLabelSigs;
     QLineEdit *m_pLineEditHintsPath;
     QLabel *m_pLabelStatus;
     QLineEdit *m_pLineEditOutputFolder;

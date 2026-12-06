@@ -1,0 +1,656 @@
+// DiE Helper (fork addition): the "Plan" panel of the Packing tab (plan checklist, step-by-step or one-click run,
+// result box); the selected step is explained in the details panel.
+#include "helperassistantpanel.h"
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDesktopServices>
+#include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QLabel>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QTreeWidget>
+#include <QUrl>
+#include <QVBoxLayout>
+
+#include "helperactions.h"
+#include "helperdetailsview.h"
+#include "helperprogress.h"
+#include "helperscan.h"
+#include "helpersettings.h"
+
+static const QColor g_colorDone(70, 170, 90);
+static const QColor g_colorFailed(220, 60, 60);
+static const QColor g_colorSkipped(130, 130, 130);
+static const QColor g_colorMayBreak(230, 150, 30);
+
+HelperAssistantPanel::HelperAssistantPanel(QWidget *pParent) : QWidget(pParent)
+{
+    m_pShortcuts = nullptr;
+    m_pOptions = nullptr;
+    m_pProgress = nullptr;
+    m_evidence = {};
+
+    QVBoxLayout *pLayout = new QVBoxLayout(this);
+    pLayout->setContentsMargins(0, 0, 0, 0);
+    pLayout->setSpacing(4);
+
+    m_pLabelHeadline = new QLabel(this);
+    m_pLabelHeadline->setWordWrap(true);
+    m_pLabelHeadline->setTextFormat(Qt::RichText);
+
+    m_pTreeSteps = new QTreeWidget(this);
+    m_pTreeSteps->setColumnCount(__COLUMN_SIZE);
+    m_pTreeSteps->setHeaderLabels({tr("#"), tr("Step"), tr("Status"), tr("Result")});
+    m_pTreeSteps->setRootIsDecorated(false);
+    m_pTreeSteps->setUniformRowHeights(true);
+    m_pTreeSteps->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_pTreeSteps->header()->setStretchLastSection(true);
+    m_pTreeSteps->header()->setSectionResizeMode(COLUMN_NUMBER, QHeaderView::ResizeToContents);
+    m_pTreeSteps->header()->setSectionResizeMode(COLUMN_STEP, QHeaderView::ResizeToContents);
+    m_pTreeSteps->header()->setSectionResizeMode(COLUMN_STATUS, QHeaderView::ResizeToContents);
+
+    // options: what the clean-up may change
+    m_pComboBoxTls = new QComboBox(this);
+    m_pComboBoxTls->addItem(tr("Neutralize callbacks (may break the program, rarely)"), (int)HelperAssistant::TLS_NEUTRALIZE);
+    m_pComboBoxTls->addItem(tr("Remove TLS directory (may break the program)"), (int)HelperAssistant::TLS_REMOVE);
+    m_pComboBoxTls->addItem(tr("Leave as is"), (int)HelperAssistant::TLS_LEAVE);
+    m_pComboBoxTls->setToolTip(tr("TLS callbacks run before the entry point; malware hides anti-debug checks there.\n"
+                                  "Neutralize: the callbacks stop, TLS data is kept.\nRemove: the whole TLS directory goes (programs that use thread-local variables may crash)."));
+    m_pCheckBoxDecode = new QCheckBox(tr("Decode strings, API hashes, library functions"), this);
+    m_pCheckBoxDecode->setToolTip(tr("Recovered strings, API names and recognised library functions go into the report; the file is not changed"));
+    m_pCheckBoxDecode->setChecked(true);
+
+    QHBoxLayout *pLayoutOptions = new QHBoxLayout;
+    pLayoutOptions->addWidget(new QLabel(tr("TLS tricks:"), this));
+    pLayoutOptions->addWidget(m_pComboBoxTls);
+    pLayoutOptions->addSpacing(8);
+    pLayoutOptions->addWidget(m_pCheckBoxDecode);
+    pLayoutOptions->addStretch(1);
+
+    // title row: one step at a time here; "run everything" is the main button on top of the Packing tab
+    m_pPushButtonNext = new QPushButton(tr("Next step"), this);
+    m_pPushButtonNext->setToolTip(tr("Run only the next step (marked ▶), then look at what it did"));
+    m_pPushButtonStartOver = new QPushButton(tr("Start over"), this);
+    m_pPushButtonStartOver->setToolTip(tr("Forget the results of this run and plan again (files already written stay in their folder)"));
+
+    QLabel *pLabelTitle = new QLabel(tr("<b>Plan</b>"), this);
+    QHBoxLayout *pLayoutTitle = new QHBoxLayout;
+    pLayoutTitle->addWidget(pLabelTitle);
+    pLayoutTitle->addStretch(1);
+    pLayoutTitle->addWidget(m_pPushButtonNext);
+    pLayoutTitle->addWidget(m_pPushButtonStartOver);
+
+    // result box
+    m_pWidgetResult = new QWidget(this);
+    m_pLabelResult = new QLabel(m_pWidgetResult);
+    m_pLabelResult->setWordWrap(true);
+    m_pLabelResult->setTextFormat(Qt::RichText);
+    m_pLabelResult->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_pPushButtonOpen = new QPushButton(tr("Open in DiE"), m_pWidgetResult);
+    m_pPushButtonCompare = new QPushButton(tr("Compare before/after"), m_pWidgetResult);
+    m_pPushButtonReport = new QPushButton(tr("Open report"), m_pWidgetResult);
+    m_pPushButtonFolder = new QPushButton(tr("Show folder"), m_pWidgetResult);
+
+    QHBoxLayout *pLayoutResultButtons = new QHBoxLayout;
+    pLayoutResultButtons->setContentsMargins(0, 0, 0, 0);
+    pLayoutResultButtons->addWidget(m_pPushButtonOpen);
+    pLayoutResultButtons->addWidget(m_pPushButtonCompare);
+    pLayoutResultButtons->addWidget(m_pPushButtonReport);
+    pLayoutResultButtons->addWidget(m_pPushButtonFolder);
+    pLayoutResultButtons->addStretch(1);
+
+    QVBoxLayout *pLayoutResult = new QVBoxLayout(m_pWidgetResult);
+    pLayoutResult->setContentsMargins(0, 0, 0, 0);
+    pLayoutResult->addWidget(m_pLabelResult);
+    pLayoutResult->addLayout(pLayoutResultButtons);
+
+    pLayout->addLayout(pLayoutTitle);
+    pLayout->addWidget(m_pLabelHeadline);
+    pLayout->addWidget(m_pTreeSteps, 1);
+    pLayout->addLayout(pLayoutOptions);
+    pLayout->addWidget(m_pWidgetResult);
+
+    connect(m_pPushButtonNext, SIGNAL(clicked()), this, SLOT(onNext()));
+    connect(m_pPushButtonStartOver, SIGNAL(clicked()), this, SLOT(onStartOver()));
+    connect(m_pTreeSteps, SIGNAL(itemSelectionChanged()), this, SLOT(onStepSelected()));
+    connect(m_pComboBoxTls, SIGNAL(currentIndexChanged(int)), this, SLOT(onOptionsChanged()));
+    connect(m_pCheckBoxDecode, SIGNAL(toggled(bool)), this, SLOT(onOptionsChanged()));
+    connect(m_pPushButtonOpen, SIGNAL(clicked()), this, SLOT(openResult()));
+    connect(m_pPushButtonCompare, SIGNAL(clicked()), this, SLOT(onCompare()));
+    connect(m_pPushButtonReport, SIGNAL(clicked()), this, SLOT(onOpenReport()));
+    connect(m_pPushButtonFolder, SIGNAL(clicked()), this, SLOT(onShowFolder()));
+
+    setMessage(tr("Open a file: the assistant plans how to unpack and clean it."));
+}
+
+
+void HelperAssistantPanel::setGlobal(XShortcuts *pShortcuts, XOptions *pOptions)
+{
+    m_pShortcuts = pShortcuts;
+    m_pOptions = pOptions;
+}
+
+void HelperAssistantPanel::setProgress(HelperProgress *pProgress)
+{
+    m_pProgress = pProgress;
+}
+
+HelperAssistant::OPTIONS HelperAssistantPanel::_getOptions() const
+{
+    HelperAssistant::OPTIONS result = {};
+    result.tlsMode = (HelperAssistant::TLS_MODE)m_pComboBoxTls->currentData().toInt();
+    result.bDecode = m_pCheckBoxDecode->isChecked();
+    result.scanOptions = HelperScan::getScanOptions(m_pOptions);
+    result.sUpxPath = HelperSettings::getToolPath(HelperSettings::TOOL_UPX);
+
+    return result;
+}
+
+void HelperAssistantPanel::setContext(const QString &sFileName, const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords,
+                                      const HelperHints &hints)
+{
+    bool bSameFile = (sFileName == m_sFileName);
+
+    m_sFileName = sFileName;
+    m_evidence = evidence;
+    m_listRecords = listRecords;
+    m_hints = hints;
+
+    // a run in progress on this file keeps its results (a rescan of the same file must not wipe them)
+    if (bSameFile && m_assistant.isStarted()) {
+        _updateView();
+        return;
+    }
+
+    _replan();
+}
+
+void HelperAssistantPanel::setHintHtml(const QString &sHtml)
+{
+    if (sHtml != m_sHintHtml) {
+        m_sHintHtml = sHtml;
+        showSelectedStep();  // unpack steps carry the hint
+    }
+}
+
+void HelperAssistantPanel::setMessage(const QString &sMessage)
+{
+    m_sFileName.clear();
+    m_assistant.clear();
+    m_pLabelHeadline->setText(sMessage.toHtmlEscaped());
+    _updateView();
+}
+
+bool HelperAssistantPanel::hasPlan() const
+{
+    return m_assistant.isValid() && m_assistant.hasWork();
+}
+
+bool HelperAssistantPanel::canRun() const
+{
+    return hasPlan() && !m_assistant.isFinished();
+}
+
+bool HelperAssistantPanel::isStarted() const
+{
+    return m_assistant.isStarted();
+}
+
+bool HelperAssistantPanel::planChangesFile() const
+{
+    for (const HelperAssistant::STEP &step : m_assistant.getSteps()) {
+        switch (step.kind) {
+            case HelperAssistant::KIND_DECODE:
+            case HelperAssistant::KIND_NET_NAMES:
+            case HelperAssistant::KIND_LIBRARIES:
+            case HelperAssistant::KIND_MANUAL_GUIDE:
+            case HelperAssistant::KIND_REPORT:
+            case HelperAssistant::KIND_CHECK: break;
+            default: return true;
+        }
+    }
+
+    return false;
+}
+
+bool HelperAssistantPanel::isOriginalPacked() const
+{
+    if (!m_assistant.isValid()) {
+        return false;
+    }
+
+    const HelperVerdict::RESULT &verdict = m_assistant.getOriginalState().verdict;
+
+    return !verdict.listNamedPackers.isEmpty() || (verdict.nPackingScore >= 50);
+}
+
+QString HelperAssistantPanel::getResultFileName() const
+{
+    QString sResult = m_assistant.getFinalFileName();
+
+    if (sResult.isEmpty() && (m_assistant.getCurrentState().sFileName != m_assistant.getOriginalFileName())) {
+        sResult = m_assistant.getCurrentState().sFileName;
+    }
+
+    return sResult;
+}
+
+void HelperAssistantPanel::_replan()
+{
+    m_assistant.start(m_sFileName, m_evidence, m_listRecords, _getOptions(), m_hints);
+    _updateView(true);
+}
+
+void HelperAssistantPanel::onOptionsChanged()
+{
+    m_assistant.setOptions(_getOptions());
+    _updateView();
+}
+
+void HelperAssistantPanel::onStartOver()
+{
+    _replan();
+}
+
+void HelperAssistantPanel::runAll()
+{
+    _run(true);
+}
+
+void HelperAssistantPanel::onNext()
+{
+    _run(false);
+}
+
+bool HelperAssistantPanel::_prepareWorkFolder()
+{
+    if (!m_assistant.getWorkFolder().isEmpty()) {
+        return true;
+    }
+
+    QFileInfo fileInfo(m_sFileName);
+    QString sRoot = HelperSettings::getOutputFolder();
+
+    if (sRoot.isEmpty()) {
+        sRoot = QFileDialog::getExistingDirectory(this, tr("Where should the assistant save its files? (a new sub-folder is created)"), fileInfo.absolutePath());
+
+        if (sRoot.isEmpty()) {
+            return false;
+        }
+    }
+
+    // a fresh folder per run: <name>.assistant, <name>.assistant_2, ...
+    QString sBase = fileInfo.completeBaseName() + QString(".assistant");
+    QString sFolder = QDir(sRoot).filePath(sBase);
+
+    for (qint32 i = 2; QFileInfo::exists(sFolder) && (i < 1000); i++) {
+        sFolder = QDir(sRoot).filePath(QString("%1_%2").arg(sBase).arg(i));
+    }
+
+    if (!QDir().mkpath(sFolder)) {
+        QMessageBox::warning(this, tr("Unpack Assistant"), tr("Cannot create %1").arg(QDir::toNativeSeparators(sFolder)));
+        return false;
+    }
+
+    m_assistant.setWorkFolder(sFolder);
+    emit logMessage(tr("[Assistant] work folder: %1").arg(QDir::toNativeSeparators(sFolder)));
+
+    return true;
+}
+
+void HelperAssistantPanel::_run(bool bAll)
+{
+    if (!canRun() || !_prepareWorkFolder()) {
+        return;
+    }
+
+    m_assistant.setOptions(_getOptions());
+
+    QList<HelperAssistant::STEP> listBefore = m_assistant.getSteps();
+    QString sTitle = bAll ? tr("Unpack Assistant: all steps") : tr("Unpack Assistant: next step");
+
+    auto function = [&](XBinary::PDSTRUCT *pPdStruct) {
+        if (bAll) {
+            m_assistant.runAll(pPdStruct);
+        } else {
+            m_assistant.runNext(pPdStruct);
+        }
+    };
+
+    if (m_pProgress) {
+        m_pProgress->run(sTitle, function);  // inline progress + Cancel in the Packing tab
+    } else {
+        HelperActions::runInBackground(this, m_pShortcuts, m_pOptions, sTitle, function);
+    }
+
+    // the action log gets one line per step that finished in this run
+    QList<HelperAssistant::STEP> listAfter = m_assistant.getSteps();
+    qint32 nDoneBefore = 0;
+
+    for (const HelperAssistant::STEP &step : listBefore) {
+        nDoneBefore += (step.status != HelperAssistant::STEP_TODO) ? 1 : 0;
+    }
+
+    qint32 nCounter = 0;
+
+    for (qint32 i = 0; i < listAfter.count(); i++) {
+        const HelperAssistant::STEP &step = listAfter.at(i);
+
+        if (step.status == HelperAssistant::STEP_TODO) {
+            continue;
+        }
+
+        if (nCounter++ < nDoneBefore) {
+            continue;
+        }
+
+        emit logMessage(tr("[Assistant] %1. %2: %3 - %4").arg(i + 1).arg(step.sTitle, HelperAssistant::statusToString(step.status), step.sResult));
+    }
+
+    _updateView(true);
+}
+
+void HelperAssistantPanel::_updateView(bool bAfterRun)
+{
+    QList<HelperAssistant::STEP> listSteps = m_assistant.getSteps();
+    qint32 nNext = m_assistant.getNextIndex();
+    qint32 nSelected = m_pTreeSteps->currentItem() ? m_pTreeSteps->indexOfTopLevelItem(m_pTreeSteps->currentItem()) : -1;
+
+    if (m_assistant.isValid()) {
+        QString sHeadline = m_assistant.getHeadline().toHtmlEscaped();
+
+        if (m_assistant.isFinished()) {
+            const HelperAssistant::STATE &after = m_assistant.getCurrentState();
+            sHeadline = m_assistant.isStillPacked() ? tr("<b>Finished, but the file is still packed.</b> Static methods could not finish it; see the manual guide.")
+                                                    : tr("<b>Finished.</b> Result: <span style='color:%1'>%2</span>").arg(after.verdict.color.name(), after.verdict.sShort.toHtmlEscaped());
+        }
+
+        m_pLabelHeadline->setText(sHeadline);
+    }
+
+    m_pTreeSteps->blockSignals(true);
+    m_pTreeSteps->clear();
+
+    for (qint32 i = 0; i < listSteps.count(); i++) {
+        const HelperAssistant::STEP &step = listSteps.at(i);
+        QTreeWidgetItem *pItem = new QTreeWidgetItem(m_pTreeSteps);
+
+        QString sTitle = step.sTitle;
+
+        if (step.bMayBreak) {
+            sTitle += QString("  ") + tr("[may break the program]");
+            pItem->setForeground(COLUMN_STEP, g_colorMayBreak);
+        }
+
+        if (step.bFallback && (step.status == HelperAssistant::STEP_TODO)) {
+            sTitle += QString("  ") + tr("(only if needed)");
+        }
+
+        pItem->setText(COLUMN_NUMBER, (i == nNext) ? QString("%1 ▶").arg(i + 1) : QString::number(i + 1));
+        pItem->setText(COLUMN_STEP, sTitle);
+        pItem->setText(COLUMN_STATUS, HelperAssistant::statusToString(step.status));
+        pItem->setText(COLUMN_RESULT, step.sResult);
+        pItem->setToolTip(COLUMN_STEP, step.sWhat);
+        pItem->setToolTip(COLUMN_RESULT, step.sResult);
+
+        if (step.status == HelperAssistant::STEP_DONE) {
+            pItem->setForeground(COLUMN_STATUS, g_colorDone);
+        } else if (step.status == HelperAssistant::STEP_FAILED) {
+            pItem->setForeground(COLUMN_STATUS, g_colorFailed);
+        } else if (step.status == HelperAssistant::STEP_SKIPPED) {
+            pItem->setForeground(COLUMN_STATUS, g_colorSkipped);
+            pItem->setForeground(COLUMN_RESULT, g_colorSkipped);
+        }
+
+        if (i == nNext) {
+            QFont font = pItem->font(COLUMN_STEP);
+            font.setBold(true);
+            pItem->setFont(COLUMN_NUMBER, font);
+            pItem->setFont(COLUMN_STEP, font);
+        }
+    }
+
+    // after a run: follow the next step (when finished: the manual guide, else the last step); otherwise keep the selection
+    qint32 nSelect = (!bAfterRun && (nSelected >= 0) && (nSelected < listSteps.count())) ? nSelected : nNext;
+
+    if ((nSelect == -1) && !listSteps.isEmpty()) {
+        nSelect = listSteps.count() - 1;
+
+        // finished: show the manual guide if there is one, it is what the user needs next
+        for (qint32 i = 0; i < listSteps.count(); i++) {
+            if ((listSteps.at(i).kind == HelperAssistant::KIND_MANUAL_GUIDE) && (listSteps.at(i).status == HelperAssistant::STEP_DONE)) {
+                nSelect = i;
+            }
+        }
+    }
+
+    if (nSelect >= 0) {
+        m_pTreeSteps->setCurrentItem(m_pTreeSteps->topLevelItem(nSelect));
+    }
+
+    m_pTreeSteps->blockSignals(false);
+
+    if (bAfterRun) {
+        if (m_assistant.isFinished()) {
+            emit detailsChanged(tr("Result of the run"), _getSummaryHtml());  // the summary (with the guide, if any)
+        } else {
+            showSelectedStep();
+        }
+    }
+
+    bool bCanRun = canRun();
+    m_pPushButtonNext->setEnabled(bCanRun);
+    m_pPushButtonStartOver->setEnabled(m_assistant.isStarted());
+    m_pComboBoxTls->setEnabled(m_assistant.isValid() && !m_assistant.isStarted());
+    m_pCheckBoxDecode->setEnabled(m_assistant.isValid() && !m_assistant.isStarted());
+
+    // result box: after the first step
+    QString sReport = m_assistant.getReportFileName();
+    bool bShowResult = m_assistant.isStarted();
+    m_pWidgetResult->setVisible(bShowResult);
+
+    if (bShowResult) {
+        const HelperAssistant::STATE &before = m_assistant.getOriginalState();
+        const HelperAssistant::STATE &after = m_assistant.getCurrentState();
+        QString sResult = getResultFileName();
+        QStringList listLines;
+        listLines.append(tr("<b>Before:</b> <span style='color:%1'>%2</span> &nbsp; <b>Now:</b> <span style='color:%3'>%4</span>")
+                             .arg(before.verdict.color.name(), before.verdict.sShort.toHtmlEscaped(), after.verdict.color.name(), after.verdict.sShort.toHtmlEscaped()));
+
+        if (!sResult.isEmpty()) {
+            listLines.append(tr("<b>%1</b> %2").arg(m_assistant.getFinalFileName().isEmpty() ? tr("Latest file:") : tr("Result file:"),
+                                                     QDir::toNativeSeparators(sResult).toHtmlEscaped()));
+        }
+
+        QStringList listLeft = m_assistant.getWhatsLeft();
+
+        if (!listLeft.isEmpty()) {
+            listLines.append(tr("<b>What is left:</b> %1").arg(listLeft.join(QString(" ")).toHtmlEscaped()));
+        }
+
+        m_pLabelResult->setText(listLines.join("<br>"));
+        m_pPushButtonOpen->setEnabled(!sResult.isEmpty());
+        m_pPushButtonCompare->setEnabled(!sResult.isEmpty());
+        m_pPushButtonReport->setEnabled(!sReport.isEmpty());
+        m_pPushButtonFolder->setEnabled(!m_assistant.getWorkFolder().isEmpty());
+    }
+
+    emit stateChanged();
+}
+
+void HelperAssistantPanel::onStepSelected()
+{
+    showSelectedStep();
+}
+
+QString HelperAssistantPanel::_getSummaryHtml() const
+{
+    // what a finished run produced, and what to do next
+    const HelperAssistant::STATE &before = m_assistant.getOriginalState();
+    const HelperAssistant::STATE &after = m_assistant.getCurrentState();
+    QString sResult = getResultFileName();
+    QString sHtml = QString("<h3>%1</h3>").arg(m_assistant.isStillPacked() ? tr("Finished, but the file is still packed") : tr("Finished"));
+
+    sHtml += QString("<p><b>%1</b> <span style='color:%2'>%3</span><br><b>%4</b> <span style='color:%5'>%6</span></p>")
+                 .arg(tr("Before:"), before.verdict.color.name(), before.verdict.sShort.toHtmlEscaped(), tr("Now:"), after.verdict.color.name(),
+                      after.verdict.sShort.toHtmlEscaped());
+
+    qint32 nDone = 0;
+    qint32 nFailed = 0;
+    qint32 nSkipped = 0;
+
+    for (const HelperAssistant::STEP &step : m_assistant.getSteps()) {
+        nDone += (step.status == HelperAssistant::STEP_DONE) ? 1 : 0;
+        nFailed += (step.status == HelperAssistant::STEP_FAILED) ? 1 : 0;
+        nSkipped += (step.status == HelperAssistant::STEP_SKIPPED) ? 1 : 0;
+    }
+
+    sHtml += QString("<p>%1</p>").arg(tr("%1 step(s) done, %2 failed (a fallback took over or the guide explains it), %3 not needed.").arg(nDone).arg(nFailed).arg(nSkipped));
+
+    if (!sResult.isEmpty()) {
+        sHtml += QString("<p><b>%1</b> %2<br>%3 &middot; %4 &middot; %5</p>")
+                     .arg(m_assistant.getFinalFileName().isEmpty() ? tr("Latest file:") : tr("Result file:"), QDir::toNativeSeparators(sResult).toHtmlEscaped(),
+                          HelperDetailsView::linkTo("open", sResult, tr("Open in DiE")), HelperDetailsView::linkTo("compare", sResult, tr("Compare before/after")),
+                          HelperDetailsView::linkTo("folder", sResult, tr("Show folder")));
+    } else {
+        sHtml += QString("<p><b>%1</b> %2</p>")
+                     .arg(tr("No new file:"), m_assistant.isStillPacked() ? tr("static unpacking did not succeed, so there is nothing to save; the manual guide below "
+                                                                                "explains how to finish by hand.")
+                                                                           : tr("none of the steps had to change the file. The findings are in the report, and "
+                                                                                "\"What is left\" says what still needs doing."));
+    }
+
+    if (!m_assistant.getReportFileName().isEmpty()) {
+        sHtml += QString("<p><b>%1</b> %2</p>").arg(tr("Report:"), HelperDetailsView::linkTo("file", m_assistant.getReportFileName(), QFileInfo(m_assistant.getReportFileName()).fileName()));
+    }
+
+    QStringList listLeft = m_assistant.getWhatsLeft();
+    sHtml += QString("<p><b>%1</b></p>").arg(tr("What is left:"));
+
+    if (listLeft.isEmpty()) {
+        sHtml += QString("<p>%1</p>").arg(tr("Nothing: every planned step worked. Open the result in DiE to look at the original program."));
+    } else {
+        sHtml += QString("<ul>");
+
+        for (const QString &sItem : listLeft) {
+            sHtml += QString("<li>%1</li>").arg(sItem.toHtmlEscaped());
+        }
+
+        sHtml += QString("</ul>");
+    }
+
+    if (!m_assistant.getManualGuide().isEmpty()) {
+        sHtml += QString("<p><b>%1</b></p><ol>").arg(tr("Manual guide (your own work, inside a virtual machine):"));
+
+        for (const QString &sLine : m_assistant.getManualGuide()) {
+            sHtml += QString("<li>%1</li>").arg(sLine.toHtmlEscaped());
+        }
+
+        sHtml += QString("</ol>");
+    }
+
+    sHtml += QString("<p style='color:gray'>%1</p>").arg(tr("Click any step on the left for what it did and its log."));
+
+    return sHtml;
+}
+
+void HelperAssistantPanel::showSelectedStep()
+{
+    QList<HelperAssistant::STEP> listSteps = m_assistant.getSteps();
+    qint32 nIndex = m_pTreeSteps->currentItem() ? m_pTreeSteps->indexOfTopLevelItem(m_pTreeSteps->currentItem()) : -1;
+
+    if ((nIndex >= 0) && (nIndex < listSteps.count())) {
+        emit detailsChanged(tr("Plan step %1: %2").arg(nIndex + 1).arg(listSteps.at(nIndex).sTitle), _getStepHtml(listSteps.at(nIndex)));
+    } else if (m_assistant.isValid() && !m_sHintHtml.isEmpty()) {
+        emit detailsChanged(tr("About this packer"), m_sHintHtml);
+    }
+}
+
+QString HelperAssistantPanel::_getStepHtml(const HelperAssistant::STEP &step) const
+{
+    QString sHtml = QString("<h3 style='margin-bottom:4px'>%1</h3>").arg(step.sTitle.toHtmlEscaped());
+
+    if (step.bMayBreak) {
+        sHtml += QString("<p style='color:%1'><b>%2</b></p>")
+                     .arg(g_colorMayBreak.name(), tr("May break the program: this changes how it behaves. The original file is kept, and the report records the change."));
+    }
+
+    sHtml += QString("<p><b>%1</b> %2</p>").arg(tr("What it does:"), step.sWhat.toHtmlEscaped());
+
+    if (!step.sWhy.isEmpty()) {
+        sHtml += QString("<p><b>%1</b> %2</p>").arg(tr("Why it is in the plan:"), step.sWhy.toHtmlEscaped());
+    }
+
+    QString sStatus = HelperAssistant::statusToString(step.status);
+
+    if (!step.sResult.isEmpty()) {
+        sStatus += QString(" - ") + step.sResult;
+    }
+
+    sHtml += QString("<p><b>%1</b> %2</p>").arg(tr("Status:"), sStatus.toHtmlEscaped());
+
+    if (!step.sOutput.isEmpty()) {
+        sHtml += QString("<p><b>%1</b> %2 &nbsp; %3 &middot; %4</p>")
+                     .arg(tr("File written:"), QDir::toNativeSeparators(step.sOutput).toHtmlEscaped(), HelperDetailsView::linkTo("open", step.sOutput, tr("Open in DiE")),
+                          HelperDetailsView::linkTo("folder", step.sOutput, tr("Show folder")));
+    }
+
+    if ((step.kind == HelperAssistant::KIND_MANUAL_GUIDE) && (step.status == HelperAssistant::STEP_DONE)) {
+        sHtml += QString("<p><b>%1</b></p><ol>").arg(tr("Manual guide (your own work, inside a virtual machine):"));
+
+        for (const QString &sLine : m_assistant.getManualGuide()) {
+            sHtml += QString("<li>%1</li>").arg(sLine.toHtmlEscaped());
+        }
+
+        sHtml += QString("</ol>");
+    } else if (!step.listLog.isEmpty()) {
+        sHtml += QString("<p><b>%1</b></p><pre style='font-size:small'>%2</pre>").arg(tr("Details:"), QStringList(step.listLog.mid(0, 60)).join("\n").toHtmlEscaped());
+    }
+
+    bool bAboutPacker = (step.kind == HelperAssistant::KIND_REPAIR_UPX) || (step.kind == HelperAssistant::KIND_UNPACK_BUILTIN) ||
+                        (step.kind == HelperAssistant::KIND_DECOMPRESS_REBUILD) || (step.kind == HelperAssistant::KIND_EXTERNAL_UPX) ||
+                        (step.kind == HelperAssistant::KIND_MANUAL_GUIDE);
+
+    if (bAboutPacker && !m_sHintHtml.isEmpty()) {
+        sHtml += QString("<hr><p><b>%1</b></p>%2").arg(tr("About this packer"), m_sHintHtml);
+    }
+
+    return sHtml;
+}
+
+void HelperAssistantPanel::openResult()
+{
+    QString sResult = getResultFileName();
+
+    if (!sResult.isEmpty()) {
+        emit openFileRequested(sResult);
+    }
+}
+
+void HelperAssistantPanel::onCompare()
+{
+    QString sResult = getResultFileName();
+
+    if (!sResult.isEmpty()) {
+        HelperActions::showCompareDialog(this, m_assistant.getOriginalFileName(), sResult);
+    }
+}
+
+void HelperAssistantPanel::onOpenReport()
+{
+    if (!m_assistant.getReportFileName().isEmpty()) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(m_assistant.getReportFileName()));
+    }
+}
+
+void HelperAssistantPanel::onShowFolder()
+{
+    if (!m_assistant.getWorkFolder().isEmpty()) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(m_assistant.getWorkFolder()));
+    }
+}

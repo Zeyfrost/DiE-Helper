@@ -5,6 +5,7 @@
 #include <QFile>
 #include <QHash>
 #include <QMap>
+#include <QRegularExpression>
 #include <QSet>
 #include <QVector>
 
@@ -257,6 +258,22 @@ static const APIDB &_getDb()
     static const APIDB g_db = _buildDb();
 
     return g_db;
+}
+
+bool HelperApiHash::isKnownApiName(const QString &sName)
+{
+    // case-sensitive, as export names are; built once from the same System32 export tables
+    static const QSet<QString> g_setNames = []() {
+        QSet<QString> setResult;
+
+        for (const QString &sFunction : _getDb().listNames) {
+            setResult.insert(sFunction);
+        }
+
+        return setResult;
+    }();
+
+    return g_setNames.contains(sName);
 }
 
 static QList<DBENTRY> _lookup(const APIDB &db, quint32 nHash)
@@ -689,6 +706,63 @@ static QString _readStackText(const TRACKSTATE &state, qint64 nKey, bool bWide)
     return QString();
 }
 
+// ANSI bytes of a stack buffer built from constants, up to the terminating zero; empty if not fully known
+static QByteArray _readStackBytes(const TRACKSTATE &state, qint64 nKey)
+{
+    QByteArray baResult;
+
+    for (qint32 i = 0; i < N_MAX_ARGUMENT; i++) {
+        if (!state.mapStack.contains(nKey + i)) {
+            return QByteArray();
+        }
+
+        quint8 nByte = (quint8)state.mapStack.value(nKey + i);
+
+        if (nByte == 0) {
+            return baResult;
+        }
+
+        baResult.append((char)nByte);
+    }
+
+    return QByteArray();
+}
+
+static bool _isModuleName(const QString &sText)
+{
+    static const QRegularExpression regExpModule("^[A-Za-z0-9_.\\-]{2,64}\\.(dll|exe|sys|drv|ocx|cpl)$", QRegularExpression::CaseInsensitiveOption);
+
+    return regExpModule.match(sText).hasMatch();
+}
+
+// A name the code decodes before the call (single-byte XOR): accepted only when the result is a module name or an
+// exact System32 export name, so noise never turns into a fake API name
+static QString _decodeStackName(const QByteArray &baBytes, qint32 *pnKey)
+{
+    if ((baBytes.size() < 3) || (baBytes.size() > 64)) {
+        return QString();
+    }
+
+    for (qint32 nKey = 1; nKey < 256; nKey++) {
+        QByteArray baDecoded = baBytes;
+        bool bText = true;
+
+        for (qint32 i = 0; (i < baDecoded.size()) && bText; i++) {
+            baDecoded[i] = (char)((quint8)baDecoded.at(i) ^ nKey);
+            bText = ((quint8)baDecoded.at(i) >= 0x21) && ((quint8)baDecoded.at(i) <= 0x7E);
+        }
+
+        QString sText = QString::fromLatin1(baDecoded);
+
+        if (bText && (_isModuleName(sText) || HelperApiHash::isKnownApiName(sText))) {
+            *pnKey = nKey;
+            return sText;
+        }
+    }
+
+    return QString();
+}
+
 static QString _stackKeyToString(qint64 nKey)
 {
     qint32 nBase = (qint32)((nKey + ((qint64)1 << 32)) >> 33);
@@ -724,7 +798,17 @@ static QString _describeArgument(const ARGSOURCE &source, ARGKIND argKind, const
             sText = _readStackText(state, (qint64)source.nValue, bWide);
         }
 
-        if (!sText.isEmpty()) {
+        // plain text that is not a name yet may be encoded, like non-text bytes: try to decode the name
+        QString sDecoded;
+        qint32 nKey = 0;
+
+        if (!bWide && (argKind != ARGKIND_PANSI_STRING) && (sText.isEmpty() || (!_isModuleName(sText) && !HelperApiHash::isKnownApiName(sText)))) {
+            sDecoded = _decodeStackName(_readStackBytes(state, (qint64)source.nValue), &nKey);
+        }
+
+        if (!sDecoded.isEmpty()) {
+            sResult = QString("%1 (stack string, decoded: xor 0x%2)").arg(_quote(sDecoded), QString::number(nKey, 16).toUpper().rightJustified(2, QChar('0')));
+        } else if (!sText.isEmpty()) {
             sResult = _quote(sText) + " (stack string)";
         } else {
             sResult = QString("stack buffer %1 (built or decoded at run time)").arg(_stackKeyToString((qint64)source.nValue));

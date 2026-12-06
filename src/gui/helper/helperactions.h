@@ -12,9 +12,11 @@
 #include "helperevidence.h"
 #include "xscanengine.h"
 
+class QAction;
 class QMenu;
 class QToolButton;
 class QWidget;
+class HelperProgress;
 class XOptions;
 class XShortcuts;
 
@@ -32,13 +34,22 @@ public:
 
     explicit HelperActions(QWidget *pParent);
 
+    // Runs function on a worker thread under DiE's progress dialog (Cancel supported); blocks until it is done
+    static bool runInBackground(QWidget *pParent, XShortcuts *pShortcuts, XOptions *pOptions, const QString &sTitle,
+                                const std::function<void(XBinary::PDSTRUCT *)> &function);
+    // Section maps + scores of two files, one above the other
+    static void showCompareDialog(QWidget *pParent, const QString &sBefore, const QString &sAfter);
+
+    // Four menu buttons by purpose: Unpack, Decode, Repair PE, Export
     QWidget *createToolBar(QWidget *pParent);
     void setGlobal(XShortcuts *pShortcuts, XOptions *pOptions);
+    void setProgress(HelperProgress *pProgress);  // jobs show their progress inline there (else DiE's progress dialog)
     void setFileName(const QString &sFileName);
     void setContext(const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords);
 
 signals:
     void tableReady(const HelperActions::TABLE &table);
+    void resultReady(const QString &sKey, const QString &sTitle, const QString &sHtml);  // a file result or an error, for the details panel
     void logMessage(const QString &sText);
     void openFileRequested(const QString &sFileName);
 
@@ -50,6 +61,7 @@ private slots:
     void onStrings();
     void onApiHashes();
     void onNetInfo();
+    void onLibraries();
     void onSetEntryPoint();
     void onStripOverlay();
     void onSaveOverlay();
@@ -69,6 +81,8 @@ private:
     bool _run(const QString &sTitle, const std::function<void(XBinary::PDSTRUCT *)> &function);
     QString _getOutputFileName(const QString &sSuffix, const QString &sFilter);
     void _finishFileAction(const QString &sTitle, bool bSuccess, const QString &sError, const QStringList &listLog, const QString &sOutput);
+    void _showError(const QString &sTitle, const QString &sError);
+    void _showCancelled(const QString &sTitle);
     void _log(const QString &sTitle, const QStringList &listLines);
     void _emitTable(const TABLE &table);
     void _updateButtons();
@@ -78,6 +92,7 @@ private:
     QWidget *m_pParentWidget;
     XShortcuts *m_pShortcuts;
     XOptions *m_pOptions;
+    HelperProgress *m_pProgress;
     QString m_sFileName;
     HelperEvidence::RESULT m_evidence;
     bool m_bHasEvidence;
@@ -88,17 +103,22 @@ private:
     bool m_bBrokenUpx;
     QString m_sUnpacker;
 
-    QToolButton *m_pButtonUnpack;
-    QToolButton *m_pButtonRepairUpx;
-    QToolButton *m_pButtonOep;
-    QToolButton *m_pButtonDecompress;
-    QToolButton *m_pButtonStrings;
-    QToolButton *m_pButtonApiHashes;
-    QToolButton *m_pButtonNet;
-    QToolButton *m_pButtonPeTools;
-    QToolButton *m_pButtonMore;
-    QToolButton *m_pButtonTools;
-    QMenu *m_pMenuTools;
+    QAction *_addAction(QMenu *pMenu, const QString &sName, const QString &sDescription, const char *pszSlot);
+
+    QList<QToolButton *> m_listMenuButtons;
+    QMenu *m_pMenuUnpack;
+    QMenu *m_pMenuDecode;
+    QMenu *m_pMenuRepair;
+    QMenu *m_pMenuExport;
+    QAction *m_pActionUnpack;
+    QAction *m_pActionRepairUpx;
+    QAction *m_pActionOep;
+    QAction *m_pActionDecompress;
+    QAction *m_pActionStrings;
+    QAction *m_pActionApiHashes;
+    QAction *m_pActionNet;
+    QAction *m_pActionLibraries;
+    QList<QAction *> m_listExternalActions;  // configured external tools, rebuilt by _updateButtons
 };
 
 #endif  // HELPERACTIONS_H

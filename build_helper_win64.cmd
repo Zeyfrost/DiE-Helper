@@ -19,11 +19,31 @@ if not exist "%BLD%\build.ninja" (
     cmake -S "%SRC%" -B "%BLD%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_PEID=OFF -DCMAKE_PREFIX_PATH="%QT_PREFIX_PATH%" || exit /b 1
 )
 cmake --build "%BLD%" || exit /b 1
+
+rem Signature database. DiE's "Update database" button empties db\ and writes the newest official database,
+rem which also deletes our marker file db\_helper_source.txt. A db\ without the marker is therefore kept as it is
+rem (the install below would otherwise put the repo's older copy back). set HELPER_RESET_DB=1 to use the repo's
+rem copy anyway. DiE only loads *.sg and extension-less files, so the .txt marker is never read as a signature.
+set "DBKEEP="
+if exist "%INST%\db\" if not exist "%INST%\db\_helper_source.txt" if not "%HELPER_RESET_DB%"=="1" set "DBKEEP=1"
+if defined DBKEEP (
+    if exist "%INST%\db.updated\" rmdir /S /Q "%INST%\db.updated"
+    move "%INST%\db" "%INST%\db.updated" >nul || exit /b 1
+)
+
 cmake --install "%BLD%" --prefix "%INST%" || exit /b 1
 
 rem Data folders, as upstream's script copies them (db_extra subfolders are merged into db\)
 xcopy "%SRC%\dep\Detect-It-Easy\db" "%INST%\db\" /E /I /Y /Q >nul
 for /D %%D in ("%SRC%\dep\Detect-It-Easy\db_extra\*") do xcopy "%%D" "%INST%\db\%%~nxD\" /E /I /Y /Q >nul
+
+if defined DBKEEP (
+    rmdir /S /Q "%INST%\db"
+    move "%INST%\db.updated" "%INST%\db" >nul || exit /b 1
+    echo Kept the signature database from "Update database" ^(set HELPER_RESET_DB=1 to use the repo's copy^).
+) else (
+    echo Installed from the repository by build_helper_win64.cmd; "Update database" in DiE replaces it.> "%INST%\db\_helper_source.txt"
+)
 xcopy "%SRC%\dep\XStyles\qss" "%INST%\qss\" /E /I /Y /Q >nul
 xcopy "%SRC%\dep\XInfoDB\info" "%INST%\info\" /E /I /Y /Q >nul
 xcopy "%SRC%\dep\XYara\yara_rules" "%INST%\yara_rules\" /E /I /Y /Q >nul
