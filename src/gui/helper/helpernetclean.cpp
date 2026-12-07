@@ -1022,7 +1022,7 @@ HelperNetClean::RENAME_RESULT HelperNetClean::rename(const QString &sFileName, c
     }
 
     result.listLog.append(tr("Renamed: %1").arg(listCounts.join(", ")));
-    result.listLog.append(tr("The new metadata is in a section of its own (.dhmeta); the copy was read back and checked."));
+    result.listLog.append(tr("The copy was read back and checked."));
 
     if (assembly.isStrongNameSigned()) {
         result.listLog.append(tr("The strong-name signature no longer matches; its flag was cleared."));

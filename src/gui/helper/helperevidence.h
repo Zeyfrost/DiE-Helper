@@ -95,7 +95,8 @@ public:
         double dStringDensity;  // strings per KiB of raw section data
         // .NET (only when bIsNET)
         qint32 nNetTypes;              // TypeDef rows (or names seen), 0 if unknown
-        qint32 nNetObfuscatedNames;    // type/method names that are non-printable, very short random, or invisible-unicode
+        qint32 nNetObfuscatedNames;    // type/method/field names that are non-printable, very short random, or invisible-unicode
+        qint32 nNetCostura;            // Costura.Fody embedded libraries (their compression explains high entropy)
         QStringList listNetSampleNames;// a few examples of the suspicious names (escaped)
         // ranked indicators (sorted by nWeight, descending) and the derived scores (0..100 each)
         QList<INDICATOR> listIndicators;

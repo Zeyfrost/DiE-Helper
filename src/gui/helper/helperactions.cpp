@@ -27,6 +27,7 @@
 #include "helperannotate.h"
 #include "helperapihash.h"
 #include "helperbatch.h"
+#include "helpercil.h"
 #include "helperdetailsview.h"
 #include "helperlibsigs.h"
 #include "helperprogress.h"
@@ -183,6 +184,7 @@ HelperActions::HelperActions(QWidget *pParent) : QObject(pParent)
     m_pActionNet = nullptr;
     m_pActionLibraries = nullptr;
     m_pActionNetRename = nullptr;
+    m_pActionNetStrings = nullptr;
     m_pActionNetUnwrap = nullptr;
     m_pActionNetDecompile = nullptr;
 }
@@ -241,6 +243,7 @@ QWidget *HelperActions::createToolBar(QWidget *pParent)
     m_pMenuDecode->addSeparator();
     m_pActionNetUnwrap = _addAction(m_pMenuDecode, tr(".NET: extract carried files"), tr("single-file bundle, Costura, assemblies in resources"), SLOT(onNetUnwrap()));
     m_pActionNetRename = _addAction(m_pMenuDecode, tr(".NET: readable names"), tr("a copy with the scrambled names replaced (may break)"), SLOT(onNetRename()));
+    m_pActionNetStrings = _addAction(m_pMenuDecode, tr(".NET: decrypt strings"), tr("a copy with the decrypted text in place of the decryptor calls (may break)"), SLOT(onNetStrings()));
     m_pActionNetDecompile = _addAction(m_pMenuDecode, tr(".NET: decompile to C#"), tr("a C# project, written by ILSpy's ilspycmd"), SLOT(onNetDecompile()));
 
     m_pMenuRepair = addMenuButton(tr("Repair PE"), tr("Small fixes, always written to a NEW copy"));
@@ -336,6 +339,7 @@ void HelperActions::_updateButtons()
     m_pActionLibraries->setEnabled(bPE && !m_evidence.bIsNET);
     m_pActionNetUnwrap->setEnabled(bPE && (m_evidence.bIsNET || _isNetBundle()));
     m_pActionNetRename->setEnabled(bPE && m_evidence.bIsNET);
+    m_pActionNetStrings->setEnabled(bPE && m_evidence.bIsNET);
     m_pActionNetDecompile->setEnabled(bPE && m_evidence.bIsNET);
 
     for (QToolButton *pButton : m_listMenuButtons) {
@@ -1102,6 +1106,57 @@ void HelperActions::onNetRename()
     _finishFileAction(sTitle, result.bSuccess, result.sError, result.listLog, sOutput);
 }
 
+void HelperActions::onNetStrings()
+{
+    const QString sTitle = tr(".NET: decrypt strings");
+
+    if (!_isReady(sTitle)) {
+        return;
+    }
+
+    QString sOutput = _getOutputFileName(QString("strings"), tr("Executables (*.exe *.dll);;All files (*)"));
+
+    if (sOutput.isEmpty()) {
+        return;
+    }
+
+    HelperCil::RESULT result = {};
+    QString sInput = m_sFileName;
+
+    if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperCil::decryptStrings(sInput, sOutput, pPdStruct); })) {
+        QFile::remove(sOutput);
+        _showCancelled(sTitle);
+        return;
+    }
+
+    if (!result.listSites.isEmpty() || !result.listFailed.isEmpty()) {
+        TABLE table = {};
+        table.sTitle = tr(".NET: decrypted strings");
+        table.listHeaders = {tr("Method"), tr("IL offset"), tr("Decryptor"), tr("Text")};
+
+        for (const HelperCil::SITE &site : result.listSites) {
+            table.listRows.append({site.sMethod, QString("IL_%1").arg(site.nOffset, 4, 16, QChar('0')), site.sDecryptor, site.sText});
+            table.listLocations.append(HelperEvidence::INDICATOR());
+        }
+
+        for (const QString &sFailed : result.listFailed) {
+            table.listRows.append({sFailed, QString(), QString(), tr("(left as it was)")});
+            table.listLocations.append(HelperEvidence::INDICATOR());
+        }
+
+        _emitTable(table);
+    }
+
+    if (!result.bSuccess && (result.nCandidates == 0)) {
+        // nothing to decrypt is a finding, not a failure
+        _log(sTitle, QStringList(result.sError));
+        emit resultReady(QString("result:") + sTitle, tr("%1: none").arg(sTitle), QString("<h3>%1</h3><p>%2</p>").arg(sTitle.toHtmlEscaped(), result.sError.toHtmlEscaped()));
+        return;
+    }
+
+    _finishFileAction(sTitle, result.bSuccess, result.sError, result.listLog, sOutput);
+}
+
 void HelperActions::onNetDecompile()
 {
     const QString sTitle = tr(".NET: decompile to C#");
@@ -1459,8 +1514,7 @@ void HelperActions::onAnnotate()
                              tr("%1 name(s) and %2 comment(s).").arg(result.nLabels).arg(result.nComments).toHtmlEscaped(),
                              HelperDetailsView::linkTo("folder", result.sGhidraScript, QFileInfo(result.sGhidraScript).fileName()),
                              HelperDetailsView::linkTo("folder", result.sIdaScript, QFileInfo(result.sIdaScript).fileName()),
-                             tr("Open this file in Ghidra (Script Manager) or IDA (File -> Script file) and run the matching script. It only adds names and "
-                                "comments; it checks the entry-point bytes first, so it refuses a different file.")
+                             tr("Run the matching script on this file in Ghidra (Script Manager) or IDA (File -> Script file).")
                                  .toHtmlEscaped(),
                              sLogHtml);
     emit resultReady(QString("result:") + sTitle, tr("%1: done").arg(sTitle), sHtml);

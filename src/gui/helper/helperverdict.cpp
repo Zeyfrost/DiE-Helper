@@ -110,6 +110,28 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
 
     // --- merge DiE detections with the file evidence, rank everything by weight
     QList<HelperEvidence::INDICATOR> listDetections = getDetectionIndicators(listRecords);
+
+    // DiE's heuristic names Costura.Fody's embedded libraries as a generic packer; the evidence confirmed Costura, so
+    // it explains the hit rather than adding to the packing score
+    if (evidence.nNetCostura > 0) {
+        for (HelperEvidence::INDICATOR &indicator : listDetections) {
+            bool bHeuristic = (indicator.severity != HelperEvidence::SEVERITY_HIGH);
+
+            if (bHeuristic && (indicator.category == HelperEvidence::CATEGORY_PACKING) && indicator.sDetails.contains("Costura", Qt::CaseInsensitive)) {
+                indicator.category = HelperEvidence::CATEGORY_INFO;
+                indicator.severity = HelperEvidence::SEVERITY_INFO;
+                indicator.nWeight = 0;
+                indicator.sDetails += tr(" (Costura.Fody)");
+            } else if (bHeuristic && (indicator.category == HelperEvidence::CATEGORY_OBFUSCATION) && indicator.sDetails.startsWith("CLR constructor")) {
+                // a module initializer: Costura.Fody's loader starts that way (other signs of obfuscation still count)
+                indicator.category = HelperEvidence::CATEGORY_INFO;
+                indicator.severity = HelperEvidence::SEVERITY_INFO;
+                indicator.nWeight = 0;
+                indicator.sDetails += tr(" (Costura.Fody's loader)");
+            }
+        }
+    }
+
     QList<HelperEvidence::INDICATOR> listAll = listDetections + evidence.listIndicators;
     _rank(&listAll);
 

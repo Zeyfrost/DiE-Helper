@@ -574,11 +574,7 @@ QString HelperAssistantPanel::_getSignChangesHtml() const
     if (!listNew.isEmpty()) {
         // after unpacking, signs the packer hid (imports, strings) can show up: they were in the program all along
         bool bWasPacked = !before.verdict.listNamedPackers.isEmpty() || (before.verdict.nPackingScore >= 50);
-        listLines.append(QString("<b>%1</b> %2").arg(bWasPacked ? tr("Now visible (the packer hid them):") : tr("New signs:"), listNew.join(", ").toHtmlEscaped()));
-    }
-
-    if (!listKept.isEmpty() && (before.verdict.sShort == after.verdict.sShort)) {
-        listLines.append(tr("(The status stays the same while any sign of its kind is left; \"What is left\" says what each one means.)").toHtmlEscaped());
+        listLines.append(QString("<b>%1</b> %2").arg(bWasPacked ? tr("Now visible:") : tr("New signs:"), listNew.join(", ").toHtmlEscaped()));
     }
 
     return listLines.join("<br>");
@@ -612,7 +608,7 @@ QString HelperAssistantPanel::_getSummaryHtml() const
         nSkipped += (step.status == HelperAssistant::STEP_SKIPPED) ? 1 : 0;
     }
 
-    sHtml += QString("<p>%1</p>").arg(tr("%1 step(s) done, %2 failed (a fallback took over or the guide explains it), %3 not needed.").arg(nDone).arg(nFailed).arg(nSkipped));
+    sHtml += QString("<p>%1</p>").arg(tr("%1 step(s) done, %2 failed, %3 not needed.").arg(nDone).arg(nFailed).arg(nSkipped));
 
     if (!sResult.isEmpty()) {
         sHtml += QString("<p><b>%1</b> %2<br>%3 &middot; %4 &middot; %5</p>")
@@ -627,24 +623,19 @@ QString HelperAssistantPanel::_getSummaryHtml() const
                                                                                 "\"What is left\" says what still needs doing."));
     }
 
-    if (!m_assistant.getSourceFolder().isEmpty()) {
-        sHtml += QString("<p><b>%1</b> %2</p>").arg(tr("C# source:"), HelperDetailsView::linkTo("file", m_assistant.getSourceFolder(), QDir::toNativeSeparators(m_assistant.getSourceFolder())));
-    }
+    // every version the run wrote, with what it is and whether it runs like the original
+    const QList<HelperAssistant::OUTPUT> listOutputs = m_assistant.getOutputs();
 
-    const QStringList listScripts = m_assistant.getAnnotationScripts();
+    if (!listOutputs.isEmpty()) {
+        sHtml += QString("<p><b>%1</b></p><table cellspacing='0' cellpadding='2'>").arg(tr("What the run wrote:"));
 
-    if (!listScripts.isEmpty()) {
-        QStringList listLinks;
-
-        for (const QString &sScript : listScripts) {
-            listLinks.append(HelperDetailsView::linkTo("folder", sScript, QFileInfo(sScript).fileName()));
+        for (const HelperAssistant::OUTPUT &output : listOutputs) {
+            bool bFolder = QFileInfo(output.sPath).isDir();
+            QString sLink = HelperDetailsView::linkTo(bFolder ? "file" : "folder", output.sPath, QFileInfo(output.sPath).fileName());
+            sHtml += QString("<tr><td>%1</td><td>&nbsp;%2</td><td>&nbsp;<i>%3</i></td></tr>").arg(sLink, output.sWhat.toHtmlEscaped(), output.sRuns.toHtmlEscaped());
         }
 
-        sHtml += QString("<p><b>%1</b> %2</p>").arg(tr("Ghidra / IDA scripts:"), listLinks.join(" &middot; "));
-    }
-
-    if (!m_assistant.getReportFileName().isEmpty()) {
-        sHtml += QString("<p><b>%1</b> %2</p>").arg(tr("Report:"), HelperDetailsView::linkTo("file", m_assistant.getReportFileName(), QFileInfo(m_assistant.getReportFileName()).fileName()));
+        sHtml += QString("</table>");
     }
 
     QStringList listLeft = m_assistant.getWhatsLeft();

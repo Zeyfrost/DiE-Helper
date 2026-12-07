@@ -38,6 +38,8 @@ set(HELPER_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/helpernetinfo.h
     ${CMAKE_CURRENT_LIST_DIR}/helperpeimage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperpeimage.h
+    ${CMAKE_CURRENT_LIST_DIR}/helpercil.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helpercil.h
     ${CMAKE_CURRENT_LIST_DIR}/helpernetmeta.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helpernetmeta.h
     ${CMAKE_CURRENT_LIST_DIR}/helpernetclean.cpp

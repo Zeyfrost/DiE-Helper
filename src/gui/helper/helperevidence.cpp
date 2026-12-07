@@ -6,7 +6,9 @@
 
 #include <algorithm>
 
+#include "helpercil.h"
 #include "helperlibsigs.h"
+#include "helpernetclean.h"
 #include "xcliassembly.h"
 #include "xpe.h"
 
@@ -22,6 +24,8 @@ static const qint32 N_EP_BYTES = 32;
 static const qint32 N_NET_SAMPLE_NAMES = 5;
 static const quint32 N_NET_MAX_TYPES = 0x10000;
 static const quint32 N_NET_MAX_METHODS = 0x40000;
+// the decryptor-call scan and the Costura probe read the whole assembly again: only up to this size when a file is opened
+static const qint64 N_NET_MAX_DEEP_SCAN = 64 * 1024 * 1024;
 static const quint32 N_SCN_CNT_CODE = 0x00000020;  // IMAGE_SCN_CNT_CODE
 
 static QString _hex(quint64 nValue)
@@ -655,7 +659,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         result.listTLSCallbacks = pe.getTLS_CallbacksList(&memoryMap, nullptr);
     }
 
-    // ---- .NET metadata names (TypeDef + MethodDef via XCLIAssembly)
+    // ---- .NET metadata names (TypeDef + MethodDef + Field via XCLIAssembly)
     qint32 nNetNamesExamined = 0;
 
     if (result.bIsNET) {
@@ -668,17 +672,21 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                 const QByteArray &baStrings = cliInfo.metaData.baStrings;
                 quint32 nTypes = qMin<quint32>(cliInfo.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_TypeDef], N_NET_MAX_TYPES);
                 quint32 nMethods = qMin<quint32>(cliInfo.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_MethodDef], N_NET_MAX_METHODS);
+                // fields too: the renamer renames them, so the count the plan shows matches what it renames
+                quint32 nFields = qMin<quint32>(cliInfo.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_Field], N_NET_MAX_METHODS);
                 QSet<QString> setSamples;
 
                 result.nNetTypes = (qint32)nTypes;
 
-                for (quint32 i = 0; i < nTypes + nMethods; i++) {
+                for (quint32 i = 0; i < nTypes + nMethods + nFields; i++) {
                     quint32 nNameIndex = 0;
 
                     if (i < nTypes) {
                         nNameIndex = pCliAssembly->getMetadataTypeDef(&cliInfo, (qint32)i).nTypeName;
-                    } else {
+                    } else if (i < nTypes + nMethods) {
                         nNameIndex = pCliAssembly->getMetadataMethodDef(&cliInfo, (qint32)(i - nTypes)).nName;
+                    } else {
+                        nNameIndex = pCliAssembly->getMetadataField(&cliInfo, (qint32)(i - nTypes - nMethods)).nName;
                     }
 
                     QString sName = _readNetString(baStrings, nNameIndex);
@@ -1061,7 +1069,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
     if (result.bIsNET) {
         if ((result.nNetObfuscatedNames > 0) && (nNetNamesExamined > 0)) {
             double dRatio = (double)result.nNetObfuscatedNames / (double)nNetNamesExamined;
-            QString sDetails = QString("%1 of %2 type/method names look obfuscated (%3%), %4 TypeDef rows; e.g. %5")
+            QString sDetails = QString("%1 of %2 type/method/field names look obfuscated (%3%), %4 TypeDef rows; e.g. %5")
                                    .arg(result.nNetObfuscatedNames)
                                    .arg(nNetNamesExamined)
                                    .arg(QString::number(dRatio * 100.0, 'f', 0))
@@ -1074,6 +1082,31 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                 _addIndicator(&result, "net_obfuscated_names", CATEGORY_OBFUSCATION, SEVERITY_MEDIUM, 15, "Obfuscated .NET names", sDetails);
             } else if (result.nNetObfuscatedNames >= 3) {
                 _addIndicator(&result, "net_obfuscated_names", CATEGORY_OBFUSCATION, SEVERITY_LOW, 6, "Some odd .NET names", sDetails);
+            }
+        }
+
+        // string decryptors: the quick checks above cannot see them; the same test the decryption step uses, nothing evaluated
+        HelperCil::SCAN decryptors = (result.nFileSize <= N_NET_MAX_DEEP_SCAN) ? HelperCil::scanDecryptorCalls(sFileName) : HelperCil::SCAN();
+
+        if (decryptors.bIsValid && (decryptors.nSites > 0)) {
+            QStringList listCounts;
+
+            for (const QString &sDecryptor : decryptors.listDecryptors) {
+                listCounts.append(QString("%1 (%2)").arg(sDecryptor).arg(decryptors.mapDecryptors.value(sDecryptor)));
+            }
+
+            QString sDetails = QString("%1%2 call(s) pass constants to string decryptors: %3")
+                                   .arg(decryptors.bCapped ? QString("at least ") : QString())
+                                   .arg(decryptors.nSites)
+                                   .arg(QStringList(listCounts.mid(0, 6)).join(", ") + ((listCounts.count() > 6) ? QString(", ...") : QString()));
+
+            // the same title at every count, so a run that leaves a few calls shows the sign as "still there"
+            if (decryptors.nSites >= 10) {
+                _addIndicator(&result, "net_string_decryptors", CATEGORY_OBFUSCATION, SEVERITY_HIGH, 25, "Encrypted .NET strings", sDetails);
+            } else if (decryptors.nSites >= 3) {
+                _addIndicator(&result, "net_string_decryptors", CATEGORY_OBFUSCATION, SEVERITY_MEDIUM, 15, "Encrypted .NET strings", sDetails);
+            } else {
+                _addIndicator(&result, "net_string_decryptors", CATEGORY_OBFUSCATION, SEVERITY_LOW, 6, "Encrypted .NET strings", sDetails);
             }
         }
 
@@ -1210,6 +1243,29 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                           .arg(result.nOverlaySize)
                           .arg(_entropyToString(dOverlayEntropy)),
                       LOCATION_HEX, result.nOverlayOffset, result.nOverlaySize);
+    }
+
+    // ---- Costura.Fody: the compressed libraries it embeds are what makes the image look packed; the Assistant already
+    // knows this (it extracts them and does not count the file as packed), the card has to say the same
+    if (result.bIsNET && (result.nFileSize <= N_NET_MAX_DEEP_SCAN)) {
+        HelperNetClean::PROBE probe = HelperNetClean::probe(sFileName);
+        result.nNetCostura = probe.nCostura;
+
+        if (probe.nCostura > 0) {
+            static const QSet<QString> stExplained = {"high_entropy_section", "few_sections_high_entropy", "high_file_entropy", "net_high_entropy"};
+
+            for (INDICATOR &indicator : result.listIndicators) {
+                if (stExplained.contains(indicator.sId)) {
+                    indicator.category = CATEGORY_INFO;
+                    indicator.severity = SEVERITY_INFO;
+                    indicator.nWeight = 0;
+                    indicator.sDetails += QString(" (Costura.Fody)");
+                }
+            }
+
+            _addIndicator(&result, "net_costura", CATEGORY_INFO, SEVERITY_INFO, 0, "Costura.Fody",
+                          QString("%1 librar(y/ies) embedded as compressed resources").arg(probe.nCostura));
+        }
     }
 
     // ---- rank and score

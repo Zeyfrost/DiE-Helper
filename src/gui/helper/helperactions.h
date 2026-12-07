@@ -64,6 +64,7 @@ private slots:
     void onLibraries();
     void onNetRename();
     void onNetUnwrap();
+    void onNetStrings();
     void onNetDecompile();
     void onSetEntryPoint();
     void onStripOverlay();
@@ -127,6 +128,7 @@ private:
     QAction *m_pActionLibraries;
     QAction *m_pActionNetRename;
     QAction *m_pActionNetUnwrap;
+    QAction *m_pActionNetStrings;
     QAction *m_pActionNetDecompile;
     QList<QAction *> m_listExternalActions;  // configured external tools, rebuilt by _updateButtons
 };
