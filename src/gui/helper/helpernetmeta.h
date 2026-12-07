@@ -80,6 +80,7 @@ public:
     quint32 addUserString(const QString &sString);  // a #US entry; ldstr's operand is 0x70000000 | the result; 0 = heap full
     QByteArray blob(quint32 nIndex) const;
     QList<QPair<quint32, QString>> userStrings() const;
+    QString userString(quint32 nIndex, bool *pbValid = nullptr) const;  // the #US entry at an offset (ldstr's operand & 0xFFFFFF)
     // stream names in file order; duplicates (ConfuserEx's invalid metadata) appear more than once
     QStringList streamNames() const;
 

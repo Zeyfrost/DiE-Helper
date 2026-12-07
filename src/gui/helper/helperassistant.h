@@ -50,6 +50,7 @@ public:
         KIND_NET_RENAME,          // .NET: a copy with readable names in place of the scrambled ones
         KIND_NET_DECOMPILE,       // .NET: a C# project written by ilspycmd (the file is not changed)
         KIND_ANNOTATE,            // Ghidra / IDA scripts with the decode and library findings (the file is not changed)
+        KIND_NET_STRINGS,         // .NET: a copy in which decrypted strings replace the decryptor calls
         KIND_SAVE,               // the final file
         KIND_REPORT
     };
@@ -124,8 +125,14 @@ public:
     QString getOriginalFileName() const;
     QString getFinalFileName() const;  // empty until the final file is saved
     QString getReportFileName() const;
-    QString getSourceFolder() const;   // the C# project of the decompile step, empty if none
-    QStringList getAnnotationScripts() const;  // Ghidra and IDA scripts of the annotate step, empty if none
+
+    // every file and folder the run wrote, in order ("Output versions" in the report and the finished summary)
+    struct OUTPUT {
+        QString sPath;
+        QString sWhat;    // what it contains
+        QString sRuns;    // whether it is a program that runs like the original
+    };
+    QList<OUTPUT> getOutputs() const;
     bool isStillPacked() const;        // the last result still looks packed
     const STATE &getOriginalState() const;
     const STATE &getCurrentState() const;
@@ -151,6 +158,7 @@ private:
         QString sReportFileName;
         QString sNetFilesFolder;       // files the .NET unwrap step extracted (references for the decompiler)
         QString sSourceFolder;         // the C# project the decompile step wrote
+        QString sBeforeRename;         // the file the rename step read (its names are the scrambled ones)
         HelperAnnotate::INPUT annotate;  // findings of the decode and library steps, for the annotation scripts
         QStringList listAnnotationScripts;
         qint32 nFileCounter;
@@ -176,6 +184,7 @@ private:
     void _runNetRename(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
     void _runNetDecompile(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
     void _runAnnotate(STEP *pStep);
+    void _runNetStrings(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
     static HelperNetClean::PROBE _probeNet(const QString &sFileName, const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords);
     static bool _isNetObfuscated(const STATE &state);
     void _runSave(STEP *pStep);

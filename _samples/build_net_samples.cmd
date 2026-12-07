@@ -27,6 +27,9 @@ set "CSC=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 rem scrambled names in interfaces, overrides, generics, properties and events (renaming must keep them matched)
 "%CSC%" /nologo /out:net_rich_obf.exe src\net_rich\rich_obf.cs || exit /b 1
 
+rem strings behind decryptor calls (XOR over InitializeArray data, Base64, a string table filled in .cctor)
+"%CSC%" /nologo /optimize+ /out:net_strings_obf.exe src\net_strings\strings_obf.cs || exit /b 1
+
 echo NET_SAMPLES_OK
 dir /b net_*.exe
 endlocal

@@ -541,6 +541,24 @@ QList<QPair<quint32, QString>> HelperNetMeta::userStrings() const
     return listResult;
 }
 
+QString HelperNetMeta::userString(quint32 nIndex, bool *pbValid) const
+{
+    const QByteArray &baUs = (m_nUs >= 0) ? m_listStreams.at(m_nUs).second : m_baEmpty;
+    quint32 nLength = 0;
+    qint32 nHeader = 0;
+    bool bValid = (nIndex > 0) && readCompressed(baUs, (qint32)nIndex, &nLength, &nHeader) && ((qint64)nIndex + nHeader + nLength <= baUs.size());
+
+    if (pbValid) {
+        *pbValid = bValid;
+    }
+
+    if (!bValid || (nLength == 0)) {
+        return QString();
+    }
+
+    return QString::fromUtf16((const char16_t *)(baUs.constData() + nIndex + nHeader), (qint32)(nLength - 1) / 2);
+}
+
 QStringList HelperNetMeta::streamNames() const
 {
     QStringList listResult;
@@ -917,7 +935,24 @@ QByteArray HelperNetAssembly::withMetadata(const QByteArray &baMetadata, QString
     }
 
     qint64 nCor = image.rvaToOffset(m_nCorRVA);
-    quint32 nRVA = image.appendSection(QByteArray(".dhmeta"), baMetadata, 0x40000040, psError);  // initialized data, readable
+    // a copy written again (renamed, then strings decrypted) gets .dhmeta2...: repeated section names look like a packer
+    QByteArray baName(".dhmeta");
+
+    for (qint32 i = 2; i < 10; i++) {
+        bool bUsed = false;
+
+        for (const HelperPeImage::SECTION &section : image.sections()) {
+            bUsed |= (QByteArray(section.baName.constData(), (qsizetype)qstrnlen(section.baName.constData(), (size_t)section.baName.size())) == baName);
+        }
+
+        if (!bUsed) {
+            break;
+        }
+
+        baName = QByteArray(".dhmeta") + QByteArray::number(i);
+    }
+
+    quint32 nRVA = image.appendSection(baName, baMetadata, 0x40000040, psError);  // initialized data, readable
 
     if (nCor < 0) {
         *psError = QString("The CLR header is outside the file");

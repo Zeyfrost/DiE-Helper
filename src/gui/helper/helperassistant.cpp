@@ -9,6 +9,7 @@
 #include <QProcess>
 
 #include "helperapihash.h"
+#include "helpercil.h"
 #include "helperdecompressor.h"
 #include "helperlibsigs.h"
 #include "helpernetinfo.h"
@@ -164,8 +165,8 @@ HelperAssistant::STEP HelperAssistant::_makeStep(KIND kind, qint32 nLayer, const
             break;
         case KIND_CHECK:
             result.sTitle = tr("Check the result");
-            result.sWhat = tr("Scans the new file again with DiE and the Helper. If it is clean, unpacking is done. If another packer shows up inside "
-                              "(a second layer), steps for it are added to the plan.");
+            result.sWhat = tr("Scans the new file again with DiE and the Helper. If it is clean, unpacking is done. If another packer shows up inside, "
+                              "steps for it are added to the plan.");
             break;
         case KIND_MANUAL_GUIDE:
             result.sTitle = tr("Write a manual guide");
@@ -221,6 +222,14 @@ HelperAssistant::STEP HelperAssistant::_makeStep(KIND kind, qint32 nLayer, const
             result.sTitle = tr("Decompile to C#");
             result.sWhat = tr("ILSpy's command-line tool (ilspycmd) turns the .NET code back into a C# project: the closest thing to the original source. "
                               "It only reads the file. The project goes into a folder next to the results; the file itself is not changed.");
+            break;
+        case KIND_NET_STRINGS:
+            result.sTitle = tr("Decrypt the hidden .NET strings");
+            result.sWhat = tr("Obfuscators hide the program's text behind decryptor calls (Decrypt(0, 12) instead of \"http://...\"). This interprets each "
+                              "decryptor call on its constant arguments, without running the program, and "
+                              "writes a copy in which the text itself replaces the call. Calls that depend on anything outside the decryptor stay "
+                              "as they are. The report lists every string found.");
+            result.bMayBreak = true;
             break;
         case KIND_ANNOTATE:
             result.sTitle = tr("Write Ghidra and IDA scripts with the findings");
@@ -331,7 +340,7 @@ QList<HelperAssistant::STEP> HelperAssistant::_planLayer(const STATE &state, qin
         }
     } else if (state.unpacker.bLooksLikeBrokenUpx || bIsUpx) {
         listResult.append(_makeStep(KIND_REPAIR_UPX, nLayer, tr("The file has UPX's layout and entry code, but its section names or \"UPX!\" marker were changed.")));
-        listResult.append(_makeStep(KIND_DECOMPRESS_REBUILD, nLayer, tr("Unpacks the repaired file by decoding UPX's compressed data directly (needed when DiE's UPX unpacker does not support the version).")));
+        listResult.append(_makeStep(KIND_DECOMPRESS_REBUILD, nLayer, tr("Unpacks the repaired file by decoding UPX's compressed data directly.")));
 
         if (bExternalUpx) {
             listResult.append(_makeStep(KIND_EXTERNAL_UPX, nLayer, tr("Last fallback: the official UPX tool, which you configured, on the repaired copy."), true));
@@ -475,6 +484,13 @@ QList<HelperAssistant::STEP> HelperAssistant::_planNet(const STATE &state, bool 
                                         .arg(state.evidence.nNetObfuscatedNames)));
     }
 
+    // always looked for while decoding: the quick checks cannot tell a decryptor call from any other call
+    if (m_options.bDecode) {
+        listResult.append(_makeStep(KIND_NET_STRINGS, 0,
+                                    (bObfuscator || bScrambled) ? tr("Obfuscators usually encrypt the program's text as well as its names.")
+                                                                : tr("The quick checks cannot see encrypted strings; this looks for decryptor calls.")));
+    }
+
     if (m_options.bDecode && (bPacked || bObfuscator || bScrambled || bProtector || !net.listSigns.isEmpty())) {
         listResult.append(_makeStep(KIND_NET_NAMES, 0, tr("Lists the obfuscator and packer markers, encrypted-looking method bodies and the program's own text strings.")));
     }
@@ -483,7 +499,11 @@ QList<HelperAssistant::STEP> HelperAssistant::_planNet(const STATE &state, bool 
         listResult.append(_makeStep(KIND_NET_DECOMPILE, 0, tr(".NET keeps enough information to rebuild readable C#: this is the closest the assistant gets to the original source.")));
     }
 
-    if (bPacked || bObfuscator || bProtector) {
+    // the guide comes after Save, so it can point at the final file
+    bool bGuide = bPacked || bObfuscator || bProtector;
+    STEP guide = {};
+
+    if (bGuide) {
         QString sWhy;
 
         if (bProtector) {
@@ -496,12 +516,18 @@ QList<HelperAssistant::STEP> HelperAssistant::_planNet(const STATE &state, bool 
             sWhy = tr("The file shows obfuscation signs (score %1/100); this explains how to read what is still hidden.").arg(state.verdict.nObfuscationScore);
         }
 
-        listResult.append(_makeStep(KIND_MANUAL_GUIDE, 0, sWhy));
+        guide = _makeStep(KIND_MANUAL_GUIDE, 0, sWhy);
     }
 
-    if (!listResult.isEmpty() || bFromBundle) {
-        if (bScrambled || bFromBundle) {
-            listResult.append(_makeStep(KIND_SAVE, 0, bFromBundle ? tr("The application's assembly from the bundle, under a clear name.") : tr("The renamed copy, under a clear name.")));
+    if (!listResult.isEmpty() || bFromBundle || bGuide) {
+        if (bScrambled || bFromBundle || m_options.bDecode) {
+            listResult.append(_makeStep(KIND_SAVE, 0,
+                                        bFromBundle ? tr("The application's assembly from the bundle, under a clear name.")
+                                                    : tr("The cleaned copy, under a clear name.")));
+        }
+
+        if (bGuide) {
+            listResult.append(guide);
         }
 
         listResult.append(_makeStep(KIND_REPORT, 0, tr("A record of what was done and what is left.")));
@@ -515,14 +541,33 @@ QString HelperAssistant::_netHeadline(const STATE &state, bool bFromBundle) cons
     bool bUnwrap = false;
     bool bRename = false;
     bool bDecompile = false;
+    bool bStrings = false;
 
     for (const STEP &step : m_data.listSteps) {
         bUnwrap |= (step.kind == KIND_NET_UNWRAP);
         bRename |= (step.kind == KIND_NET_RENAME);
         bDecompile |= (step.kind == KIND_NET_DECOMPILE);
+        bStrings |= (step.kind == KIND_NET_STRINGS);
     }
 
-    QString sDecompile = bDecompile ? tr(" Then it decompiles the program to a C# project with ILSpy (it only reads the file).") : QString();
+    // promise decryption only when the evidence saw decryptor calls; otherwise the step only checks
+    QString sDecryptorCalls;
+
+    for (const HelperEvidence::INDICATOR &indicator : state.evidence.listIndicators) {
+        if (indicator.sId == QString("net_string_decryptors")) {
+            // "6 call(s) pass ..." -> "6"; "at least 50 call(s) ..." -> "at least 50"
+            sDecryptorCalls = indicator.sDetails.section(' ', 0, indicator.sDetails.startsWith("at least") ? 2 : 0);
+        }
+    }
+
+    QString sStrings;
+
+    if (bStrings) {
+        sStrings = sDecryptorCalls.isEmpty() ? tr(" It also checks for encrypted strings.")
+                                             : tr(" It decrypts the hidden strings (%1 decryptor call(s)) and writes the text in their place.").arg(sDecryptorCalls);
+    }
+
+    QString sDecompile = sStrings + (bDecompile ? tr(" Then it decompiles the program to a C# project with ILSpy.") : QString());
     QString sProtector;
 
     if (bFromBundle) {
@@ -548,7 +593,8 @@ QString HelperAssistant::_netHeadline(const STATE &state, bool bFromBundle) cons
     }
 
     if (bDecompile) {
-        return tr("Not packed, and the names are readable. .NET code can be turned back into C#: the plan decompiles it with ILSpy, which only reads the file.");
+        return tr("Not packed, and the names are readable.%1 .NET code can be turned back into C#: the plan decompiles it with ILSpy.")
+            .arg(sStrings);
     }
 
     return tr("Already clean: nothing to unpack or repair.");
@@ -646,7 +692,7 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
         }
 
         m_sHeadline = bLookOnly ? tr("Not packed, and the quick checks found no obfuscation. The steps look deeper: hidden strings and API hashes "
-                                     "(the quick checks cannot see them), and the known library code, so the program's own code stands out.")
+                                     "and the known library code, so the program's own code stands out.")
                                 : tr("Not packed. %1 step(s) apply to clean it up and document it.").arg(nSteps);
     } else {
         m_sHeadline = tr("Already clean: nothing to unpack or repair.");
@@ -751,14 +797,93 @@ QString HelperAssistant::getReportFileName() const
     return m_data.sReportFileName;
 }
 
-QString HelperAssistant::getSourceFolder() const
+QList<HelperAssistant::OUTPUT> HelperAssistant::getOutputs() const
 {
-    return m_data.sSourceFolder;
-}
+    QList<OUTPUT> listResult;
+    const QString sRunsSame = tr("yes, the same program");
+    const QString sNotProgram = tr("not a program");
+    QString sLastRuns = sRunsSame;  // of the newest program version: what the final file inherits
 
-QStringList HelperAssistant::getAnnotationScripts() const
-{
-    return m_data.listAnnotationScripts;
+    for (const STEP &step : m_data.listSteps) {
+        // (folders and the report are added at the end)
+        if ((step.status != STEP_DONE) || step.sOutput.isEmpty() || (step.kind == KIND_REPORT) || (step.kind == KIND_NET_DECOMPILE) ||
+            QFileInfo(step.sOutput).isDir()) {
+            continue;
+        }
+
+        OUTPUT output = {};
+        output.sPath = step.sOutput;
+
+        switch (step.kind) {
+            case KIND_REPAIR_UPX:
+                output.sWhat = tr("UPX header repaired (still packed)");
+                output.sRuns = tr("yes, still packed");
+                break;
+            case KIND_UNPACK_BUILTIN:
+            case KIND_DECOMPRESS_REBUILD:
+            case KIND_EXTERNAL_UPX:
+                output.sWhat = (step.nLayer > 1) ? tr("unpacked, layer %1").arg(step.nLayer) : tr("unpacked");
+                output.sRuns = sRunsSame;
+                break;
+            case KIND_IMPORTS:
+            case KIND_FLAGS:
+                output.sWhat = step.sTitle;
+                output.sRuns = sRunsSame;
+                break;
+            case KIND_TLS:
+                output.sWhat = step.sTitle;
+                output.sRuns = tr("probably; may behave differently");
+                break;
+            case KIND_NET_RENAME:
+                output.sWhat = tr("readable names");
+                output.sRuns = tr("for reading; may not run if it looks up its own members by name");
+                break;
+            case KIND_NET_STRINGS:
+                output.sWhat = tr("decrypted strings in place of the decryptor calls");
+                output.sRuns = tr("probably; for reading");
+                break;
+            case KIND_NET_UNWRAP:
+                output.sWhat = tr("the application's assembly, taken from the bundle");
+                output.sRuns = tr("yes, with the files extracted next to it");
+                break;
+            case KIND_SAVE:
+                output.sWhat = tr("the final file: the newest version above, checksum fixed");
+                output.sRuns = sLastRuns;
+                break;
+            case KIND_ANNOTATE:
+                for (const QString &sScript : m_data.listAnnotationScripts) {
+                    listResult.append({sScript, sScript.endsWith(".ghidra.py") ? tr("Ghidra script: names and comments") : tr("IDA script: names and comments"), sNotProgram});
+                }
+                continue;
+            default:
+                output.sWhat = step.sTitle;
+                output.sRuns = QString();
+                break;
+        }
+
+        // the final file carries every change before it: it inherits the strongest warning, not just the last one
+        auto rank = [](const QString &sRuns) { return sRuns.contains(tr("may not run")) ? 2 : (sRuns.startsWith(tr("probably")) ? 1 : 0); };
+
+        if (!output.sRuns.isEmpty() && (step.kind != KIND_SAVE) && (rank(output.sRuns) >= rank(sLastRuns))) {
+            sLastRuns = output.sRuns;
+        }
+
+        listResult.append(output);
+    }
+
+    if (!m_data.sNetFilesFolder.isEmpty() && QFileInfo(m_data.sNetFilesFolder).isDir()) {
+        listResult.append({m_data.sNetFilesFolder, tr("folder: the files the program carries"), tr("some are programs")});
+    }
+
+    if (!m_data.sSourceFolder.isEmpty()) {
+        listResult.append({m_data.sSourceFolder, tr("folder: C# project (decompiled)"), tr("source code")});
+    }
+
+    if (!m_data.sReportFileName.isEmpty()) {
+        listResult.append({m_data.sReportFileName, tr("this report"), sNotProgram});
+    }
+
+    return listResult;
 }
 
 bool HelperAssistant::isStillPacked() const
@@ -805,6 +930,7 @@ QString HelperAssistant::kindToString(KIND kind)
         case KIND_NET_RENAME: return tr("clean-up");
         case KIND_NET_DECOMPILE: return tr("source");
         case KIND_ANNOTATE: return tr("source");
+        case KIND_NET_STRINGS: return tr("clean-up");
         case KIND_SAVE: return tr("save");
         case KIND_REPORT: return tr("report");
     }
@@ -912,7 +1038,7 @@ bool HelperAssistant::runNext(XBinary::PDSTRUCT *pPdStruct)
             const STEP &other = m_data.listSteps.at(j);
 
             if ((other.nLayer == step.nLayer) && _isUnpackKind(other.kind) && (other.kind != KIND_REPAIR_UPX) && (other.status == STEP_DONE)) {
-                step.sResult += QString(" %1 ").arg(QChar(0x2192)) + tr("Not a problem: step %1 (%2) unpacked this layer instead.").arg(j + 1).arg(other.sTitle);
+                step.sResult += QString(" %1 ").arg(QChar(0x2192)) + tr("step %1 (%2) unpacked this layer instead.").arg(j + 1).arg(other.sTitle);
                 break;
             }
         }
@@ -956,10 +1082,17 @@ void HelperAssistant::_runStep(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
         case KIND_EXTERNAL_UPX: _runExternalUpx(&m_data.listSteps[nIndex], pPdStruct); break;
         case KIND_CHECK: _runCheck(nIndex, pPdStruct); break;  // may insert steps
         case KIND_MANUAL_GUIDE: {
-            m_data.listGuide = _buildManualGuide(m_data.current);
+            // the file to work on: the saved final file when there is one (same content as the newest step's)
+            STATE guideState = m_data.current;
+
+            if (!m_data.sFinalFileName.isEmpty()) {
+                guideState.sFileName = m_data.sFinalFileName;
+            }
+
+            m_data.listGuide = _buildManualGuide(guideState);
             STEP &step = m_data.listSteps[nIndex];
             step.status = STEP_DONE;
-            step.sResult = tr("%1 instructions written (shown below and in the report).").arg(m_data.listGuide.count());
+            step.sResult = tr("%1 instructions written.").arg(m_data.listGuide.count());
             step.listLog = m_data.listGuide;
             break;
         }
@@ -973,6 +1106,7 @@ void HelperAssistant::_runStep(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
         case KIND_NET_RENAME: _runNetRename(&m_data.listSteps[nIndex], pPdStruct); break;
         case KIND_NET_DECOMPILE: _runNetDecompile(&m_data.listSteps[nIndex], pPdStruct); break;
         case KIND_ANNOTATE: _runAnnotate(&m_data.listSteps[nIndex]); break;
+        case KIND_NET_STRINGS: _runNetStrings(&m_data.listSteps[nIndex], pPdStruct); break;
         case KIND_SAVE: _runSave(&m_data.listSteps[nIndex]); break;
         case KIND_REPORT: _runReport(&m_data.listSteps[nIndex]); break;
     }
@@ -1373,7 +1507,6 @@ void HelperAssistant::_runCleanup(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
     pStep->sResult = result.listLog.isEmpty() ? tr("Done.") : result.listLog.value((result.listLog.count() > 1) ? 1 : 0);
 
     if (pStep->bMayBreak) {
-        pStep->sResult += QString(" ") + tr("(May change how the program behaves.)");
     }
 
     _setCurrentFile(&m_data.current, sOutput);
@@ -1468,12 +1601,20 @@ void HelperAssistant::_runDecode(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
 void HelperAssistant::_runNetNames(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
 {
     const STATE &state = m_data.current;
-    HelperNetInfo::RESULT net = HelperNetInfo::analyze(state.sFileName, pPdStruct);
+    // names, markers and encrypted bodies as the obfuscator left them (after renaming, the copy has none to show: the
+    // rename table lists old and new names); the text strings as they are now (decrypted, only the ones code loads)
+    bool bRenamed = !m_data.sBeforeRename.isEmpty();
+    HelperNetInfo::RESULT net = HelperNetInfo::analyze(bRenamed ? m_data.sBeforeRename : state.sFileName, pPdStruct);
 
     if (!net.bIsValid) {
         pStep->status = STEP_FAILED;
         pStep->sResult = net.sError;
         return;
+    }
+
+    if (bRenamed) {
+        HelperNetInfo::RESULT current = HelperNetInfo::analyze(state.sFileName, pPdStruct);
+        net.listUserStrings = current.bIsValid ? current.listUserStrings : QStringList();
     }
 
     qint32 nObfuscated = 0;
@@ -1485,11 +1626,12 @@ void HelperAssistant::_runNetNames(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
         if (name.bObfuscated) {
             nObfuscated++;
 
-            if (names.listRows.count() < N_REPORT_NAMES) {
+            if (!bRenamed && (names.listRows.count() < N_REPORT_NAMES)) {
                 names.listRows.append({name.sKind, name.sOriginal, name.sAlias});
             }
 
-            if (pStep->listLog.count() < 15) {
+            // after renaming, the rename step's table has the real new names; stand-ins here would be a second naming
+            if (!bRenamed && (pStep->listLog.count() < 15)) {
                 pStep->listLog.append(QString("%1 %2 -> %3").arg(name.sKind, name.sOriginal, name.sAlias));
             }
         }
@@ -1501,10 +1643,29 @@ void HelperAssistant::_runNetNames(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
 
     // the packing signs of the probe (bundle, Costura, assemblies in resources, anti-tamper, invalid streams) join the markers
     for (const HelperNetClean::SIGN &sign : state.net.listSigns) {
-        HelperNetInfo::MARKER marker = {};
-        marker.sName = sign.sName;
-        marker.sDetails = sign.sDetails;
-        net.listMarkers.append(marker);
+        bool bKnown = false;
+
+        for (const HelperNetInfo::MARKER &existing : net.listMarkers) {
+            bKnown |= (existing.sName == sign.sName);  // both scans find Costura: once is enough
+        }
+
+        if (!bKnown) {
+            HelperNetInfo::MARKER marker = {};
+            marker.sName = sign.sName;
+            marker.sDetails = sign.sDetails;
+            net.listMarkers.append(marker);
+        }
+    }
+
+    // with Costura.Fody, its loader is the module initializer and its compressed libraries are the "encrypted" resources
+    if (state.net.nCostura > 0) {
+        for (HelperNetInfo::MARKER &marker : net.listMarkers) {
+            if (marker.sName.startsWith("Module initializer")) {
+                marker.sDetails += tr(" (Costura.Fody's loader)");
+            } else if (marker.sName.startsWith("Encrypted resources") && marker.sDetails.contains("costura.", Qt::CaseInsensitive)) {
+                marker.sDetails += tr(" (Costura.Fody's compressed libraries)");
+            }
+        }
     }
 
     if (!net.listMarkers.isEmpty()) {
@@ -1532,9 +1693,29 @@ void HelperAssistant::_runNetNames(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
         m_data.listDecoded.append(methods);
     }
 
+    // only the strings code still loads: after decryption the decryptors' old arguments (Base64 blobs...) stay in the heap unused
+    qint32 nUnused = 0;
+    bool bUsedValid = false;
+    const QStringList listUsed = HelperCil::usedUserStrings(state.sFileName, &bUsedValid);
+
+    if (bUsedValid) {
+        QStringList listKept;
+
+        for (const QString &sString : net.listUserStrings) {
+            if (listUsed.contains(sString)) {
+                listKept.append(sString);
+            } else {
+                nUnused++;
+            }
+        }
+
+        net.listUserStrings = listKept;
+    }
+
     if (!net.listUserStrings.isEmpty()) {
         HelperReport::EXTRA strings = {};
-        strings.sTitle = tr("The program's own text strings (#US heap)");
+        strings.sTitle = nUnused ? tr("The program's own text strings (#US heap, %1 unused left out)").arg(nUnused)
+                                 : tr("The program's own text strings (#US heap)");
         strings.listHeaders = {tr("String")};
 
         for (const QString &sString : net.listUserStrings) {
@@ -1548,9 +1729,9 @@ void HelperAssistant::_runNetNames(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
         m_data.listDecoded.append(strings);
     }
 
-    if (nObfuscated > 0) {
-        m_data.listWhatsLeft.append(tr("%1 .NET names are still scrambled in the file. Read the code in ILSpy (it never runs the file) with the readable "
-                                       "stand-ins from the report next to it.")
+    if ((nObfuscated > 0) && !bRenamed) {
+        m_data.listWhatsLeft.append(tr("%1 .NET names are still scrambled in the file. Read the code in ILSpy with the readable "
+                                       "stand-ins from the report.")
                                         .arg(nObfuscated));
     }
 
@@ -1560,7 +1741,8 @@ void HelperAssistant::_runNetNames(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
                          .arg(net.listNames.count())
                          .arg(net.listMarkers.count())
                          .arg(net.listUserStrings.count())
-                         .arg((nObfuscated > 0) ? tr(" with readable stand-ins") : QString());
+                         .arg((nObfuscated > 0) ? (bRenamed ? tr(" (renamed in the copy)") : tr(" with readable stand-ins"))
+                                                : QString());
 }
 
 void HelperAssistant::_runLibraries(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
@@ -1587,7 +1769,7 @@ void HelperAssistant::_runLibraries(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
 
     if (!result.listLibraries.isEmpty()) {
         HelperReport::EXTRA libraries = {};
-        libraries.sTitle = tr("Library code inside the file (recognised by signatures)");
+        libraries.sTitle = tr("Library code inside the file");
         libraries.listHeaders = {tr("Library"), tr("Functions recognised"), tr("Signature set")};
 
         for (const HelperLibSigs::LIBRARY &library : result.listLibraries) {
@@ -1672,7 +1854,7 @@ void HelperAssistant::_runAnnotate(STEP *pStep)
                          .arg(QFileInfo(result.sGhidraScript).fileName(), QFileInfo(result.sIdaScript).fileName());
 
     HelperReport::EXTRA extra = {};
-    extra.sTitle = tr("Annotation scripts (names and comments for Ghidra and IDA)");
+    extra.sTitle = tr("Ghidra / IDA scripts");
     extra.listHeaders = {tr("Script"), tr("How to run it")};
     extra.listRows.append({QDir::toNativeSeparators(result.sGhidraScript), tr("Ghidra: open the result file, let the analysis finish, then run the script from the Script Manager.")});
     extra.listRows.append({QDir::toNativeSeparators(result.sIdaScript), tr("IDA 7.4 or newer: open the result file, then File -> Script file.")});
@@ -1794,6 +1976,10 @@ void HelperAssistant::_runNetRename(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
     const STATE &state = m_data.current;
     QString sOutput = _newFileName("renamed");
     HelperNetClean::RENAME_RESULT result = HelperNetClean::rename(state.sFileName, sOutput, pPdStruct);
+
+    if (result.bSuccess) {
+        m_data.sBeforeRename = state.sFileName;  // the names step reports the names as the obfuscator left them
+    }
     pStep->listLog = result.listLog;
 
     if (!result.bSuccess) {
@@ -1826,6 +2012,54 @@ void HelperAssistant::_runNetRename(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
     pStep->sResult = tr("Renamed %1 name(s) (%2). Written to %3.").arg(result.nTotal).arg(listCounts.join(", ")).arg(QFileInfo(sOutput).fileName());
     m_data.listWhatsLeft.append(tr("The renamed copy is for reading: if the program looks up its own members by name at run time (reflection, serialization), "
                                    "the copy may not run. The original is unchanged."));
+}
+
+void HelperAssistant::_runNetStrings(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
+{
+    const STATE &state = m_data.current;
+    QString sOutput = _newFileName("strings");
+    HelperCil::RESULT result = HelperCil::decryptStrings(state.sFileName, sOutput, pPdStruct);
+    pStep->listLog = result.listLog;
+
+    if (!result.listFailed.isEmpty()) {
+        m_data.listWhatsLeft.append(tr("%1 encrypted string(s) could not be worked out statically and stay as decryptor calls.")
+                                        .arg(result.nFailed));
+
+        HelperReport::EXTRA failed = {};
+        failed.sTitle = tr(".NET decryptor calls left as they were");
+        failed.listHeaders = {tr("Where and why")};
+
+        for (const QString &sFailed : result.listFailed) {
+            failed.listRows.append({sFailed});
+        }
+
+        m_data.listDecoded.append(failed);
+    }
+
+    if (!result.bSuccess) {
+        QFile::remove(sOutput);
+        // nothing to decrypt is a finding, not a failure
+        pStep->status = (result.nCandidates == 0) ? STEP_SKIPPED : STEP_FAILED;
+        pStep->sResult = result.sError;
+        return;
+    }
+
+    HelperReport::EXTRA extra = {};
+    extra.sTitle = tr("Decrypted .NET strings");
+    extra.listHeaders = {tr("Method"), tr("IL offset"), tr("Decryptor"), tr("Text")};
+
+    for (const HelperCil::SITE &site : result.listSites) {
+        extra.listRows.append({site.sMethod, QString("IL_%1").arg(site.nOffset, 4, 16, QChar('0')), site.sDecryptor, site.sText});
+    }
+
+    m_data.listDecoded.append(extra);
+    _setCurrentFile(&m_data.current, sOutput);
+    pStep->status = STEP_DONE;
+    pStep->sOutput = sOutput;
+    pStep->sResult = tr("%1 string(s) decrypted and written in place of their decryptor calls%2. Written to %3.")
+                         .arg(result.listSites.count())
+                         .arg(result.nFailed ? tr("; %1 call(s) left as they were").arg(result.nFailed) : QString())
+                         .arg(QFileInfo(sOutput).fileName());
 }
 
 void HelperAssistant::_runNetDecompile(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
@@ -1989,8 +2223,7 @@ void HelperAssistant::_addRemainingClues()
         }
 
         if (!listLeftovers.isEmpty()) {
-            m_data.listWhatsLeft.append(tr("Sections left over from the packer are still in the file (%1). The unpacked program does not use them; they "
-                                           "only make the file look unusual to tools.")
+            m_data.listWhatsLeft.append(tr("Sections left over from the packer are still in the file (%1); the unpacked program does not use them.")
                                             .arg(listLeftovers.join(", ")));
         }
     }
@@ -2077,6 +2310,24 @@ void HelperAssistant::_runReport(STEP *pStep)
         listExtras.append(extra);
     }
 
+    QFileInfo fileInfo(m_original.sFileName);
+    QString sReport = QDir(m_sWorkFolder).filePath(QString("%1.assistant-report.html").arg(fileInfo.completeBaseName()));
+
+    {
+        HelperReport::EXTRA extra = {};
+        extra.sTitle = tr("Output versions: what this run wrote (in %1)").arg(QDir::toNativeSeparators(m_sWorkFolder));
+        extra.listHeaders = {tr("File"), tr("What it contains"), tr("Runs like the original?")};
+
+        for (const OUTPUT &output : getOutputs()) {
+            if (output.sPath != sReport) {
+                extra.listRows.append({QDir::toNativeSeparators(QDir(m_sWorkFolder).relativeFilePath(output.sPath)), output.sWhat, output.sRuns});
+            }
+        }
+
+        extra.listRows.append({QFileInfo(sReport).fileName(), tr("this report"), tr("not a program")});
+        listExtras.append(extra);
+    }
+
     {
         HelperReport::EXTRA extra = {};
         extra.sTitle = tr("What is left");
@@ -2127,8 +2378,6 @@ void HelperAssistant::_runReport(STEP *pStep)
         listExtras.append(extra);
     }
 
-    QFileInfo fileInfo(m_original.sFileName);
-    QString sReport = QDir(m_sWorkFolder).filePath(QString("%1.assistant-report.html").arg(fileInfo.completeBaseName()));
     QString sContent = HelperReport::build(HelperReport::FORMAT_HTML, m_original.sFileName, m_original.evidence, m_original.listRecords, listExtras);
 
     if (!HelperReport::save(sReport, sContent)) {
@@ -2180,7 +2429,7 @@ QStringList HelperAssistant::_buildManualGuide(const STATE &state) const
     if (evidence.bIsNET) {
         bool bPacked = _isPacked(state);
 
-        listResult.append(tr("Read the code first, without running anything: open %1 in ILSpy (free, maintained, it only reads the file), or the C# project "
+        listResult.append(tr("Read the code first, without running anything: open %1 in ILSpy (free), or the C# project "
                              "the assistant wrote. If the assistant renamed the scrambled names, read the renamed copy (*.clean.*): the report lists every "
                              "old and new name.")
                               .arg(sFile));

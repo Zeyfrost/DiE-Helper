@@ -209,13 +209,13 @@ QList<HelperAnnotate::ANNOTATION> HelperAnnotate::build(const INPUT &input, qint
     };
 
     if (input.nEntryPointRVA && (input.nEntryPointRVA < input.nSizeOfImage)) {
-        addComment(&at(input.nEntryPointRVA), tr("entry point: the program starts here"));
+        addComment(&at(input.nEntryPointRVA), tr("entry point"));
     }
 
     for (qint32 i = 0; i < input.listTlsRVAs.count(); i++) {
         ANNOTATION &annotation = at(input.listTlsRVAs.at(i));
         setLabel(&annotation, QString("tls_callback_%1").arg(i), true);
-        addComment(&annotation, tr("TLS callback: runs before the entry point (anti-debug checks often hide here)"));
+        addComment(&annotation, tr("TLS callback: runs before the entry point"));
     }
 
     for (qint32 i = 0; i < input.listStoppedTlsRVAs.count(); i++) {
@@ -226,8 +226,7 @@ QList<HelperAnnotate::ANNOTATION> HelperAnnotate::build(const INPUT &input, qint
 
         ANNOTATION &annotation = at(input.listStoppedTlsRVAs.at(i));
         setLabel(&annotation, QString("tls_callback_%1").arg(i), true);
-        addComment(&annotation, tr("TLS callback of the original file: it ran before the entry point there (anti-debug checks often hide here); "
-                                   "DiE-Helper stopped it in this copy"));
+        addComment(&annotation, tr("TLS callback (stopped in this copy)"));
     }
 
     for (const HelperLibSigs::MATCH &match : input.listLibraries) {
