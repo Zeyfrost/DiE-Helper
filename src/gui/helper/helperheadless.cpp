@@ -159,6 +159,18 @@ int HelperHeadless::run(const QStringList &listArguments)
                              .arg(payload.nOffset, 0, 16));
     }
 
+    // why: the signs behind the verdict, strongest first (neutral facts are left out)
+    for (const HelperEvidence::INDICATOR &indicator : assistant.getOriginalState().verdict.listIndicators) {
+        if ((indicator.nWeight > 0 && (indicator.category != HelperEvidence::CATEGORY_INFO)) || (indicator.sId == QString("code_test"))) {
+            listLines.append(QString("Sign: %1 | %2 | %3 | %4 | %5")
+                                 .arg(HelperEvidence::categoryToString(indicator.category))
+                                 .arg(indicator.nWeight)
+                                 .arg(indicator.sId, _oneLine(indicator.sTitle), _oneLine(indicator.sDetails)));
+        }
+    }
+
+    listLines.append(QString("Code: %1").arg(evidence.bCodeUnreadable ? "not readable" : (evidence.bCodeReadable ? "readable" : (evidence.bNoCode ? "none" : "not tested or mixed"))));
+    listLines.append(QString("Scores: packing %1, obfuscation %2").arg(assistant.getOriginalState().verdict.nPackingScore).arg(assistant.getOriginalState().verdict.nObfuscationScore));
     listLines.append(QString("Before: %1").arg(assistant.getOriginalState().verdict.sShort));
     listLines.append(QString("Plan: %1").arg(_oneLine(assistant.getHeadline())));
 

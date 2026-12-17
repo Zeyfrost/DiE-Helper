@@ -43,6 +43,7 @@ bar, the plan beside a details panel, and the evidence list (collapsible).
 - **Verdict line:**
   - *PACKED / PROTECTED: \<name\>* when DiE has a signature for the packer
   - *LIKELY PACKED - unknown packer* when it does not but the file evidence says so
+  - *PROTECTED: Microsoft Warbird* for Windows files where only some functions are encrypted
   - an *OBFUSCATION: ...* / *ANTI-ANALYSIS: ...* line naming what was found
   - scores (packing, obfuscation/anti-analysis, 0-100), PE32/64, EXE/DLL, .NET, file entropy
 - **Section map:** the PE layout drawn to scale.
@@ -56,14 +57,17 @@ bar, the plan beside a details panel, and the evidence list (collapsible).
 - **Evidence**, ranked (strongest first; click a row for an explanation, the *Location* cell to open hex/disasm there):
   - **DiE's own detections**, including heuristic reasons and which signature file matched (main or custom DB)
   - **YARA:** DiE's packer rules (`yara_rules/packer.yar`); a match at the entry point counts as a packing sign
-  - **Packing:** high-entropy sections, EP in last / RWX / non-first section, virtual-only and empty sections,
+  - **Packing:** code sections that hold no machine code (almost no call leads into the program's own functions:
+    compressed or encrypted, also when only part of it is; a one-byte key is found and named), high-entropy sections, EP in last / RWX / non-first section, virtual-only and empty sections,
     raw << virtual size, imports rebuilt at run time (LoadLibrary+GetProcAddress only), PUSHAD / `call $+5` stubs,
     unusual section names, high-entropy overlay
-  - **Obfuscation:** dynamic API resolution, very few strings, elevated code entropy, decryption APIs, programs hidden in encoded form,
+  - **Obfuscation:** dynamic API resolution, very few strings, elevated code entropy, decryption APIs, programs hidden in encoded form, encrypted data in resources,
     **obfuscated .NET type/method names** (invisible / look-alike / 1-letter names, read from CLI metadata)
   - **Anti-analysis:** anti-debug APIs, timing checks, injection APIs, **TLS callbacks** (code before EP), window/process enumeration
   - When the file is packed, facts that are just side effects of packing (few strings, GetProcAddress) are
     marked *expected while the file is packed* and do not count as obfuscation.
+  - When the code is readable, dense data (pictures, compressed resources, the digital signature) and other weak
+    signs count little, so ordinary programs are not called packed.
 - **About this packer**: the hint for the detected packer from `helper/hints.json`, shown by the Assistant with its unpack steps.
   It covers what it does, the OEP pattern, what to try first, tools, pitfalls, notes, and DLL-specific advice for DLLs.
   - Unknown packers get the generic method.

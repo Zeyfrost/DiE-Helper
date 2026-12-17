@@ -696,7 +696,16 @@ QString HelperPackingView::_getIndicatorHtml(const HelperEvidence::INDICATOR &in
         default: sMeaning = tr("A neutral fact about the file, shown for context."); break;
     }
 
-    if (indicator.sId == QString("hidden_program")) {
+    if (indicator.sId == QString("code_one_byte_key")) {
+        sMeaning = tr("Code of this program is stored encrypted with a single byte. The Helper tried all keys: with this one, the decoded call instructions lead "
+                      "into the program's own code, which does not happen by chance. The program decodes itself when it starts.");
+    } else if (indicator.sId == QString("code_not_readable")) {
+        sMeaning = tr("In ordinary programs most call instructions lead to other functions of the same program. Here almost none do, so these bytes are not machine "
+                      "code yet: the code is compressed or encrypted and is restored when the program starts.");
+    } else if (indicator.sId == QString("code_partly_not_readable")) {
+        sMeaning = tr("A large part of the code section holds no machine code. Ordinary programs keep some tables there, but not this much: part of the code is "
+                      "probably encrypted or protected.");
+    } else if (indicator.sId == QString("hidden_program")) {
         sMeaning = tr("A complete program is stored inside this file in encoded form. Ordinary programs have no reason to do that; droppers do it to get a "
                       "second program past a virus scanner and start it later. Export -> Extract hidden programs saves it so that it cannot be started by a click.");
     } else if (indicator.sId == QString("embedded_program")) {

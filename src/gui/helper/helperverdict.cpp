@@ -3,6 +3,7 @@
 #include "helperverdict.h"
 
 #include <QDir>
+#include <QRegularExpression>
 #include <QSet>
 #include <algorithm>
 
@@ -10,6 +11,7 @@
 
 static const qint32 N_WEIGHT_DETECTION = 50;            // a named signature match from DiE
 static const qint32 N_WEIGHT_DETECTION_HEURISTIC = 20;  // a DiE heuristic match
+static const qint32 N_WEIGHT_HEURISTIC_MINOR = 5;       // ... for each reason that is only unusual
 
 static void _rank(QList<HelperEvidence::INDICATOR> *pList)
 {
@@ -55,6 +57,75 @@ QString HelperVerdict::getRecordTitle(const XScanEngine::SCANSTRUCT &scanStruct)
     return sResult;
 }
 
+// every reason of a heuristic detection ("a + b - signature x") is about the data after the image
+static bool _onlyAboutOverlay(const QString &sDetails)
+{
+    const QStringList listReasons = sDetails.section(QString(" - signature "), 0, 0).split(QString(" + "), Qt::SkipEmptyParts);
+
+    for (const QString &sReason : listReasons) {
+        if (!sReason.contains("overlay", Qt::CaseInsensitive)) {
+            return false;
+        }
+    }
+
+    return !listReasons.isEmpty();
+}
+
+// DiE's generic heuristic gives its reasons ("a + b + c"). Some are signs of packing; others are only unusual and common
+// in ordinary programs (measured on 900 installed ones). Those count a little each, so that only several of them matter
+static qint32 _heuristicWeight(const QString &sReasons, qint32 nFull)
+{
+    static const QRegularExpression regExpMinor(
+        "^(Custom DOS|No IAT|Empty IAT|Empty EAT|No EAT|Phantom EAT|Strange exports|No-SEH|Section names repeating|Text section is not first|Only one section|"
+        "Anti-debug|High entropy VA without ASLR|ASLR with stripped relocs|Sections like Nullsoft|Sections like a protector|Recurring import names|Embedded PE|Base of code mismatch|SFX|"
+        "Short names|Watermark|Modified build info|Modified managed EP|CLR constructor|Virtualization|Anti-ILDASM|Strange EP position|"
+        ".* has wrong (offset|size)|.* zero padding)",
+        QRegularExpression::CaseInsensitiveOption);
+    const QStringList listReasons = sReasons.split(QString(" + "), Qt::SkipEmptyParts);
+    qint32 nResult = 0;
+
+    for (const QString &sReason : listReasons) {
+        if (!regExpMinor.match(sReason.trimmed()).hasMatch()) {
+            return nFull;  // a real sign among them
+        }
+
+        nResult += N_WEIGHT_HEURISTIC_MINOR;
+    }
+
+    return listReasons.isEmpty() ? nFull : qMin(nResult, nFull);
+}
+
+// DiE rules that also match ordinary files: VMProtect's "DS" only counts bit instructions near the entry point, and the
+// Warbird rule for drivers takes PAGEVRFY (the Driver Verifier's code) for a sign. Doubtful when the code is readable and
+// the protector's own sections are missing
+static bool _isDoubtful(const XScanEngine::SCANSTRUCT &record, const HelperEvidence::RESULT &evidence)
+{
+    if (!evidence.bCodeReadable || record.bIsHeuristic || record.bIsAHeuristic) {
+        return false;
+    }
+
+    static const QRegularExpression regExpWarbird("^(\\?g_Encry.*|PROTDATA|PAGEwx[1-6])$");
+    bool bUnusual = false;
+    bool bWarbird = false;
+
+    for (const HelperEvidence::SECTION &section : evidence.listSections) {
+        if (section.nIndex >= 0) {
+            bUnusual = bUnusual || section.bIsUnusualName;
+            bWarbird = bWarbird || regExpWarbird.match(section.sName).hasMatch();
+        }
+    }
+
+    if (record.sName.contains("VMProtect", Qt::CaseInsensitive)) {
+        return (record.sInfo == QString("DS")) && !bUnusual;
+    }
+
+    if (record.sName.contains("Warbird", Qt::CaseInsensitive)) {
+        return !bWarbird;
+    }
+
+    return false;
+}
+
 QList<HelperEvidence::INDICATOR> HelperVerdict::getDetectionIndicators(const QList<XScanEngine::SCANSTRUCT> &listRecords)
 {
     // DiE's own detections are the strongest evidence; heuristic ones carry their reasons in sInfo
@@ -81,6 +152,11 @@ QList<HelperEvidence::INDICATOR> HelperVerdict::getDetectionIndicators(const QLi
         indicator.category = bIsAnti ? HelperEvidence::CATEGORY_ANTIANALYSIS : (bIsObfuscator ? HelperEvidence::CATEGORY_OBFUSCATION : HelperEvidence::CATEGORY_PACKING);
         indicator.severity = bIsHeuristic ? HelperEvidence::SEVERITY_MEDIUM : HelperEvidence::SEVERITY_HIGH;
         indicator.nWeight = bIsHeuristic ? N_WEIGHT_DETECTION_HEURISTIC : N_WEIGHT_DETECTION;
+
+        if (bIsHeuristic && !record.sInfo.isEmpty()) {
+            indicator.nWeight = _heuristicWeight(record.sInfo, N_WEIGHT_DETECTION_HEURISTIC);
+            indicator.severity = (indicator.nWeight < 15) ? HelperEvidence::SEVERITY_LOW : HelperEvidence::SEVERITY_MEDIUM;
+        }
         indicator.sTitle = QString("DiE: %1").arg(getRecordTitle(record));
 
         QStringList listDetails;
@@ -153,9 +229,91 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         }
     }
 
+    bool bWarbirdDoubtful = false;
+
+    for (const XScanEngine::SCANSTRUCT &record : listRecords) {
+        if (!_isDoubtful(record, evidence)) {
+            continue;
+        }
+
+        bWarbirdDoubtful = bWarbirdDoubtful || record.sName.contains("Warbird", Qt::CaseInsensitive);
+
+        for (HelperEvidence::INDICATOR &indicator : listDetections) {
+            if (indicator.sTitle == QString("DiE: %1").arg(getRecordTitle(record))) {
+                indicator.severity = HelperEvidence::SEVERITY_LOW;
+                indicator.nWeight = N_WEIGHT_HEURISTIC_MINOR;
+                indicator.sDetails += tr(" (doubtful: the code is readable and the protector's own sections are missing)");
+            }
+        }
+    }
+
+    if (bWarbirdDoubtful) {
+        for (HelperEvidence::INDICATOR &indicator : listDetections) {
+            const QStringList listReasons = indicator.sDetails.section(QString(" - signature "), 0, 0).split(QString(" + "), Qt::SkipEmptyParts);
+
+            if ((indicator.nWeight == N_WEIGHT_DETECTION_HEURISTIC) && listReasons.contains(QString("Sections like Warbird"))) {
+                QStringList listOther = listReasons;
+                listOther.removeAll(QString("Sections like Warbird"));
+                indicator.nWeight = qMin(N_WEIGHT_DETECTION_HEURISTIC,
+                                         N_WEIGHT_HEURISTIC_MINOR + (listOther.isEmpty() ? 0 : _heuristicWeight(listOther.join(QString(" + ")), N_WEIGHT_DETECTION_HEURISTIC)));
+                indicator.severity = (indicator.nWeight < 15) ? HelperEvidence::SEVERITY_LOW : HelperEvidence::SEVERITY_MEDIUM;
+            }
+        }
+    }
+
+    if (evidence.bCodeReadable || evidence.bNoCode || (evidence.bIsNET && !evidence.listDenseNotRandom.isEmpty())) {
+        QSet<QString> stData;
+
+        for (const QString &sName : evidence.listDenseNotRandom) {
+            stData.insert(sName);
+        }
+
+        for (const HelperEvidence::SECTION &section : evidence.listSections) {
+            if ((section.nIndex >= 0) && !section.bExecute && (evidence.bCodeReadable || evidence.bNoCode)) {
+                stData.insert(section.sName);
+            }
+        }
+
+        for (HelperEvidence::INDICATOR &indicator : listDetections) {
+            if ((indicator.nWeight == N_WEIGHT_DETECTION_HEURISTIC) && (indicator.category == HelperEvidence::CATEGORY_PACKING)) {
+                static const QRegularExpression regExpCompressed("^Section #\\d+ \\(\"(.*)\"\\) compressed$");
+                static const QRegularExpression regExpInit("^Section #\\d+ \\(\"INIT\"\\) has RWX$");
+                QStringList listOther;
+                qint32 nRepeated = 0;
+
+                for (const QString &sReason : indicator.sDetails.section(QString(" - signature "), 0, 0).split(QString(" + "), Qt::SkipEmptyParts)) {
+                    const QRegularExpressionMatch match = regExpCompressed.match(sReason);
+
+                    if ((match.hasMatch() && stData.contains(match.captured(1))) || regExpInit.match(sReason).hasMatch()) {
+                        nRepeated++;
+                    } else {
+                        listOther.append(sReason);
+                    }
+                }
+
+                if (nRepeated) {
+                    indicator.nWeight = qMin(N_WEIGHT_DETECTION_HEURISTIC, 3 + (listOther.isEmpty() ? 0 : _heuristicWeight(listOther.join(QString(" + ")), N_WEIGHT_DETECTION_HEURISTIC)));
+                    indicator.severity = (indicator.nWeight < 15) ? HelperEvidence::SEVERITY_LOW : HelperEvidence::SEVERITY_MEDIUM;
+                }
+            }
+        }
+    }
+
     // DiE calls PyInstaller a packer; it is a wrapper around byte code, and no native code is compressed. (A real packer
     // on top of it is still named by its own detection.)
     const bool bPyInstaller = (evidence.wrapper.format == HelperWrapper::FORMAT_PYINSTALLER);
+
+    if (evidence.bOverlayIsSignature && !bPyInstaller) {
+        // "Overlay high entropy" / "Strange overlay" is the digital signature
+        for (HelperEvidence::INDICATOR &indicator : listDetections) {
+            if ((indicator.category == HelperEvidence::CATEGORY_PACKING) && (indicator.severity != HelperEvidence::SEVERITY_HIGH) && _onlyAboutOverlay(indicator.sDetails)) {
+                indicator.category = HelperEvidence::CATEGORY_INFO;
+                indicator.severity = HelperEvidence::SEVERITY_INFO;
+                indicator.nWeight = 0;
+                indicator.sDetails += tr(" (the digital signature)");
+            }
+        }
+    }
 
     if (bPyInstaller) {
         for (HelperEvidence::INDICATOR &indicator : listDetections) {
@@ -169,20 +327,11 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
 
             // DiE's heuristic on the data after the image: that is PyInstaller's archive. Only when every reason it gives
             // ("a + b") is about the overlay
-            if ((indicator.category == HelperEvidence::CATEGORY_PACKING) && (indicator.severity != HelperEvidence::SEVERITY_HIGH)) {
-                const QStringList listReasons = indicator.sDetails.section(QString(" - signature "), 0, 0).split(QString(" + "), Qt::SkipEmptyParts);
-                bool bOverlayOnly = !listReasons.isEmpty();
-
-                for (const QString &sReason : listReasons) {
-                    bOverlayOnly = bOverlayOnly && sReason.contains("overlay", Qt::CaseInsensitive);
-                }
-
-                if (bOverlayOnly) {
-                    indicator.category = HelperEvidence::CATEGORY_INFO;
-                    indicator.severity = HelperEvidence::SEVERITY_INFO;
-                    indicator.nWeight = 0;
-                    indicator.sDetails += tr(" (PyInstaller's archive)");
-                }
+            if ((indicator.category == HelperEvidence::CATEGORY_PACKING) && (indicator.severity != HelperEvidence::SEVERITY_HIGH) && _onlyAboutOverlay(indicator.sDetails)) {
+                indicator.category = HelperEvidence::CATEGORY_INFO;
+                indicator.severity = HelperEvidence::SEVERITY_INFO;
+                indicator.nWeight = 0;
+                indicator.sDetails += tr(" (PyInstaller's archive)");
             }
         }
     }
@@ -195,7 +344,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     for (qint32 i = 0; i < listRecords.count(); i++) {
         const XScanEngine::SCANSTRUCT &record = listRecords.at(i);
 
-        if (record.sName.isEmpty() || record.bIsHeuristic || record.bIsAHeuristic) {
+        if (record.sName.isEmpty() || record.bIsHeuristic || record.bIsAHeuristic || _isDoubtful(record, evidence)) {
             continue;
         }
 
@@ -254,7 +403,19 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     QString sShort;
     QString sTabTitle;
 
-    if (!result.listNamedPackers.isEmpty()) {
+    bool bOnlyWarbird = !result.listNamedPackers.isEmpty();
+
+    for (const QString &sName : result.listNamedPackers) {
+        bOnlyWarbird = bOnlyWarbird && sName.contains("Warbird", Qt::CaseInsensitive);
+    }
+
+    if (bOnlyWarbird) {
+        // Windows' own protection: some functions are encrypted, the rest of the program is ordinary
+        sHeadline = tr("PROTECTED: %1 - parts of the code are encrypted, the program itself is not packed").arg(result.listNamedPackers.join(", "));
+        sShort = tr("Protected: %1 (parts of the code)").arg(result.listNamedPackers.join(", "));
+        sTabTitle = tr("Packing: %1").arg(result.listNamedPackers.first());
+        result.level = LEVEL_PACKED;
+    } else if (!result.listNamedPackers.isEmpty()) {
         sHeadline = tr("PACKED / PROTECTED: %1").arg(result.listNamedPackers.join(", "));
         sShort = tr("Packed: %1").arg(result.listNamedPackers.join(", "));
         sTabTitle = tr("Packing: %1").arg(result.listNamedPackers.first());

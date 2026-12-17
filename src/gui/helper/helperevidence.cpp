@@ -2,9 +2,12 @@
 #include "helperevidence.h"
 
 #include <QFile>
+#include <QHash>
 #include <QSet>
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 
 #include "helpercil.h"
 #include "helperlibsigs.h"
@@ -83,7 +86,7 @@ static bool _isUnusualSectionName(const QString &sName)
     static const QSet<QString> setStandard = {".text",   ".data",   ".rdata",  ".bss",    ".idata",   ".edata",  ".pdata",  ".rsrc",   ".reloc",
                                               ".tls",    ".CRT",    ".didat",  ".gfids",  ".00cfg",   ".xdata",  ".textbss", ".sdata",  "CODE",
                                               "DATA",    "BSS",     ".itext",  ".orpc",   "_RDATA",   ".retplne", ".voltbl", ".didata", ".fptable",
-                                              ".gehcont", ".eh_fram", ".buildid", ".symtab", ".rodata"};
+                                              ".gehcont", ".eh_fram", ".buildid", ".symtab", ".rodata", ".qtmetad"};
 
     bool bResult = true;
 
@@ -95,9 +98,16 @@ static bool _isUnusualSectionName(const QString &sName)
     return bResult;
 }
 
+// section names of Windows' own tools: drivers (PAGE..., INIT), control flow guard, hot patching
+static bool _isWindowsSectionName(const QString &sName)
+{
+    return sName.startsWith("PAGE") || (sName == "INIT") || (sName == "GFIDS") || (sName == "fothk") || (sName == "NONPAGE") || (sName == "ALMOSTRO") || (sName == "INITDATA") ||
+           (sName == "INITKDBG") || (sName == "MINIEX") || (sName == "CFGRO") || (sName == ".guids") || (sName == ".ndata");
+}
+
 static bool _isBssLikeName(const QString &sName)
 {
-    return (sName == ".bss") || (sName == "BSS") || (sName == ".textbss") || (sName == ".data") || (sName == "DATA") || (sName == ".tls") || (sName == ".CRT");
+    return (sName == ".bss") || (sName == "BSS") || (sName == ".textbss") || (sName == ".data") || (sName == "DATA") || (sName == ".tls") || (sName == ".CRT") || (sName == ".ndata");
 }
 
 static QString _escapeName(const QString &sName)
@@ -305,6 +315,329 @@ static QStringList _presentFunctions(const QSet<QString> &setFunctions, const QS
     return listResult;
 }
 
+// data that is random-looking for an ordinary reason: pictures, archives, sound, fonts, compressed streams; some programs
+// put a size field of 4 or 8 bytes in front
+static bool _isKnownCompressedFormat(const QByteArray &baStart)
+{
+    static const QList<QByteArray> listMagic = {QByteArray("\x89PNG"), QByteArray("\xFF\xD8\xFF"), QByteArray("GIF8"), QByteArray("PK\x03\x04"), QByteArray("MSCF"),
+                                                QByteArray("7z\xBC\xAF"), QByteArray("Rar!"), QByteArray("\x1F\x8B"), QByteArray("\xFD\x37zXZ"), QByteArray("OggS"),
+                                                QByteArray("ID3"), QByteArray("\xFF\xFB"), QByteArray("RIFF"), QByteArray("wOFF"), QByteArray("wOF2"), QByteArray("BZh"),
+                                                QByteArray("\x28\xB5\x2F\xFD"), QByteArray("\x04\x22\x4D\x18"), QByteArray("\x00\x00\x01\x00", 4), QByteArray("\xD0\xCF\x11\xE0"),
+                                                QByteArray("fLaC"), QByteArray("SZDD"), QByteArray("MZ"), QByteArray("\x5D\x00\x00", 3), QByteArray("DDS "), QByteArray("MSWIM")};
+
+    for (qint32 nSkip : {0, 4, 8}) {
+        const QByteArray baPart = baStart.mid(nSkip);
+
+        for (const QByteArray &baMagic : listMagic) {
+            if (baPart.startsWith(baMagic)) {
+                return true;
+            }
+        }
+
+        // a zlib stream: its first two bytes are a multiple of 31
+        if ((baPart.size() >= 2) && (baPart.at(0) == 0x78) && ((((quint8)baPart.at(0) << 8) | (quint8)baPart.at(1)) % 31 == 0)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// Is a code section ordinary machine code? In x86/x64 code most E8 bytes are "call rel32" instructions, and the target
+// lies in the program's own code. In compressed or encrypted bytes the distance is random and almost never does.
+// Measured on 602 code sections of 900 installed programs: the lowest share was 0.15; packed or encrypted code (UPX, XOR
+// loops, random data): 0.05 at most. Entropy cannot tell this: XOR-ed code has the entropy of plain code.
+namespace {
+struct CODETEST {
+    qint32 nCalls;  // E8 bytes with a distance behind them
+    qint32 nGood;   // ... that lead into an executable section
+    qint32 nPieces;         // 8 KB pieces of the section
+    qint32 nRandomPieces;   // ... with enough such bytes, of which almost none is a call: no code there
+    qint32 nSmallPieces;    // 4 KB pieces of the section
+    qint32 nDensePieces;    // ... that look like random data
+    qint32 nKey;            // one-byte key that turns unreadable pieces into calls to the program's own code, or 0
+    bool bKeyIsAdd;         // the key was added, not XOR-ed
+    qint32 nKeyTargets;     // different places these decoded calls lead to
+    double randomShare() const { return qMax(nPieces ? (double)nRandomPieces / nPieces : 0.0, denseShare()); }
+    double denseShare() const { return nSmallPieces ? (double)nDensePieces / nSmallPieces : 0.0; }
+    double share() const { return nCalls ? (double)nGood / nCalls : 0.0; }
+};
+}  // namespace
+
+static const qint32 N_CODE_MIN_CALLS = 30;       // fewer say nothing
+static const double D_CODE_UNREADABLE = 0.08;
+static const double D_CODE_READABLE = 0.35;
+static const qint64 N_CODE_SAMPLE = 1024 * 1024;  // per section
+static const qint32 N_CODE_PIECE = 8192;
+static const qint32 N_CODE_PIECE_MIN_CALLS = 16;  // random bytes hold 32 per piece on average
+// ordinary programs have tables inside their code (codecs, cryptography), up to a quarter of it on the same 900 files; the
+// only ones above a third were protected (VMProtect, Warbird)
+static const double D_CODE_PARTLY_UNREADABLE = 0.35;
+// pieces of random-looking data: at most 14% of the code in 1060 ordinary programs
+static const qint32 N_CODE_SMALL_PIECE = 4096;
+static const double D_CODE_PIECE_RANDOM = 7.9;
+static const double D_CODE_PARTLY_RANDOM = 0.25;
+// .NET: random-looking 4 KB pieces that are no picture or archive. Measured on 879 .NET programs: 3 had 4 or more
+// (unknown compressed data); of 60 copies with encrypted resources, 51 did
+static const qint32 N_NET_LOOSE_RANDOM = 4;
+// decoded calls: no ordinary program of the same 1100 had more than 11 targets at this share
+static const qint32 N_CODE_KEY_MIN_TARGETS = 15;
+static const double D_CODE_KEY_SHARE = 0.6;
+// real code calls the same functions again and again: of the decoded calls, at least this share must lead to a place that
+// is called more than once (or by the plain code). Measured: encrypted code 0.88 in the middle, almost always above 0.3;
+// accidental hits in plain code and tables (absolute addresses that contain the key byte) 0.01 at most
+static const double D_CODE_KEY_REPEATED = 0.3;
+
+static double _bytesEntropy(const quint8 *p, qint64 nSize)
+{
+    qint64 nCounts[256] = {};
+
+    for (qint64 i = 0; i < nSize; i++) {
+        nCounts[p[i]]++;
+    }
+
+    double dResult = 0;
+
+    for (qint64 nCount : nCounts) {
+        if (nCount) {
+            const double dShare = (double)nCount / nSize;
+            dResult -= dShare * std::log2(dShare);
+        }
+    }
+
+    return dResult;
+}
+
+// Pictures and archives whose end can be found (PNG, JPEG, ZIP): their bytes look random for an ordinary reason
+static QList<QPair<qint64, qint64>> _knownDataRanges(const QByteArray &baData)
+{
+    QList<QPair<qint64, qint64>> listResult;
+    const quint8 *p = (const quint8 *)baData.constData();
+    const qint64 nSize = baData.size();
+    const QByteArray baPng("\x89PNG\r\n\x1A\n", 8);
+    const QByteArray baZip("PK\x03\x04", 4);
+    const qint32 nMaxRanges = 20000;
+
+    for (qint64 i = baData.indexOf(baPng); (i != -1) && (listResult.count() < nMaxRanges); i = baData.indexOf(baPng, i + 8)) {
+        qint64 n = i + 8;
+
+        while (n + 12 <= nSize) {
+            const quint32 nLength = ((quint32)p[n] << 24) | ((quint32)p[n + 1] << 16) | ((quint32)p[n + 2] << 8) | p[n + 3];
+            const bool bEnd = (memcmp(p + n + 4, "IEND", 4) == 0);
+            n += 12 + (qint64)nLength;
+
+            if (bEnd || (nLength > nSize)) {
+                break;
+            }
+        }
+
+        listResult.append(qMakePair(i, qMin(n, nSize)));
+    }
+
+    for (qint64 i = baData.indexOf(QByteArray("\xFF\xD8\xFF", 3)); (i != -1) && (i + 4 <= nSize) && (listResult.count() < nMaxRanges);
+         i = baData.indexOf(QByteArray("\xFF\xD8\xFF", 3), i + 3)) {
+        if (((p[i + 3] >= 0xE0) && (p[i + 3] <= 0xEF)) || (p[i + 3] == 0xDB)) {
+            const qint64 nEnd = baData.indexOf(QByteArray("\xFF\xD9", 2), i + 4);
+
+            if (nEnd != -1) {
+                listResult.append(qMakePair(i, nEnd + 2));
+            }
+        }
+    }
+
+    for (qint64 i = baData.indexOf(baZip); (i != -1) && (i + 30 <= nSize) && (listResult.count() < nMaxRanges); i = baData.indexOf(baZip, i + 4)) {
+        const quint16 nFlags = p[i + 6] | (p[i + 7] << 8);
+        const quint32 nCompressed = p[i + 18] | (p[i + 19] << 8) | (p[i + 20] << 16) | ((quint32)p[i + 21] << 24);
+        const quint16 nNameLength = p[i + 26] | (p[i + 27] << 8);
+        const quint16 nExtraLength = p[i + 28] | (p[i + 29] << 8);
+
+        if (nCompressed && !(nFlags & 8)) {
+            listResult.append(qMakePair(i, qMin(nSize, i + 30 + nNameLength + nExtraLength + (qint64)nCompressed)));
+        }
+    }
+
+    return listResult;
+}
+
+// random-looking 4 KB pieces that are no picture or archive
+static qint32 _countLooseRandomPieces(const QByteArray &baData)
+{
+    QByteArray baCovered(baData.size(), 0);
+
+    for (const QPair<qint64, qint64> &range : _knownDataRanges(baData)) {
+        memset(baCovered.data() + range.first, 1, range.second - range.first);
+    }
+
+    qint32 nResult = 0;
+
+    for (qint64 n = 0; n + N_CODE_SMALL_PIECE <= baData.size(); n += N_CODE_SMALL_PIECE) {
+        if (baCovered.mid(n, N_CODE_SMALL_PIECE).count('\x01') >= N_CODE_SMALL_PIECE / 2) {
+            continue;
+        }
+
+        nResult += (_bytesEntropy((const quint8 *)baData.constData() + n, N_CODE_SMALL_PIECE) >= D_CODE_PIECE_RANDOM) ? 1 : 0;
+    }
+
+    return nResult;
+}
+
+// Code XOR-ed with one byte, or with one byte added, keeps its entropy. But every byte that could be a hidden E8 names its
+// own key, so one pass tries all 255: with the right key most decoded calls lead into the program's own code. Only pieces
+// without any call or jump of the plain kind are looked at; jump tables and lists of addresses would give false hits.
+static void _findCodeKey(const QByteArray &baCode, qint64 nRVA, const QList<HelperEvidence::SECTION> &listSections, CODETEST *pResult)
+{
+    const quint8 *p = (const quint8 *)baCode.constData();
+    const qint64 nCount = baCode.size() - 4;
+
+    auto isOwnCode = [&listSections](qint64 nTarget) {
+        for (const HelperEvidence::SECTION &section : listSections) {
+            if (section.bExecute && (nTarget >= section.nRVA) && (nTarget < section.nRVA + qMax(section.nVirtualSize, section.nRawSize))) {
+                return true;
+            }
+        }
+
+        return false;
+    };
+    auto target = [p, nRVA](qint64 n, quint8 nKey, bool bAdd) {
+        quint32 nDistance = 0;
+
+        for (qint32 i = 0; i < 4; i++) {
+            nDistance |= (quint32)(quint8)(bAdd ? (p[n + 1 + i] - nKey) : (p[n + 1 + i] ^ nKey)) << (8 * i);
+        }
+
+        return nRVA + n + 5 + (qint32)nDistance;
+    };
+
+    QSet<qint64> stPlainTargets;  // where the plain calls lead
+
+    for (qint64 n = 0; n < nCount; n++) {
+        if (p[n] == 0xE8) {
+            const qint64 nTarget = target(n, 0, false);
+
+            if (isOwnCode(nTarget)) {
+                stPlainTargets.insert(nTarget);
+            }
+        }
+    }
+
+    QList<qint64> listPieces;  // start of every piece without plain code
+
+    for (qint64 nStart = 0; nStart < nCount; nStart += N_CODE_SMALL_PIECE) {
+        qint32 nPlain = 0;
+
+        for (qint64 n = nStart; (n < qMin(nStart + N_CODE_SMALL_PIECE, nCount)) && (nPlain <= 2); n++) {
+            nPlain += (((p[n] == 0xE8) || (p[n] == 0xE9)) && isOwnCode(target(n, 0, false))) ? 1 : 0;
+        }
+
+        if (nPlain <= 2) {
+            listPieces.append(nStart);
+        }
+    }
+
+    for (bool bAdd : {false, true}) {
+        qint32 nCalls[256] = {};
+        qint32 nGood[256] = {};
+        auto forEach = [&](auto function) {
+            for (qint64 nStart : listPieces) {
+                for (qint64 n = nStart; n < qMin(nStart + N_CODE_SMALL_PIECE, nCount); n++) {
+                    function(n, (quint8)(bAdd ? (p[n] - 0xE8) : (p[n] ^ 0xE8)));
+                }
+            }
+        };
+        // four equal bytes are filler, no distance
+        auto isGood = [&](qint64 n, quint8 nKey) {
+            return !((p[n + 1] == p[n + 2]) && (p[n + 2] == p[n + 3]) && (p[n + 3] == p[n + 4])) && isOwnCode(target(n, nKey, bAdd));
+        };
+
+        forEach([&](qint64 n, quint8 nKey) {
+            nCalls[nKey]++;
+            nGood[nKey] += (nKey && isGood(n, nKey)) ? 1 : 0;
+        });
+
+        for (qint32 nKey = 1; nKey < 256; nKey++) {
+            if ((nGood[nKey] < N_CODE_KEY_MIN_TARGETS) || (nGood[nKey] < D_CODE_KEY_SHARE * nCalls[nKey])) {
+                continue;
+            }
+
+            QHash<qint64, qint32> mapTargets;
+            forEach([&](qint64 n, quint8 nFound) {
+                if ((nFound == nKey) && isGood(n, nFound)) {
+                    mapTargets[target(n, nFound, bAdd)]++;
+                }
+            });
+
+            qint32 nRepeated = 0;
+            qint32 nAll = 0;
+
+            for (auto it = mapTargets.constBegin(); it != mapTargets.constEnd(); ++it) {
+                nAll += it.value();
+                nRepeated += ((it.value() >= 2) || stPlainTargets.contains(it.key())) ? it.value() : 0;
+            }
+
+            if ((mapTargets.count() >= N_CODE_KEY_MIN_TARGETS) && (nRepeated >= D_CODE_KEY_REPEATED * nAll) && (mapTargets.count() > pResult->nKeyTargets)) {
+                pResult->nKey = nKey;
+                pResult->bKeyIsAdd = bAdd;
+                pResult->nKeyTargets = mapTargets.count();
+            }
+        }
+    }
+}
+
+static CODETEST _testCode(XPE *pPE, const HelperEvidence::SECTION &section, const QList<HelperEvidence::SECTION> &listSections)
+{
+    CODETEST result = {};
+    qint64 nSize = qMin<qint64>(section.nRawSize, N_CODE_SAMPLE);
+
+    if (section.nVirtualSize > 0) {
+        nSize = qMin(nSize, section.nVirtualSize);
+    }
+
+    const QByteArray baCode = pPE->read_array(section.nRawOffset, nSize);
+    const quint8 *p = (const quint8 *)baCode.constData();
+
+    qint32 nPieceCalls = 0;
+    qint32 nPieceGood = 0;
+    auto endPiece = [&]() {
+        result.nPieces++;
+        result.nRandomPieces += ((nPieceCalls >= N_CODE_PIECE_MIN_CALLS) && (nPieceGood * 20 <= nPieceCalls)) ? 1 : 0;
+        nPieceCalls = 0;
+        nPieceGood = 0;
+    };
+
+    for (qint64 n = 0; n + 5 <= baCode.size(); n++) {
+        if (n && (n % N_CODE_PIECE == 0)) {
+            endPiece();
+        }
+
+        if (p[n] != 0xE8) {
+            continue;
+        }
+
+        const qint64 nTarget = section.nRVA + n + 5 + (qint32)((quint32)p[n + 1] | ((quint32)p[n + 2] << 8) | ((quint32)p[n + 3] << 16) | ((quint32)p[n + 4] << 24));
+        result.nCalls++;
+        nPieceCalls++;
+
+        for (const HelperEvidence::SECTION &target : listSections) {
+            if (target.bExecute && (nTarget >= target.nRVA) && (nTarget < target.nRVA + qMax(target.nVirtualSize, target.nRawSize))) {
+                result.nGood++;
+                nPieceGood++;
+                break;
+            }
+        }
+    }
+
+    endPiece();
+
+    for (qint64 n = 0; n < nSize; n += N_CODE_SMALL_PIECE) {
+        result.nSmallPieces++;
+        result.nDensePieces += ((n + N_CODE_SMALL_PIECE <= nSize) && (_getEntropy(pPE, section.nRawOffset + n, N_CODE_SMALL_PIECE) >= D_CODE_PIECE_RANDOM)) ? 1 : 0;
+    }
+
+    _findCodeKey(baCode, section.nRVA, listSections, &result);
+
+    return result;
+}
+
 HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
 {
     RESULT result = {};
@@ -391,7 +724,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         section.bWrite = (header.Characteristics & XPE_DEF::S_IMAGE_SCN_MEM_WRITE) != 0;
         section.bExecute = (header.Characteristics & XPE_DEF::S_IMAGE_SCN_MEM_EXECUTE) != 0;
         section.bContainsEntryPoint = false;
-        section.bIsUnusualName = _isUnusualSectionName(section.sName);
+        section.bIsUnusualName = _isUnusualSectionName(section.sName) && !_isWindowsSectionName(section.sName);
         section.dEntropy = _getEntropy(&pe, section.nRawOffset, section.nRawSize);
 
         listReal.append(section);
@@ -451,6 +784,17 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         if ((nOverlayOffset >= 0) && (nOverlayOffset < nFileSize) && (nOverlaySize > 0)) {
             result.nOverlayOffset = nOverlayOffset;
             result.nOverlaySize = qMin<qint64>(nOverlaySize, nFileSize - nOverlayOffset);
+
+            // the signature sits in the overlay and looks random. Its directory holds a file offset; a real one starts
+            // with its length, a revision and the type "PKCS#7", and is small (data can be hidden behind a fake one)
+            const XPE_DEF::IMAGE_DATA_DIRECTORY security = pe.getOptionalHeader_DataDirectory(XPE_DEF::S_IMAGE_DIRECTORY_ENTRY_SECURITY);
+            const qint64 nSignature = security.VirtualAddress;
+
+            if ((nSignature >= nOverlayOffset) && (security.Size >= 8) && (security.Size <= 0x20000) && (nSignature + security.Size <= nFileSize)) {
+                const quint16 nRevision = pe.read_uint16(nSignature + 4);
+                const bool bReal = (pe.read_uint32(nSignature) <= security.Size) && ((nRevision == 0x0200) || (nRevision == 0x0100)) && (pe.read_uint16(nSignature + 6) == 2);
+                result.bOverlayIsSignature = bReal && (result.nOverlaySize - security.Size < 0x400);
+            }
         }
     }
 
@@ -733,6 +1077,58 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         }
     }
 
+    // big resources that look random and are no known format: encrypted data, as loaders and droppers carry it
+    QStringList listRandomResources;
+    qint64 nRandomOffset = -1;
+    qint64 nRandomSize = 0;
+
+    if (!result.bIsNET) {
+        for (const XPE::RESOURCE_RECORD &record : pe.getResources(2000)) {
+            const bool bOwnData = record.irin[0].bIsName || (record.irin[0].nID == 10) || (record.irin[0].nID > 24);  // RCDATA and types of the program's own
+
+            if (!bOwnData || (record.nSize < 0x4000) || (record.nOffset <= 0) || (record.nOffset + record.nSize > nFileSize) || (listRandomResources.count() >= 20) ||
+                _isKnownCompressedFormat(pe.read_array(record.nOffset, 16)) || (_getEntropy(&pe, record.nOffset, qMin<qint64>(record.nSize, 0x100000)) < 7.9)) {
+                continue;
+            }
+
+            listRandomResources.append(QString("%1 %2 (%3 bytes)")
+                                           .arg(record.irin[0].bIsName ? record.irin[0].sName : ((record.irin[0].nID == 10) ? QString("RCDATA") : QString("type %1").arg(record.irin[0].nID)),
+                                                record.irin[1].bIsName ? record.irin[1].sName : QString::number(record.irin[1].nID))
+                                           .arg(record.nSize));
+
+            if (record.nSize > nRandomSize) {
+                nRandomOffset = record.nOffset;
+                nRandomSize = record.nSize;
+            }
+        }
+    }
+
+    // the code test reads the file: here, before it is closed (judged below)
+    QList<CODETEST> listCodeTests;  // one per section, empty for sections without code
+    const quint16 nMachine = pe.getFileHeader_Machine();
+    const bool bNative = (pe.getOptionalHeader_Subsystem() == 1);  // drivers and other kernel modules
+    // hybrid files (Windows on ARM: CHPE, ARM64X) say x86 or x64 but hold ARM code as well: the test cannot judge them
+    bool bHybrid = false;
+
+    for (const SECTION &section : listReal) {
+        bHybrid = bHybrid || (section.sName == ".hexpthk") || (section.sName == ".a64xrm");
+    }
+
+    const bool bTestCode = !result.bIsNET && !bHybrid && ((nMachine == 0x014C) || (nMachine == 0x8664));
+
+    result.bHybrid = bHybrid;
+    QList<qint32> listLooseRandom;  // .NET, per section: random-looking 4 KB pieces that are no picture or archive; -1 = not measured
+
+    for (const SECTION &section : listReal) {
+        listLooseRandom.append((result.bIsNET && (section.nRawSize >= 2 * N_CODE_SMALL_PIECE))
+                                   ? _countLooseRandomPieces(pe.read_array(section.nRawOffset, qMin<qint64>(section.nRawSize, 4 * 1024 * 1024)))
+                                   : -1);
+    }
+
+    for (const SECTION &section : listReal) {
+        listCodeTests.append((bTestCode && section.bExecute && (section.nRawSize >= N_ENTROPY_MIN_SIZE)) ? _testCode(&pe, section, listReal) : CODETEST());
+    }
+
     file.close();
 
     // ======== indicators
@@ -748,6 +1144,113 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                                      .arg(_sectionLabel(*pEntryPointSection), QString::number(pEntryPointSection->nIndex), QString::number(nNumberOfSections),
                                           _flagsToString(pEntryPointSection->bRead, pEntryPointSection->bWrite, pEntryPointSection->bExecute));
     }
+
+    // ---- is the code readable at all? The most direct sign of packing, and of its absence
+    const SECTION *pPartlyUnreadable = nullptr;
+    double dPartlyUnreadable = 0.0;
+
+    if (bTestCode) {
+        qint64 nCodeSize = 0;
+        qint32 nTested = 0;
+        bool bAllReadable = true;
+        bool bVirtualCode = false;
+        QStringList listUnreadable;
+        QStringList listAllTests;
+        const SECTION *pUnreadable = nullptr;
+        const SECTION *pPartly = nullptr;
+        double dPartly = 0.0;
+        qint32 nMostCalls = 0;
+        bool bKeyFound = false;
+
+        for (qint32 i = 0; i < listReal.count(); i++) {
+            const SECTION &section = listReal.at(i);
+
+            if (!section.bExecute) {
+                continue;
+            }
+
+            nCodeSize += section.nRawSize;
+            bVirtualCode = bVirtualCode || ((section.nRawSize == 0) && (section.nVirtualSize > 0x1000));
+
+            if (section.nRawSize < N_ENTROPY_MIN_SIZE) {
+                continue;
+            }
+
+            const CODETEST &test = listCodeTests.at(i);
+            listAllTests.append(QString("%1: %2 of %3").arg(_sectionLabel(section)).arg(test.nGood).arg(test.nCalls));
+
+            if (test.nKey) {
+                // the key is known: no need to judge this section by its calls
+                bKeyFound = true;
+                _addIndicator(&result, "code_one_byte_key", CATEGORY_PACKING, SEVERITY_HIGH, 50, "Code is encrypted with one byte",
+                              QString("%1: decoded with %2 0x%3, its call instructions lead to %4 places in the program's own code")
+                                  .arg(_sectionLabel(section), test.bKeyIsAdd ? QString("sub") : QString("xor"), QString::number(test.nKey, 16).toUpper().rightJustified(2, QChar('0')))
+                                  .arg(test.nKeyTargets),
+                              LOCATION_HEX, section.nRawOffset, section.nRawSize);
+                continue;
+            }
+
+            const bool bPartly = ((test.nRandomPieces >= 3) && (test.nRandomPieces >= D_CODE_PARTLY_UNREADABLE * test.nPieces)) ||
+                                 ((test.nDensePieces >= 4) && (test.denseShare() >= D_CODE_PARTLY_RANDOM)) ||
+                                 ((test.nDensePieces >= 2) && (test.denseShare() >= D_CODE_PARTLY_UNREADABLE));
+
+            if (test.nCalls < N_CODE_MIN_CALLS) {
+                if (bPartly && (test.randomShare() > dPartly)) {
+                    dPartly = test.randomShare();
+                    pPartly = &section;
+                }
+
+                continue;
+            }
+
+            nTested++;
+            bAllReadable = bAllReadable && (test.share() >= D_CODE_READABLE) && (section.dEntropy < D_ENTROPY_HIGH) && !bPartly;
+
+            if (bPartly && (test.share() >= D_CODE_UNREADABLE) && (test.randomShare() > dPartly)) {
+                dPartly = test.randomShare();
+                pPartly = &section;
+            }
+
+            if ((test.share() < D_CODE_UNREADABLE) && (section.dEntropy >= D_ENTROPY_HIGH)) {
+                listUnreadable.append(QString("%1: %2 of %3 call instructions lead into the program's own code").arg(_sectionLabel(section)).arg(test.nGood).arg(test.nCalls));
+
+                if (test.nCalls > nMostCalls) {
+                    nMostCalls = test.nCalls;
+                    pUnreadable = &section;
+                }
+            }
+        }
+
+        result.bCodeUnreadable = bKeyFound || (pUnreadable != nullptr);
+        pPartlyUnreadable = pUnreadable ? nullptr : pPartly;
+        dPartlyUnreadable = dPartly;
+        result.bCodeReadable = (nTested > 0) && bAllReadable && !bVirtualCode && !bKeyFound && !pPartly;
+        result.bNoCode = result.bIsDll && (nCodeSize < 0x1000) && !bVirtualCode;
+
+        if (!listAllTests.isEmpty()) {
+            _addIndicator(&result, "code_test", CATEGORY_INFO, SEVERITY_INFO, 0,
+                          result.bCodeUnreadable ? "Code test: not readable" : (result.bCodeReadable ? "Code test: readable" : "Code test: unclear"),
+                          QString("Call instructions that lead into the program's own code: %1").arg(listAllTests.join(", ")));
+        }
+
+        if (pUnreadable) {
+            _addIndicator(&result, "code_not_readable", CATEGORY_PACKING, SEVERITY_HIGH, (nMostCalls >= 40) ? 50 : 30, "Code is not readable",
+                          listUnreadable.join("; ") + " (ordinary code: most of them): the code is compressed or encrypted", LOCATION_HEX, pUnreadable->nRawOffset,
+                          pUnreadable->nRawSize);
+        }
+    }
+
+    if (pPartlyUnreadable) {
+        _addIndicator(&result, "code_partly_not_readable", CATEGORY_PACKING, SEVERITY_HIGH, 30, "Part of the code is not readable",
+                      QString("%1: about %2% of it holds no machine code (ordinary programs: tables, rarely more than a quarter): encrypted or protected code")
+                          .arg(_sectionLabel(*pPartlyUnreadable))
+                          .arg(qRound(dPartlyUnreadable * 100)),
+                      LOCATION_HEX, pPartlyUnreadable->nRawOffset, pPartlyUnreadable->nRawSize);
+    }
+
+    // the program itself is plainly readable: dense parts are its data (pictures, tables, compressed resources)
+    const bool bOrdinaryNet = result.bIsNET && (result.nNetTypes >= 10) && (result.nNetObfuscatedNames * 10 < result.nNetTypes);
+    const bool bPlainProgram = result.bCodeReadable || result.bNoCode || bOrdinaryNet;
 
     // ---- PACKING: section entropy
     QList<qint32> listPendingCodeEntropy;  // executable sections with entropy 6.5..7.0, decided at the end
@@ -775,9 +1278,16 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                 _addIndicator(&result, "high_entropy_section", CATEGORY_PACKING, SEVERITY_MEDIUM, 8, QString("High entropy resources (%1)").arg(_sectionLabel(section)),
                               sDetails + ", resources are compressed or encrypted", LOCATION_HEX, section.nRawOffset, section.nRawSize);
             }
+        } else if (result.bIsNET && (section.dEntropy >= D_ENTROPY_HIGH) && (listLooseRandom.at(i) >= 0) && (listLooseRandom.at(i) < N_NET_LOOSE_RANDOM)) {
+            result.listDenseNotRandom.append(section.sName);
+            _addIndicator(&result, "high_entropy_section", CATEGORY_PACKING, SEVERITY_LOW, 3, QString("Dense data: %1").arg(_sectionLabel(section)),
+                          sDetails + ", pictures, archives or tables: nothing in it looks encrypted", LOCATION_HEX, section.nRawOffset, section.nRawSize);
         } else if (section.dEntropy >= D_ENTROPY_HIGH) {
             bool bBig = (section.nRawSize >= 0x1000);
-            _addIndicator(&result, "high_entropy_section", CATEGORY_PACKING, bBig ? SEVERITY_HIGH : SEVERITY_MEDIUM, bBig ? 20 : 10,
+            // readable code next to dense data: tables, pictures or a payload, but the program itself is not packed
+            const bool bOnlyData = bPlainProgram && (!section.bExecute || result.bIsNET);
+            _addIndicator(&result, "high_entropy_section", CATEGORY_PACKING, (bBig && !bOnlyData) ? SEVERITY_HIGH : SEVERITY_MEDIUM,
+                          (bBig && !bOnlyData) ? 20 : ((bOnlyData && (section.dEntropy >= 7.8)) ? 15 : 10),
                           QString("High entropy: %1").arg(_sectionLabel(section)), sDetails + ", compressed or encrypted data", LOCATION_HEX, section.nRawOffset,
                           section.nRawSize);
         } else if (section.dEntropy >= D_ENTROPY_MEDIUM) {
@@ -786,9 +1296,9 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                 if (section.dEntropy >= 6.75) {
                     listPendingCodeEntropy.append(i);
                 }
-            } else {
-                _addIndicator(&result, "high_entropy_section", CATEGORY_PACKING, SEVERITY_MEDIUM, 10, QString("Elevated entropy: %1").arg(_sectionLabel(section)),
-                              sDetails, LOCATION_HEX, section.nRawOffset, section.nRawSize);
+            } else if ((section.sName != ".reloc") && (section.sName != ".pdata")) {  // lists of addresses: dense by nature
+                _addIndicator(&result, "high_entropy_section", CATEGORY_PACKING, result.bCodeReadable ? SEVERITY_LOW : SEVERITY_MEDIUM, result.bCodeReadable ? 3 : 10,
+                              QString("Elevated entropy: %1").arg(_sectionLabel(section)), sDetails, LOCATION_HEX, section.nRawOffset, section.nRawSize);
             }
         }
     }
@@ -798,6 +1308,13 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                       QString("%1 section(s) only, max section entropy %2").arg(nNumberOfSections).arg(_entropyToString(dMaxSectionEntropy)));
     }
 
+    // ---- encrypted data in resources
+    if (!listRandomResources.isEmpty()) {
+        _addIndicator(&result, "encrypted_resources", CATEGORY_OBFUSCATION, SEVERITY_MEDIUM, 12, "Encrypted data in resources",
+                      QString("Random-looking and no known format: %1%2").arg(QStringList(listRandomResources.mid(0, 4)).join(", "), (listRandomResources.count() > 4) ? QString(", ...") : QString()),
+                      LOCATION_HEX, nRandomOffset, nRandomSize);
+    }
+
     // ---- PACKING: whole-file entropy
     {
         bool bOverlayExcluded = (result.nOverlayOffset > 0) && (result.nOverlaySize * 10 > nFileSize);
@@ -805,12 +1322,18 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                                                   .arg(_entropyToString(dImageEntropy), _hex(result.nOverlayOffset), _entropyToString(result.dFileEntropy))
                                             : QString("Whole file entropy %1 over %2 bytes").arg(_entropyToString(result.dFileEntropy), _hex(nFileSize));
 
-        if (dImageEntropy >= 7.2) {
+        if (bPlainProgram && (dImageEntropy >= 6.8)) {
+            // the average comes from data (pictures, compressed resources): the sections have their own rows
+            _addIndicator(&result, "high_file_entropy", CATEGORY_PACKING, SEVERITY_LOW, (dImageEntropy >= 7.2) ? 6 : 3, "Elevated file entropy", sDetails + "; from data, the program itself is readable");
+        } else if (dImageEntropy >= 7.2) {
             _addIndicator(&result, "high_file_entropy", CATEGORY_PACKING, SEVERITY_HIGH, 15, "High file entropy", sDetails);
         } else if (dImageEntropy >= 6.8) {
             _addIndicator(&result, "high_file_entropy", CATEGORY_PACKING, SEVERITY_MEDIUM, 8, "Elevated file entropy", sDetails);
         }
     }
+
+    // a driver's INIT section runs once and is discarded; it holds the entry point, and older ones are writable as well
+    auto isDriverInit = [bNative](const SECTION &section) { return bNative && (section.sName == "INIT") && (section.nCharacteristics & 0x02000000); };
 
     // ---- PACKING: entry point placement
     if (bHasEntryPoint) {
@@ -843,17 +1366,17 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                 _addIndicator(&result, "ep_not_executable", CATEGORY_PACKING, SEVERITY_MEDIUM, 10, "EP in non-executable section",
                               QString("%1 in %2, section has neither MEM_EXECUTE nor CNT_CODE").arg(sEntryPointText, sEntryPointSectionText), entryPointLocation,
                               result.nEntryPointOffset, nEntryPointBytes, nEntryPointAddress);
-            } else if ((nFirstCodeSection != -1) && (nFirstCodeSection != result.nEntryPointSection) && (pEntryPointSection->sName != ".itext")) {
+            } else if ((nFirstCodeSection != -1) && (nFirstCodeSection != result.nEntryPointSection) && (pEntryPointSection->sName != ".itext") && !isDriverInit(*pEntryPointSection) && !bHybrid) {
                 _addIndicator(&result, "ep_not_first_code_section", CATEGORY_PACKING, SEVERITY_MEDIUM, 8, "EP not in first code section",
                               QString("%1 in %2, first code section is %3").arg(sEntryPointText, sEntryPointSectionText, _sectionLabel(listReal.at(nFirstCodeSection))),
                               entryPointLocation, result.nEntryPointOffset, nEntryPointBytes, nEntryPointAddress);
             }
 
-            if (pEntryPointSection->bWrite && pEntryPointSection->bExecute) {
+            if (pEntryPointSection->bWrite && pEntryPointSection->bExecute && !isDriverInit(*pEntryPointSection)) {
                 _addIndicator(&result, "ep_rwx_section", CATEGORY_PACKING, SEVERITY_HIGH, 15, "EP in RWX section",
                               QString("%1 in %2, characteristics %3").arg(sEntryPointText, sEntryPointSectionText, _hex(pEntryPointSection->nCharacteristics)),
                               entryPointLocation, result.nEntryPointOffset, nEntryPointBytes, nEntryPointAddress);
-            } else if (pEntryPointSection->bWrite) {
+            } else if ((pEntryPointSection->bWrite) && !isDriverInit(*pEntryPointSection)) {
                 _addIndicator(&result, "ep_writable_section", CATEGORY_PACKING, SEVERITY_MEDIUM, 10, "EP in writable section",
                               QString("%1 in %2, characteristics %3").arg(sEntryPointText, sEntryPointSectionText, _hex(pEntryPointSection->nCharacteristics)),
                               entryPointLocation, result.nEntryPointOffset, nEntryPointBytes, nEntryPointAddress);
@@ -921,7 +1444,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
             const SECTION &section = listReal.at(i);
             const XPE_DEF::IMAGE_SECTION_HEADER &header = listHeaders.at(i);
 
-            if (section.bWrite && section.bExecute && (section.sName != ".textbss")) {
+            if (section.bWrite && section.bExecute && (section.sName != ".textbss") && !isDriverInit(section)) {
                 listRWX.append(QString("%1 (%2)").arg(_sectionLabel(section), _hex(section.nCharacteristics)));
 
                 if ((nFirstRWX == -1) && (section.nRawSize > 0)) {
@@ -974,7 +1497,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
             }
         }
 
-        if (!listUnusual.isEmpty()) {
+        if (!listUnusual.isEmpty() && !bHybrid) {
             _addIndicator(&result, "unusual_section_names", CATEGORY_PACKING, SEVERITY_LOW, 6, "Unusual section names",
                           QString("Not emitted by common compilers: %1").arg(listUnusual.join(", ")));
         }
@@ -1002,12 +1525,13 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                                        .join(", ")));
         }
 
-        bool bResourceOnlyDll = result.bIsDll && !bHasEntryPoint;
+        bool bResourceOnlyDll = result.bIsDll && (!bHasEntryPoint || result.bNoCode);
 
         if ((result.nImportFunctions == 0) && !bResourceOnlyDll) {
-            _addIndicator(&result, "no_imports", CATEGORY_PACKING, SEVERITY_HIGH, 15, "No imports",
+            // kernel modules and bare helper DLLs with readable code simply call nothing
+            _addIndicator(&result, "no_imports", CATEGORY_PACKING, result.bCodeReadable ? SEVERITY_LOW : SEVERITY_HIGH, result.bCodeReadable ? 5 : 15, "No imports",
                           "The import table is empty or invalid: APIs are resolved manually at run time");
-        } else if (!bRebuilt && (result.nImportFunctions > 0) && (result.nImportFunctions <= 5)) {
+        } else if (!bRebuilt && !result.bNoCode && (result.nImportFunctions > 0) && (result.nImportFunctions <= 5)) {
             QStringList listFunctions = setFunctions.values();
             listFunctions.sort();
 
@@ -1026,7 +1550,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
 
     // ---- PACKING: overlay
     if (result.nOverlayOffset != -1) {
-        if ((result.nOverlaySize >= 0x1000) && (dOverlayEntropy >= D_ENTROPY_HIGH)) {
+        if (!result.bOverlayIsSignature && (result.nOverlaySize >= 0x1000) && (dOverlayEntropy >= D_ENTROPY_HIGH)) {
             bool bVeryHigh = (dOverlayEntropy >= D_ENTROPY_RESOURCES);
             _addIndicator(&result, "overlay_high_entropy", CATEGORY_PACKING, bVeryHigh ? SEVERITY_MEDIUM : SEVERITY_LOW, bVeryHigh ? 8 : 4, "High entropy overlay",
                           QString("Overlay: raw %1..%2, entropy %3, compressed/encrypted payload appended to the image")
@@ -1051,6 +1575,10 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                                    .arg(_sectionLabel(section), _rawRangeToString(section), _entropyToString(section.dEntropy),
                                         _flagsToString(section.bRead, section.bWrite, section.bExecute));
 
+            if (result.bCodeReadable || result.bIsNET) {
+                continue;  // dense but ordinary code (long constants, vector code); .NET sections hold no machine code
+            }
+
             if (nPackingSoFar >= 20) {
                 _addIndicator(&result, "high_entropy_section", CATEGORY_PACKING, SEVERITY_MEDIUM, 10, QString("Elevated entropy: %1").arg(_sectionLabel(section)), sDetails,
                               LOCATION_HEX, section.nRawOffset, section.nRawSize);
@@ -1065,8 +1593,11 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
     // ---- OBFUSCATION: strings
     if ((nRawSectionsSize > 32 * 1024) && (result.dStringDensity < 0.5)) {
         bool bVeryLow = (result.dStringDensity < 0.1);
-        _addIndicator(&result, "low_string_density", CATEGORY_OBFUSCATION, bVeryLow ? SEVERITY_HIGH : SEVERITY_MEDIUM, bVeryLow ? 15 : 10, "Very few strings",
-                      QString("%1 string(s) in %2 KiB of section data (%3 per KiB): strings are encrypted or packed")
+        // with readable code (or in .NET files, whose texts are UTF-16) it only means a program with little text
+        const bool bWeak = result.bCodeReadable || result.bIsNET || result.bNoCode;
+        _addIndicator(&result, "low_string_density", CATEGORY_OBFUSCATION, bWeak ? SEVERITY_LOW : (bVeryLow ? SEVERITY_HIGH : SEVERITY_MEDIUM), bWeak ? 4 : (bVeryLow ? 15 : 10),
+                      "Very few strings",
+                      QString(bWeak ? "%1 string(s) in %2 KiB of section data (%3 per KiB)" : "%1 string(s) in %2 KiB of section data (%3 per KiB): strings are encrypted or packed")
                           .arg(result.nStringCount)
                           .arg(nRawSectionsSize / 1024)
                           .arg(QString::number(result.dStringDensity, 'f', 2)));
@@ -1133,8 +1664,12 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         for (qint32 i = 0; i < nNumberOfSections; i++) {
             const SECTION &section = listReal.at(i);
 
-            if ((section.dEntropy >= D_ENTROPY_HIGH) && (section.nRawSize >= N_ENTROPY_MIN_SIZE)) {
-                listHigh.append(QString("%1 (%2, entropy %3)").arg(_sectionLabel(section), _rawRangeToString(section), _entropyToString(section.dEntropy)));
+            const bool bLoose = (listLooseRandom.at(i) >= N_NET_LOOSE_RANDOM);
+
+            if (((section.dEntropy >= D_ENTROPY_HIGH) && (section.nRawSize >= N_ENTROPY_MIN_SIZE) && !result.listDenseNotRandom.contains(section.sName)) || bLoose) {
+                listHigh.append(QString("%1 (%2, entropy %3%4)")
+                                    .arg(_sectionLabel(section), _rawRangeToString(section), _entropyToString(section.dEntropy),
+                                         bLoose ? QString(", %1 KB random-looking that is no picture or archive").arg(listLooseRandom.at(i) * 4) : QString()));
 
                 if (nFirstHighOffset == -1) {
                     nFirstHighOffset = section.nRawOffset;
@@ -1156,7 +1691,13 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                                                                   "NtSetInformationThread", "ZwSetInformationThread"});
         QStringList listWeak = _presentFunctions(setFunctions, {"IsDebuggerPresent", "OutputDebugStringA", "OutputDebugStringW"});
 
-        if (!listStrong.isEmpty()) {
+        // the Nt functions have many ordinary uses (a third of the Windows files with them check nothing)
+        const bool bClear = listStrong.contains("CheckRemoteDebuggerPresent");
+
+        if (!listStrong.isEmpty() && !bClear) {
+            _addIndicator(&result, "antidebug_imports", CATEGORY_ANTIANALYSIS, SEVERITY_LOW, 4, "Debugger check possible",
+                          QString("Imports %1 (can ask for a debugger; many programs use them for other things)").arg((listStrong + listWeak).join(", ")));
+        } else if (!listStrong.isEmpty()) {
             _addIndicator(&result, "antidebug_imports", CATEGORY_ANTIANALYSIS, SEVERITY_MEDIUM, 10, "Anti-debug APIs",
                           QString("Imports %1").arg((listStrong + listWeak).join(", ")));
 
@@ -1176,8 +1717,10 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
             _presentFunctions(setFunctions, {"WriteProcessMemory", "CreateRemoteThread", "NtUnmapViewOfSection", "ZwUnmapViewOfSection", "VirtualAllocEx"});
 
         if (_presentFunctions(setFunctions, {"WriteProcessMemory", "CreateRemoteThread", "NtUnmapViewOfSection", "ZwUnmapViewOfSection"}).count() > 0) {
-            _addIndicator(&result, "injection_apis", CATEGORY_ANTIANALYSIS, SEVERITY_MEDIUM, 10, "Process injection APIs",
-                          QString("Imports %1 (process hollowing / injection)").arg(listInjection.join(", ")));
+            // one alone is ordinary (debuggers, crash reporters, mapped files); injection needs several
+            const bool bSeveral = (listInjection.count() >= 2);
+            _addIndicator(&result, "injection_apis", CATEGORY_ANTIANALYSIS, bSeveral ? SEVERITY_MEDIUM : SEVERITY_LOW, bSeveral ? 10 : 4, "Process injection APIs",
+                          QString(bSeveral ? "Imports %1 (process hollowing / injection)" : "Imports %1 (one alone has ordinary uses)").arg(listInjection.join(", ")));
         }
 
         QStringList listEnum = _presentFunctions(setFunctions, {"FindWindowA", "FindWindowW", "CreateToolhelp32Snapshot"});
@@ -1207,7 +1750,15 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
             nCallbackOffset = -1;
         }
 
-        _addIndicator(&result, "tls_callbacks", CATEGORY_ANTIANALYSIS, SEVERITY_MEDIUM, 8, "TLS callbacks",
+        // MinGW, Rust, Delphi and MSVC (thread_local) programs have them as a matter of course: alone, in a program with
+        // readable code, they mean nothing. With a real debugger check or unreadable code they do
+        bool bSuspicious = result.bCodeUnreadable || (pPartlyUnreadable != nullptr) || (nCallbackOffset == -1);
+
+        for (const INDICATOR &indicator : result.listIndicators) {
+            bSuspicious = bSuspicious || ((indicator.category == CATEGORY_ANTIANALYSIS) && (indicator.severity >= SEVERITY_MEDIUM));
+        }
+
+        _addIndicator(&result, "tls_callbacks", CATEGORY_ANTIANALYSIS, bSuspicious ? SEVERITY_MEDIUM : SEVERITY_LOW, bSuspicious ? 8 : 3, "TLS callbacks",
                       QString("%1 callback(s), code runs before the EP: %2").arg(result.listTLSCallbacks.count()).arg(listAddresses.join(", ")),
                       (nCallbackOffset != -1) ? LOCATION_DISASM : LOCATION_NONE, nCallbackOffset, 0, nFirstCallback);
     }
@@ -1253,8 +1804,8 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
     }
 
     if (result.nOverlayOffset != -1) {
-        _addIndicator(&result, "overlay_present", CATEGORY_INFO, SEVERITY_INFO, 0, "Overlay",
-                      QString("Data after the image: raw %1..%2 (%3 bytes), entropy %4")
+        _addIndicator(&result, "overlay_present", CATEGORY_INFO, SEVERITY_INFO, 0, result.bOverlayIsSignature ? "Digital signature" : "Overlay",
+                      (result.bOverlayIsSignature ? QString("The file is signed (not checked here). ") : QString()) + QString("Data after the image: raw %1..%2 (%3 bytes), entropy %4")
                           .arg(_hex(result.nOverlayOffset), _hex(result.nOverlayOffset + result.nOverlaySize))
                           .arg(result.nOverlaySize)
                           .arg(_entropyToString(dOverlayEntropy)),
@@ -1349,11 +1900,14 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         const HelperPayload::PAYLOAD *pFirstEncoded = nullptr;
 
         for (const HelperPayload::PAYLOAD &payload : result.listPayloads) {
-            const bool bEncoded = HelperPayload::isEncoded(payload);
+            const bool bEncoded = HelperPayload::isEncoded(payload) && (payload.method != HelperPayload::METHOD_COMPRESSED);
             QString sText = QString("%1 in %2").arg(payload.sType, payload.sWhere);
 
-            if (bEncoded) {
+            if (HelperPayload::isEncoded(payload)) {
                 sText += QString(", %1").arg(HelperPayload::methodToString(payload));
+            }
+
+            if (bEncoded) {
                 pFirstEncoded = pFirstEncoded ? pFirstEncoded : &payload;
             } else {
                 pFirstPlain = pFirstPlain ? pFirstPlain : &payload;
@@ -1371,7 +1925,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         }
 
         if (pFirstPlain) {
-            // installers, tools with a driver and many ordinary programs do this
+            // installers, tools with a driver and many ordinary programs do this, compressed or not
             _addIndicator(&result, "embedded_program", CATEGORY_INFO, SEVERITY_INFO, 0, "Carries a program", join(listPlain), LOCATION_HEX, pFirstPlain->nOffset,
                           pFirstPlain->nStoredSize);
         }
