@@ -56,6 +56,7 @@ struct DBENTRY {
 
 struct APIDB {
     QVector<QString> listNames;
+    QVector<qint32> listNameLibrary;  // per name: the first listed library that exports it
     QVector<DBENTRY> listEntries;  // sorted by nHash
     qint32 nLibrariesLoaded;
 };
@@ -220,6 +221,7 @@ static APIDB _buildDb()
                 if (iter == mapNames.constEnd()) {
                     nName = (quint32)db.listNames.count();
                     db.listNames.append(sFunction);
+                    db.listNameLibrary.append(i);
                     mapNames.insert(sFunction, nName);
 
                     _addEntry(&db, _hashRor13(baName, false), nName, i, ALGORITHM_ROR13);
@@ -274,6 +276,22 @@ bool HelperApiHash::isKnownApiName(const QString &sName)
     }();
 
     return g_setNames.contains(sName);
+}
+
+QString HelperApiHash::libraryOf(const QString &sName)
+{
+    static const QHash<QString, QString> g_mapLibraries = []() {
+        QHash<QString, QString> mapResult;
+        const APIDB &db = _getDb();
+
+        for (qint32 i = 0; i < db.listNames.count(); i++) {
+            mapResult.insert(db.listNames.at(i), QString::fromLatin1(g_pszLibraries[db.listNameLibrary.value(i)]));
+        }
+
+        return mapResult;
+    }();
+
+    return g_mapLibraries.value(sName);
 }
 
 static QList<DBENTRY> _lookup(const APIDB &db, quint32 nHash)

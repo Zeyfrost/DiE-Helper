@@ -1,0 +1,18 @@
+<!-- DiE-Helper test sample: net_strings_obf built by the .NET SDK instead of the Framework csc. Its PE header has
+     room for one more section, so the Helper's first metadata write adds a section and the second grows it.
+     Only ever scanned / decompiled, never run. Built by _samples\build_net_samples.cmd. -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <Optimize>true</Optimize>
+    <!-- x64: no .reloc section, which leaves room for one more section header -->
+    <PlatformTarget>x64</PlatformTarget>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\net_strings\strings_obf.cs" />
+  </ItemGroup>
+</Project>

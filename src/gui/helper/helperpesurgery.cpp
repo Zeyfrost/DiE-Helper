@@ -82,8 +82,22 @@ HelperPeSurgery::RESULT HelperPeSurgery::stripOverlay(const QString &sInput, con
             result.sError = QString("The file has no overlay");
         } else {
             qint64 nSize = pe.getOverlaySize();
+            qint64 nOffset = pe.getOverlayOffset();  // read before the cut
+            XPE_DEF::IMAGE_DATA_DIRECTORY security = pe.getOptionalHeader_DataDirectory(XPE_DEF::S_IMAGE_DIRECTORY_ENTRY_SECURITY);
             result.bSuccess = pe.removeOverlay();
-            result.listLog.append(QString("Removed overlay of %1 bytes at 0x%2").arg(nSize).arg(pe.getOverlayOffset(), 0, 16));
+
+            if (result.bSuccess) {
+                result.listLog.append(QString("Removed overlay of %1 bytes at 0x%2").arg(nSize).arg(nOffset, 0, 16));
+
+                // the signature (Authenticode) lives in the overlay: its directory would point past the end of the file
+                if (security.VirtualAddress && ((qint64)security.VirtualAddress >= nOffset)) {
+                    XPE_DEF::IMAGE_DATA_DIRECTORY empty = {};
+                    pe.setOptionalHeader_DataDirectory(XPE_DEF::S_IMAGE_DIRECTORY_ENTRY_SECURITY, &empty);
+                    result.listLog.append(QString("The digital signature was in the overlay: its directory was cleared"));
+                }
+
+                pe.fixCheckSum();
+            }
         }
 
         file.close();

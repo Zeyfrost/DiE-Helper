@@ -188,7 +188,7 @@ static FACTS _getFileFacts(const REPORT_CONTEXT &context, const HelperEvidence::
     if (evidence.bIsValid) {
         listResult.append(qMakePair(QString("Image base"), _hexAddress(evidence.nImageBase)));
         listResult.append(qMakePair(QString("File entropy"), _getEntropy(evidence.dFileEntropy)));
-        listResult.append(qMakePair(QString("Imports"), QString("%1 functions from %2 libraries").arg(evidence.nImportFunctions).arg(evidence.nImportLibraries)));
+        listResult.append(qMakePair(QString("Imports"), QString("%1 functions from %2 %3").arg(evidence.nImportFunctions).arg(evidence.nImportLibraries).arg((evidence.nImportLibraries == 1) ? "library" : "libraries")));
 
         if (evidence.nOverlayOffset >= 0) {
             listResult.append(qMakePair(QString("Overlay"), QString("offset %1, %2 bytes").arg(_hex(evidence.nOverlayOffset)).arg(evidence.nOverlaySize)));

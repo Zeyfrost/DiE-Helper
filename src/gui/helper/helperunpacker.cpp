@@ -4,9 +4,15 @@
 
 #include <QDir>
 #include <QFile>
+#include <QSet>
 #include <QTemporaryDir>
 #include <cstring>
 
+#include "helperdecompressor.h"
+#include "helperoepfinder.h"
+#include "helperpeimage.h"
+#include "helperrebuild.h"
+#include "helperupx.h"
 #include "xarchives.h"
 #include "xformats.h"
 #include "xpe.h"
@@ -157,7 +163,243 @@ HelperUnpacker::RESULT HelperUnpacker::unpack(const QString &sInput, const QStri
         return result;
     }
 
+    if (info.sPacker.startsWith("UPX")) {
+        // the Helper's own decoder handles every version (5.x too); DiE's unpacker stays for layouts it does not recognise
+        RESULT result = unpackUpx(sInput, sOutput, pPdStruct);
+
+        if (!result.bSuccess) {
+            RESULT resultDie = _unpackAs(info.fileType, sInput, sOutput, pPdStruct);
+            resultDie.listLog.prepend(QString("Helper decoder: %1").arg(result.sError));
+
+            if (resultDie.bSuccess) {
+                return resultDie;
+            }
+
+            result.listLog += resultDie.listLog;
+        }
+
+        return result;
+    }
+
     return _unpackAs(info.fileType, sInput, sOutput, pPdStruct);
+}
+
+HelperUnpacker::RESULT HelperUnpacker::unpackUpx(const QString &sInput, const QString &sOutput, XBinary::PDSTRUCT *pPdStruct)
+{
+    RESULT result = {};
+    HelperUpx::PACKINFO packInfo = HelperUpx::readPackHeader(sInput);
+
+    if (!packInfo.bIsValid) {
+        result.sError = QString("No UPX pack header (\"UPX!\") in the file");
+        return result;
+    }
+
+    // the compressed stream: the one whose decompressed size is the pack header's u_len
+    HelperDecompressor::RESULT scan = HelperDecompressor::scan(sInput, pPdStruct);
+    qint32 nStream = -1;
+
+    for (qint32 i = 0; i < scan.listBlobs.count(); i++) {
+        if ((qint64)packInfo.nUncompressedSize == scan.listBlobs.at(i).baData.size()) {
+            nStream = i;
+            break;
+        }
+    }
+
+    if (nStream == -1) {
+        result.sError = QString("UPX's compressed stream (%1 bytes once decompressed) was not found; the method may not be supported").arg(packInfo.nUncompressedSize);
+        result.listLog = scan.listLog.mid(0, 20);
+        return result;
+    }
+
+    const HelperDecompressor::BLOB &blob = scan.listBlobs.at(nStream);
+
+    if (HelperUpx::getOriginalEntryPoint(blob.baData) <= 0) {
+        result.sError = QString("The stream does not end with UPX's stored headers; the format may not be supported");
+        return result;
+    }
+
+    return rebuildFromBlob(sInput, sOutput, blob, false, pPdStruct);
+}
+
+static QString _clearLeftoverStream(const QString &sInput, qint64 nOffset, qint64 nSize, const QString &sOutput)
+{
+    // the packer's code no longer runs (the entry point is the original one), so its compressed data is dead weight;
+    // left in place it would still look "packed" and be decompressed again as a fake second layer
+    if ((nOffset < 0) || (nSize < 64)) {
+        return QString();
+    }
+
+    QFile fileIn(sInput);
+
+    if (!fileIn.open(QIODevice::ReadOnly) || !fileIn.seek(nOffset)) {
+        return QString();
+    }
+
+    QByteArray baStream = fileIn.read(nSize);
+    fileIn.close();
+
+    QFile fileOut(sOutput);
+
+    if ((baStream.size() != nSize) || !fileOut.open(QIODevice::ReadWrite)) {
+        return QString();
+    }
+
+    // the rebuild moved the sections around: find the same bytes again (only if they occur exactly once)
+    QByteArray baAll = fileOut.readAll();
+    qint64 nFound = baAll.indexOf(baStream);
+
+    if ((nFound < 0) || (baAll.indexOf(baStream, nFound + 1) >= 0)) {
+        return QString();
+    }
+
+    fileOut.seek(nFound);
+    fileOut.write(QByteArray((qsizetype)nSize, '\0'));
+
+    XPE pe(&fileOut);
+
+    if (pe.isValid()) {
+        pe.fixCheckSum();
+    }
+
+    fileOut.close();
+
+    return QString("Cleared the leftover compressed data (%1 bytes at offset 0x%2): the packer's code no longer runs, so nothing reads it").arg(nSize).arg(nFound, 0, 16);
+}
+
+HelperUnpacker::RESULT HelperUnpacker::rebuildFromBlob(const QString &sInput, const QString &sOutput, const HelperDecompressor::BLOB &blob, bool bRebuildImports,
+                                                       XBinary::PDSTRUCT *pPdStruct)
+{
+    RESULT result = {};
+    QString sAlgo = HelperDecompressor::algoToString(blob.algo);
+
+    // a complete EXE/DLL inside (droppers, "packers" that compress the whole file): that file IS the result
+    if (blob.baData.startsWith("MZ") && blob.sDetails.contains("PE image")) {
+        QFile file(sOutput);
+
+        if (file.open(QIODevice::WriteOnly) && (file.write(blob.baData) == blob.baData.size())) {
+            result.bSuccess = true;
+            result.sSummary = QString("The compressed data is a complete EXE/DLL (%1, %2 bytes); saved it as the result").arg(sAlgo).arg(blob.baData.size());
+        } else {
+            result.sError = QString("Cannot write %1").arg(sOutput);
+        }
+
+        return result;
+    }
+
+    // the input's layout
+    quint64 nImageBase = 0;
+    QList<XPE_DEF::IMAGE_SECTION_HEADER> listSections;
+    quint32 nEntryPoint = 0;
+    {
+        QFile file(sInput);
+
+        if (!file.open(QIODevice::ReadOnly)) {
+            result.sError = QString("Cannot open %1").arg(sInput);
+            return result;
+        }
+
+        XPE pe(&file);
+
+        if (!pe.isValid()) {
+            result.sError = QString("Not a PE file");
+            return result;
+        }
+
+        nImageBase = pe.getOptionalHeader_ImageBase();
+        listSections = pe.getSectionHeaders();
+        nEntryPoint = pe.getOptionalHeader_AddressOfEntryPoint();
+    }
+
+    // the rebuild's target: the first section without raw data (UPX0 and the like), else the first section
+    qint64 nTargetRVA = listSections.isEmpty() ? -1 : listSections.first().VirtualAddress;
+    bool bEmptySection = false;  // UPX decompresses into one (UPX0)
+
+    for (const XPE_DEF::IMAGE_SECTION_HEADER &section : listSections) {
+        if ((section.SizeOfRawData == 0) && (section.Misc.VirtualSize > 0)) {
+            nTargetRVA = section.VirtualAddress;
+            bEmptySection = true;
+            break;
+        }
+    }
+
+    // UPX: the stream whose size is the pack header's u_len, ending with UPX's stored headers
+    QByteArray baData = blob.baData;
+    HelperUpx::PACKINFO packInfo = HelperUpx::readPackHeader(sInput);
+    QList<HelperUpx::ORIGINAL_SECTION> listOriginalSections;
+    QStringList listUpxLog;
+    bool bUpx = packInfo.bIsValid && ((qint64)packInfo.nUncompressedSize == baData.size()) && bEmptySection &&
+                HelperUpx::unfilter(&baData, nTargetRVA, packInfo, &listOriginalSections, &listUpxLog);
+
+    HelperOepFinder::RESULT oep = HelperOepFinder::find(sInput, pPdStruct);
+    qint64 nOepRVA = oep.listCandidates.isEmpty() ? -1 : oep.listCandidates.first().nRVA;
+
+    HelperRebuild::OPTIONS options = {};
+    options.nOEP = (nOepRVA >= 0) ? (XADDR)(nImageBase + nOepRVA) : 0;  // for UPX the stored entry point wins later
+    options.nTargetRVA = -1;
+    options.bRebuildImports = bRebuildImports && !bUpx;  // UPX's own packed import list is restored instead
+    options.bFixChecksum = true;
+    options.bRestoreCharacteristics = true;
+
+    HelperRebuild::RESULT rebuild = HelperRebuild::rebuildWithBlob(sInput, sOutput, baData, options, pPdStruct);
+    result.listLog.append(QString("Entry point: %1").arg((nOepRVA >= 0) ? QString("0x%1 (%2)").arg(options.nOEP, 0, 16).arg(oep.listCandidates.first().sRule)
+                                                                           : QString("unchanged (no candidate)")));
+    result.listLog.append(listUpxLog);
+    result.listLog.append(rebuild.listLog);
+
+    if (!rebuild.bSuccess) {
+        result.sError = rebuild.sError;
+        QFile::remove(sOutput);
+        return result;
+    }
+
+    if (bUpx) {
+        HelperUpx::finishRebuiltFile(sOutput, sInput, baData, nTargetRVA, listOriginalSections, &result.listLog);
+        result.sSummary = QString("%1 stream at 0x%2 decompressed (%3 -> %4 bytes); imports, relocations, section table and entry point restored")
+                              .arg(sAlgo)
+                              .arg(blob.nOffset, 0, 16)
+                              .arg(blob.nCompressedSize)
+                              .arg(blob.baData.size());
+    } else {
+        QString sCleared = _clearLeftoverStream(sInput, blob.nOffset, blob.nCompressedSize, sOutput);
+
+        if (!sCleared.isEmpty()) {
+            result.listLog.append(sCleared);
+        }
+
+        // the packer's own sections: the one that held the compressed data and the one with its entry point (the
+        // loader), never one the data was written into
+        QSet<quint32> stPackerSections;
+
+        for (const XPE_DEF::IMAGE_SECTION_HEADER &section : listSections) {
+            quint32 nStart = section.VirtualAddress;
+            quint32 nEnd = nStart + qMax<quint32>(section.Misc.VirtualSize, section.SizeOfRawData);
+            bool bHeldBlob = section.SizeOfRawData && (blob.nOffset >= section.PointerToRawData) && (blob.nOffset < (qint64)section.PointerToRawData + section.SizeOfRawData);
+            bool bLoader = (nEntryPoint >= nStart) && (nEntryPoint < nEnd);
+            bool bTarget = ((qint64)nEnd > nTargetRVA) && ((qint64)nStart < nTargetRVA + blob.baData.size());
+
+            if ((bHeldBlob || bLoader) && !bTarget) {
+                stPackerSections.insert(nStart);
+            }
+        }
+
+        QString sDropped = HelperRebuild::dropLeftoverSections(sOutput, [&](const QString &, quint32 nRVA) { return stPackerSections.contains(nRVA); });
+
+        if (!sDropped.isEmpty()) {
+            result.listLog.append(sDropped);
+        }
+
+        result.sSummary = QString("%1 data at 0x%2 decompressed (%3 -> %4 bytes); entry point %5%6")
+                              .arg(sAlgo)
+                              .arg(blob.nOffset, 0, 16)
+                              .arg(blob.nCompressedSize)
+                              .arg(blob.baData.size())
+                              .arg((nOepRVA >= 0) ? QString("0x%1").arg(options.nOEP, 0, 16) : QString("unchanged"))
+                              .arg(sDropped.isEmpty() ? QString() : QString("; the packer's own sections removed"));
+    }
+
+    result.bSuccess = true;
+
+    return result;
 }
 
 HelperUnpacker::RESULT HelperUnpacker::repairUpx(const QString &sInput, const QString &sOutput, XBinary::PDSTRUCT *pPdStruct)
@@ -239,14 +481,20 @@ HelperUnpacker::RESULT HelperUnpacker::repairUpx(const QString &sInput, const QS
         file.close();
     }
 
-    RESULT resultUnpack = _unpackAs(XBinary::FT_PE32_UPX, sRepaired, sOutput, pPdStruct);
+    // the repaired copy is ordinary UPX again: the Helper's own decoder (every version), then DiE's for older variants
+    RESULT resultUnpack = unpackUpx(sRepaired, sOutput, pPdStruct);
+
+    if (!resultUnpack.bSuccess) {
+        resultUnpack = _unpackAs(XBinary::FT_PE32_UPX, sRepaired, sOutput, pPdStruct);
+    }
 
     if (!resultUnpack.bSuccess) {
         // XUPX picks PE32/PE64 itself from the file; try the 64-bit type explicitly as well
         resultUnpack = _unpackAs(XBinary::FT_PE64_UPX, sRepaired, sOutput, pPdStruct);
     }
 
-    result.listLog.append(resultUnpack.listLog);
+    result.listLog = resultUnpack.listLog + result.listLog;
+    result.sSummary = resultUnpack.sSummary;
 
     if (resultUnpack.bSuccess) {
         result.bSuccess = true;
@@ -256,7 +504,7 @@ HelperUnpacker::RESULT HelperUnpacker::repairUpx(const QString &sInput, const QS
         QFile::remove(sOutput);
         QFile::rename(sRepaired, sOutput);
         result.bSuccess = true;
-        result.listLog.append(QString("The built-in unpacker still failed (%1). Saved the REPAIRED, still packed copy: try `upx -d` on it.").arg(resultUnpack.sError));
+        result.listLog.append(QString("Unpacking still failed (%1). Saved the REPAIRED, still packed copy: try `upx -d` on it.").arg(resultUnpack.sError));
     }
 
     return result;

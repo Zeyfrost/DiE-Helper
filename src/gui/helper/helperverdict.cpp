@@ -104,6 +104,25 @@ QList<HelperEvidence::INDICATOR> HelperVerdict::getDetectionIndicators(const QLi
     return listResult;
 }
 
+bool HelperVerdict::isPacked(const RESULT &verdict, const HelperEvidence::RESULT &evidence)
+{
+    if (verdict.listNamedPackers.isEmpty() && evidence.bIsNET && (evidence.nNetCostura > 0)) {
+        return false;  // the compressed data behind the score are the libraries Costura.Fody embeds, not a packed program
+    }
+
+    return !verdict.listNamedPackers.isEmpty() || (verdict.nPackingScore >= N_PACKED_SCORE);
+}
+
+bool HelperVerdict::isObfuscated(const RESULT &verdict)
+{
+    return !verdict.listNamedObfuscators.isEmpty() || (verdict.nObfuscationScore >= N_OBFUSCATED_SCORE);
+}
+
+bool HelperVerdict::isImportTableMissing(const HelperEvidence::RESULT &evidence)
+{
+    return evidence.nImportFunctions <= N_IMPORTS_MISSING;
+}
+
 HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords)
 {
     RESULT result = {};
@@ -117,7 +136,9 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         for (HelperEvidence::INDICATOR &indicator : listDetections) {
             bool bHeuristic = (indicator.severity != HelperEvidence::SEVERITY_HIGH);
 
-            if (bHeuristic && (indicator.category == HelperEvidence::CATEGORY_PACKING) && indicator.sDetails.contains("Costura", Qt::CaseInsensitive)) {
+            bool bNamesCostura = indicator.sDetails.contains("Costura", Qt::CaseInsensitive) || indicator.sTitle.contains("Costura", Qt::CaseInsensitive);
+
+            if (bHeuristic && (indicator.category == HelperEvidence::CATEGORY_PACKING) && bNamesCostura) {
                 indicator.category = HelperEvidence::CATEGORY_INFO;
                 indicator.severity = HelperEvidence::SEVERITY_INFO;
                 indicator.nWeight = 0;
@@ -164,7 +185,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     // While the file is packed, some "obfuscation" facts are just side effects of the packing: the stub
     // resolves imports itself and the strings are compressed. Keep them visible, but do not let them
     // claim the file is obfuscated on top of being packed.
-    if (!result.listNamedPackers.isEmpty() || (nPackingScore >= 50)) {
+    if (!result.listNamedPackers.isEmpty() || (nPackingScore >= N_PACKED_SCORE)) {
         static const QSet<QString> stExplainedByPacking = {"dynamic_api_resolution", "low_string_density", "code_entropy_elevated"};
 
         for (qint32 i = 0; i < listAll.count(); i++) {
@@ -204,12 +225,12 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         sShort = tr("Packed: %1").arg(result.listNamedPackers.join(", "));
         sTabTitle = tr("Packing: %1").arg(result.listNamedPackers.first());
         result.level = LEVEL_PACKED;
-    } else if (nPackingScore >= 50) {
+    } else if (nPackingScore >= N_PACKED_SCORE) {
         sHeadline = tr("LIKELY PACKED - unknown packer (no signature matched)");
         sShort = tr("Likely packed (unknown packer)");
         sTabTitle = tr("Packing: likely packed");
         result.level = LEVEL_PACKED;
-    } else if (nPackingScore >= 25) {
+    } else if (nPackingScore >= N_SUSPICIOUS_SCORE) {
         sHeadline = tr("POSSIBLY PACKED - weak indicators only");
         sShort = tr("Possibly packed");
         sTabTitle = tr("Packing: possibly packed");

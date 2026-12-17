@@ -1,0 +1,11 @@
+[confuser-style constant]
+[second one é中]
+[]
+[a longer string, repeated: abcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabc]
+42
+-7
+2147483647
+1234567890123
+-1
+3.25
+-0.5

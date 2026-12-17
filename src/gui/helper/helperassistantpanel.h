@@ -35,6 +35,7 @@ public:
     bool canRun() const;           // steps are left
     bool isStarted() const;
     bool isOriginalPacked() const;
+    bool isRunFor(const QString &sFileName) const { return m_assistant.isStarted() && (m_sFileName == sFileName); }
     bool planChangesFile() const;  // false: the plan only analyses and reports (no new file)
     QString getResultFileName() const;  // final file, else the newest intermediate one; empty if nothing was written
     void showSelectedStep();       // (re)send the selected step to the details panel

@@ -51,6 +51,9 @@ public:
         KIND_NET_DECOMPILE,       // .NET: a C# project written by ilspycmd (the file is not changed)
         KIND_ANNOTATE,            // Ghidra / IDA scripts with the decode and library findings (the file is not changed)
         KIND_NET_STRINGS,         // .NET: a copy in which decrypted strings replace the decryptor calls
+        KIND_DECRYPT_STUB,        // unpack: reverse a simple xor / add / rol loop at the entry point (static)
+        KIND_HIDDEN_IMPORTS,      // functions found by API hash / GetProcAddress name added to the import table (a copy that runs the same)
+        KIND_READABLE,            // a reading copy with the decoded data strings in place (a side file, not the next version)
         KIND_SAVE,               // the final file
         KIND_REPORT
     };
@@ -69,7 +72,7 @@ public:
         QString sWhat;        // what it does, in plain words
         QString sWhy;         // why it is in the plan
         bool bMayBreak;       // changes how the program behaves (marked in the GUI and the report)
-        bool bFallback;       // only runs if the previous unpack step of the layer failed
+        bool bFallback;       // "only if needed": an unpack fallback, or a clean-up that depends on what unpacking reveals
         STATUS status;
         QString sResult;      // one line
         QStringList listLog;
@@ -135,6 +138,7 @@ public:
     QList<OUTPUT> getOutputs() const;
     bool isStillPacked() const;        // the last result still looks packed
     const STATE &getOriginalState() const;
+    bool isOriginalPacked() const { return _isPacked(getOriginalState()); }  // the plan's own rule (Costura.Fody is not packing)
     const STATE &getCurrentState() const;
     QStringList getWhatsLeft() const;
     QStringList getManualGuide() const;
@@ -174,8 +178,12 @@ private:
     void _runStep(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct);
     void _runUnpack(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
     void _runDecompress(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
+    void _runDecryptStub(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
+    void _runHiddenImports(qint32 nIndex);
+    void _runReadable(STEP *pStep);
     void _runExternalUpx(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
     void _runCheck(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct);
+    void _dropUnpackedOnlySteps(qint32 nFrom);  // the file stays packed: steps that need an unpacked file go
     void _runCleanup(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
     void _runDecode(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
     void _runNetNames(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
@@ -197,7 +205,6 @@ private:
     static bool _isPacked(const STATE &state);
     static QString _protectedSummary(const STATE &state);
     static QByteArray _blobKey(const HelperDecompressor::BLOB &blob);
-    static QString _clearLeftoverStream(const QString &sInput, qint64 nOffset, qint64 nSize, const QString &sOutput);
 
     bool m_bIsValid;
     OPTIONS m_options;

@@ -485,7 +485,13 @@ void HelperPackingView::_refresh()
     emit summaryChanged(verdict.sTabTitle, verdict.color);
 
     // the plan uses the same detections
-    m_pAssistantPanel->setContext(m_sFileName, m_evidence, m_listRecords, m_hints);
+    // the plan needs DiE's detections: planned without them, a UPX file looked like "an unknown packer" when the
+    // button was pressed while the scan was still running
+    if (m_bResultsReady || m_pAssistantPanel->isRunFor(m_sFileName)) {  // a started run keeps its results through a rescan
+        m_pAssistantPanel->setContext(m_sFileName, m_evidence, m_listRecords, m_hints);
+    } else {
+        m_pAssistantPanel->setMessage(tr("Waiting for DiE's signature scan; the plan follows from its detections."));
+    }
 
     _updateHint();
 }
@@ -603,7 +609,7 @@ void HelperPackingView::_updateHint()
             bFound = m_hints.getGeneric(&hint);
             bIsFallback = bFound;
         }
-    } else if (m_bEvidenceReady && (m_evidence.nPackingScore >= 25)) {
+    } else if (m_bEvidenceReady && (m_evidence.nPackingScore >= HelperVerdict::N_SUSPICIOUS_SCORE)) {
         // packed by something DiE does not know: the generic approach
         bFound = m_hints.getGeneric(&hint);
         bIsFallback = bFound;
