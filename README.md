@@ -1,6 +1,6 @@
 # DiE-Helper
 
-A fork of [Detect It Easy](https://github.com/horsicq/Detect-It-Easy) (the [DIE-engine](https://github.com/horsicq/DIE-engine) GUI and console sources) that shows **how** an EXE or DLL is packed or obfuscated, and helps unpack it. All analysis is static: files are read, never run.
+A fork of [Detect It Easy](https://github.com/horsicq/Detect-It-Easy) (the [DIE-engine](https://github.com/horsicq/DIE-engine) GUI and console sources) that shows **how** an EXE or DLL is packed or obfuscated, and helps unpack it.
 
 What it adds to DiE:
 - **A Packing tab** next to the detection list: a verdict, a colour-coded section map (entropy, flags, entry point), ranked evidence with clickable hex/disassembly locations, and unpacking hints per packer.
