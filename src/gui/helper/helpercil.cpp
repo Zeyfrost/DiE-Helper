@@ -3230,7 +3230,7 @@ bool _decryptorLike(VM &vm, quint32 nMethod, QHash<quint32, bool> *pMemo, qint32
         if (nTable == 0x0A) {
             QString sName;
             qint32 nParams = 0;
-            _memberRefTypeName(vm, (quint32)ins.nArg, &sName, &nParams);
+            const QString sType = _memberRefTypeName(vm, (quint32)ins.nArg, &sName, &nParams);
 
             // (any MemberRef parent: the original looks at the name only)
             if (sName.isEmpty()) {
@@ -3241,7 +3241,9 @@ bool _decryptorLike(VM &vm, quint32 nMethod, QHash<quint32, bool> *pMemo, qint32
                 }
             }
 
-            bResult = _isDecodingName(sName);
+            // ResourceManager.GetString and the like fetch a text by its name (every .NET library's messages); only an
+            // encoding's GetString turns bytes into text
+            bResult = _isDecodingName(sName) && !((sName == "GetString") && !sType.isEmpty() && !sType.startsWith("System.Text."));
         } else if ((nTable == 0x06) && (nDepth < 2)) {
             quint32 nCallee = (quint32)ins.nArg & 0xFFFFFF;
 
@@ -3463,8 +3465,8 @@ QList<CANDIDATE> _findCandidates(VM &vm, const QHash<quint32, bool> &mapWritten,
                 }
 
                 // a decryptor, not any function of the program that happens to take constants
-                if (!bInst && !_decryptorLike(vm, nCallee, &mapDecryptor)) {
-                    continue;
+                if (bInst ? !(nParams && (_genericDecoder(vm, (quint32)ins.nArg) || _decryptorLike(vm, nCallee, &mapDecryptor))) : !_decryptorLike(vm, nCallee, &mapDecryptor)) {
+                    continue;  // (generic: Array.Empty<T>() and other helpers without an argument decode nothing)
                 }
 
                 QVector<VALUE> listValues;

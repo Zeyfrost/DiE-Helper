@@ -92,6 +92,13 @@ public:
         QList<XADDR> listTLSCallbacks;
         qint64 nOverlayOffset;  // -1 if none
         qint64 nOverlaySize;
+        bool bOverlayIsSignature;  // the data after the image is only the file's digital signature
+        // native x86/x64 code, tested by its own call instructions (see _testCode): both false = not tested
+        bool bCodeReadable;        // every code section holds ordinary machine code
+        bool bCodeUnreadable;      // at least one code section holds something else: compressed or encrypted code
+        bool bNoCode;              // a DLL without code worth mentioning (texts, icons, forwarders): nothing to pack
+        bool bHybrid;              // Windows on ARM (CHPE, ARM64X): says x86/x64 but holds ARM code as well
+        QStringList listDenseNotRandom;  // sections with high entropy that do not look random: tables, compressed text
         // strings (printable ASCII runs >= 5 chars over the whole file)
         qint32 nStringCount;
         double dStringDensity;  // strings per KiB of raw section data
