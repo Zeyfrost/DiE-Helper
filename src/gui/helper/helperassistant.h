@@ -53,6 +53,8 @@ public:
         KIND_NET_STRINGS,         // .NET: a copy in which decrypted strings replace the decryptor calls
         KIND_DECRYPT_STUB,        // unpack: reverse a simple xor / add / rol loop at the entry point (static)
         KIND_HIDDEN_IMPORTS,      // functions found by API hash / GetProcAddress name added to the import table (a copy that runs the same)
+        KIND_PAYLOADS,            // programs hidden in resources, data or the overlay, extracted to a folder (the file is not changed)
+        KIND_SOURCE,              // a script program in a native wrapper (PyInstaller, Electron): its files extracted to a folder
         KIND_READABLE,            // a reading copy with the decoded data strings in place (a side file, not the next version)
         KIND_SAVE,               // the final file
         KIND_REPORT
@@ -161,6 +163,8 @@ private:
         QString sFinalFileName;
         QString sReportFileName;
         QString sNetFilesFolder;       // files the .NET unwrap step extracted (references for the decompiler)
+        QString sPayloadFolder;        // hidden programs the payload step extracted
+        QString sWrapperFolder;        // the script program's files (PyInstaller, Electron)
         QString sSourceFolder;         // the C# project the decompile step wrote
         QString sBeforeRename;         // the file the rename step read (its names are the scrambled ones)
         HelperAnnotate::INPUT annotate;  // findings of the decode and library steps, for the annotation scripts
@@ -181,6 +185,8 @@ private:
     void _runDecryptStub(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
     void _runHiddenImports(qint32 nIndex);
     void _runReadable(STEP *pStep);
+    void _runPayloads(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
+    void _runSource(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
     void _runExternalUpx(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
     void _runCheck(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct);
     void _dropUnpackedOnlySteps(qint32 nFrom);  // the file stays packed: steps that need an unpacked file go

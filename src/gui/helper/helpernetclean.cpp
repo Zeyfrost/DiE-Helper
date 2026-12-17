@@ -2,6 +2,8 @@
 // from vmpeel's layers/dotnet.py (MIT by permission of its author).
 #include "helpernetclean.h"
 
+#include "helperfiles.h"
+
 #include <QDir>
 #include <QDirIterator>
 #include <QElapsedTimer>
@@ -23,8 +25,6 @@
 
 static const qint64 N_MAX_BUNDLE_SCAN = 256 * 1024 * 1024;  // the marker is in the host, before the appended files
 static const qint64 N_MAX_MANIFEST = 8 * 1024 * 1024;
-static const qint64 N_MAX_ENTRY = 512 * 1024 * 1024;
-static const qint64 N_MAX_TOTAL = 2048LL * 1024 * 1024;
 static const qint32 N_MAX_RENAMED_ROWS = 5000;
 static const qint32 N_MAX_LISTED_FILES = 300;
 static const qint64 N_DECOMPILE_TIMEOUT_MS = 30 * 60 * 1000;
@@ -280,63 +280,6 @@ static bool _isDll(const QByteArray &baData)
     return (nNt + 24 <= (quint32)baData.size()) && (qFromLittleEndian<quint16>(baData.constData() + nNt + 22) & 0x2000);
 }
 
-static QString _safeRelative(const QString &sName)
-{
-    static const QRegularExpression regExp("[^A-Za-z0-9_.\\-]+");
-    QStringList listParts;
-
-    for (const QString &sPart : QString(sName).replace('\\', '/').split('/')) {
-        if (sPart.isEmpty() || (sPart == ".") || (sPart == "..")) {
-            continue;
-        }
-
-        QString sSafe = QString(sPart).replace(regExp, "_").left(120);
-
-        while (sSafe.startsWith('.')) {
-            sSafe.remove(0, 1);
-        }
-
-        listParts.append(sSafe.isEmpty() ? QString("_") : sSafe);
-    }
-
-    return listParts.isEmpty() ? QString("_") : listParts.join('/');
-}
-
-static bool _writeFile(const QString &sPath, const QByteArray &baData)
-{
-    QDir().mkpath(QFileInfo(sPath).absolutePath());
-    QFile file(sPath);
-
-    return file.open(QIODevice::WriteOnly) && (file.write(baData) == baData.size());
-}
-
-static QString _uniquePath(const QString &sPath, QSet<QString> *pSetUsed)
-{
-    QString sResult = sPath;
-    QFileInfo fileInfo(sPath);
-
-    for (qint32 i = 2; pSetUsed->contains(sResult.toLower()); i++) {
-        sResult = QDir(fileInfo.path()).filePath(QString("%1_%2%3").arg(fileInfo.completeBaseName()).arg(i).arg(fileInfo.suffix().isEmpty() ? QString() : "." + fileInfo.suffix()));
-    }
-
-    pSetUsed->insert(sResult.toLower());
-
-    return sResult;
-}
-
-static QString _size(qint64 nSize)
-{
-    if (nSize >= 1024 * 1024) {
-        return QString("%1 MB").arg(QString::number((double)nSize / (1024.0 * 1024.0), 'f', 1));
-    }
-
-    if (nSize >= 1024) {
-        return QString("%1 KB").arg(QString::number((double)nSize / 1024.0, 'f', 1));
-    }
-
-    return QString("%1 bytes").arg(nSize);
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // Probe
 
@@ -388,7 +331,7 @@ HelperNetClean::PROBE HelperNetClean::probe(const QString &sFileName)
 
             if (_isPe(baHead)) {
                 result.nEmbeddedPe++;
-                listEmbedded.append(QString("%1 (%2)").arg(resource.sName, _size(resource.nSize)));
+                listEmbedded.append(QString("%1 (%2)").arg(resource.sName, HelperFiles::sizeText(resource.nSize)));
             }
         }
     }
@@ -469,8 +412,8 @@ HelperNetClean::UNWRAP_RESULT HelperNetClean::unwrap(const QString &sFileName, c
 
             qint64 nStored = entry.nCompressed ? entry.nCompressed : entry.nSize;
 
-            if ((nStored > N_MAX_ENTRY) || (entry.nSize > N_MAX_ENTRY) || (nTotal + entry.nSize > N_MAX_TOTAL)) {
-                result.listLog.append(tr("Skipped %1: too large (%2)").arg(entry.sPath, _size(entry.nSize)));
+            if ((nStored > HelperFiles::N_MAX_ENTRY) || (entry.nSize > HelperFiles::N_MAX_ENTRY) || (nTotal + entry.nSize > HelperFiles::N_MAX_TOTAL)) {
+                result.listLog.append(tr("Skipped %1: too large (%2)").arg(entry.sPath, HelperFiles::sizeText(entry.nSize)));
                 continue;
             }
 
@@ -488,9 +431,9 @@ HelperNetClean::UNWRAP_RESULT HelperNetClean::unwrap(const QString &sFileName, c
                 baData = baOutput;
             }
 
-            QString sPath = _uniquePath(QDir(sFolder).filePath(_safeRelative(entry.sPath)), &setUsed);
+            QString sPath = HelperFiles::uniquePath(QDir(sFolder).filePath(HelperFiles::safeRelative(entry.sPath)), &setUsed);
 
-            if (!_writeFile(sPath, baData)) {
+            if (!HelperFiles::writeFile(sPath, baData)) {
                 result.sError = tr("Cannot write %1").arg(QDir::toNativeSeparators(sPath));
                 return result;
             }
@@ -547,12 +490,12 @@ HelperNetClean::UNWRAP_RESULT HelperNetClean::unwrap(const QString &sFileName, c
             continue;
         }
 
-        if ((resource.nSize > N_MAX_ENTRY) || (nTotal + resource.nSize > N_MAX_TOTAL)) {
-            result.listLog.append(tr("Skipped %1: too large (%2)").arg(resource.sName, _size(resource.nSize)));
+        if ((resource.nSize > HelperFiles::N_MAX_ENTRY) || (nTotal + resource.nSize > HelperFiles::N_MAX_TOTAL)) {
+            result.listLog.append(tr("Skipped %1: too large (%2)").arg(resource.sName, HelperFiles::sizeText(resource.nSize)));
             continue;
         }
 
-        QByteArray baData = assembly.resourceData(resource, N_MAX_ENTRY);
+        QByteArray baData = assembly.resourceData(resource, HelperFiles::N_MAX_ENTRY);
         QString sName = resource.sName;
         QString sWhat = tr("resource");
         QString sSubFolder = "resources";
@@ -565,7 +508,7 @@ HelperNetClean::UNWRAP_RESULT HelperNetClean::unwrap(const QString &sFileName, c
             if (bCompressed) {
                 QByteArray baOutput;
 
-                if (HelperDecompressor::decompress(HelperDecompressor::ALGO_DEFLATE, baData, &baOutput, N_MAX_ENTRY) && !baOutput.isEmpty()) {
+                if (HelperDecompressor::decompress(HelperDecompressor::ALGO_DEFLATE, baData, &baOutput, HelperFiles::N_MAX_ENTRY) && !baOutput.isEmpty()) {
                     baData = baOutput;
                     sWhat = tr("Costura.Fody embedded file, inflated");
                 } else {
@@ -591,9 +534,9 @@ HelperNetClean::UNWRAP_RESULT HelperNetClean::unwrap(const QString &sFileName, c
             }
         }
 
-        QString sPath = _uniquePath(QDir(sFolder).filePath(sSubFolder + "/" + _safeRelative(sName)), &setUsed);
+        QString sPath = HelperFiles::uniquePath(QDir(sFolder).filePath(sSubFolder + "/" + HelperFiles::safeRelative(sName)), &setUsed);
 
-        if (!_writeFile(sPath, baData)) {
+        if (!HelperFiles::writeFile(sPath, baData)) {
             result.sError = tr("Cannot write %1").arg(QDir::toNativeSeparators(sPath));
             return result;
         }
@@ -1006,7 +949,7 @@ HelperNetClean::RENAME_RESULT HelperNetClean::rename(const QString &sFileName, c
 
     QFile::remove(sOutput);
 
-    if (!_writeFile(sOutput, baOutput)) {
+    if (!HelperFiles::writeFile(sOutput, baOutput)) {
         result.sError = tr("Cannot write %1").arg(QDir::toNativeSeparators(sOutput));
         return result;
     }

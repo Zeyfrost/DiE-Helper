@@ -1,0 +1,10 @@
+// Resources of payload64.exe: harmless hello builds stored in different ways. The .bin files are made by
+// make_wrapped_samples.py from the hello samples (see there).
+101 RCDATA "payload_plain.bin"
+102 RCDATA "payload_xor.bin"
+103 RCDATA "payload_zlib.bin"
+104 RCDATA "payload_lzma.bin"
+105 RCDATA "payload_gzip.bin"
+// not a program: text that starts with "MZ" and text that is compressed must not be reported
+201 RCDATA "payload_decoy1.bin"
+202 RCDATA "payload_decoy2.bin"

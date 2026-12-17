@@ -1,0 +1,93 @@
+// DiE Helper (fork addition): writing extracted files safely (see helperfiles.h).
+#include "helperfiles.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QRegularExpression>
+#include <QStringList>
+
+QString HelperFiles::safeRelative(const QString &sName)
+{
+    static const QRegularExpression regExp("[^A-Za-z0-9_.\\-]+");
+    // device names Windows reserves in every folder, with or without an extension
+    static const QRegularExpression regExpDevice("^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\\.|$)", QRegularExpression::CaseInsensitiveOption);
+    QStringList listParts;
+
+    for (const QString &sPart : QString(sName).replace('\\', '/').split('/')) {
+        if (sPart.isEmpty() || (sPart == ".") || (sPart == "..")) {
+            continue;
+        }
+
+        QString sSafe = QString(sPart).replace(regExp, "_").left(120);
+
+        while (sSafe.startsWith('.')) {
+            sSafe.remove(0, 1);
+        }
+
+        while (sSafe.endsWith('.')) {
+            sSafe.chop(1);  // Windows drops them: "x.exe." would become "x.exe"
+        }
+
+        if (regExpDevice.match(sSafe).hasMatch()) {
+            sSafe.prepend('_');
+        }
+
+        listParts.append(sSafe.isEmpty() ? QString("_") : sSafe);
+    }
+
+    return listParts.isEmpty() ? QString("_") : listParts.join('/');
+}
+
+QString HelperFiles::inertName(const QString &sPath)
+{
+    static const QSet<QString> stPrograms = {"exe", "com", "scr", "pif", "cpl",  "msi",  "msp", "msix", "appx", "lnk",
+                                             "url", "jar", "chm", "gadget", "application", "appref-ms", "pyc", "pyo", "pyz", "pyzw"};
+    static const QSet<QString> stScripts = {"bat", "cmd", "ps1", "psm1", "ps1xml", "vbs", "vbe", "js", "jse", "wsf", "wsh", "wsc", "hta", "sct", "reg", "inf", "py", "pyw"};
+    QString sSuffix = QFileInfo(sPath).suffix().toLower();
+
+    if (stPrograms.contains(sSuffix)) {
+        return sPath + QString(".bin");
+    }
+
+    if (stScripts.contains(sSuffix)) {
+        return sPath + QString(".txt");
+    }
+
+    return sPath;
+}
+
+QString HelperFiles::uniquePath(const QString &sPath, QSet<QString> *pSetUsed)
+{
+    QString sResult = sPath;
+    QFileInfo fileInfo(sPath);
+
+    for (qint32 i = 2; pSetUsed->contains(sResult.toLower()); i++) {
+        sResult = QDir(fileInfo.path()).filePath(QString("%1_%2%3").arg(fileInfo.completeBaseName()).arg(i).arg(fileInfo.suffix().isEmpty() ? QString() : "." + fileInfo.suffix()));
+    }
+
+    pSetUsed->insert(sResult.toLower());
+
+    return sResult;
+}
+
+bool HelperFiles::writeFile(const QString &sPath, const QByteArray &baData)
+{
+    QDir().mkpath(QFileInfo(sPath).absolutePath());
+    QFile file(sPath);
+
+    return file.open(QIODevice::WriteOnly) && (file.write(baData) == baData.size());
+}
+
+QString HelperFiles::sizeText(qint64 nSize)
+{
+    if (nSize >= 1024 * 1024) {
+        return QString("%1 MB").arg(QString::number((double)nSize / (1024.0 * 1024.0), 'f', 1));
+    }
+
+    if (nSize >= 1024) {
+        return QString("%1 KB").arg(QString::number((double)nSize / 1024.0, 'f', 1));
+    }
+
+    return QString("%1 bytes").arg(nSize);
+}

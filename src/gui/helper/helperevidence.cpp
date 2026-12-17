@@ -1315,6 +1315,68 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         }
     }
 
+    // ---- a script program in a native wrapper: its archive explains the compressed data after the image
+    result.wrapper = HelperWrapper::probe(sFileName);
+
+    if (result.wrapper.isValid()) {
+        if (result.wrapper.format == HelperWrapper::FORMAT_PYINSTALLER) {
+            static const QSet<QString> stExplained = {"overlay_high_entropy", "high_file_entropy"};
+
+            for (INDICATOR &indicator : result.listIndicators) {
+                if (stExplained.contains(indicator.sId)) {
+                    indicator.category = CATEGORY_INFO;
+                    indicator.severity = SEVERITY_INFO;
+                    indicator.nWeight = 0;
+                    indicator.sDetails += QString(" (PyInstaller's archive)");
+                }
+            }
+        }
+
+        _addIndicator(&result, "script_wrapper", CATEGORY_INFO, SEVERITY_INFO, 0, QString("%1 program").arg(result.wrapper.sName),
+                      (result.wrapper.format == HelperWrapper::FORMAT_ELECTRON)
+                          ? QString("The program is %1 code in resources\\app.asar next to this file; the EXE only starts it").arg(result.wrapper.sLanguage)
+                          : QString("The program is %1 code in an archive at the end of the file; the EXE only starts it").arg(result.wrapper.sLanguage));
+    }
+
+    // ---- programs hidden in resources, section data or the overlay (a .NET bundle or a PyInstaller archive holds the
+    // program's own files: they have their own extraction)
+    if (!result.bIsNET && (result.wrapper.format != HelperWrapper::FORMAT_PYINSTALLER) && (result.nFileSize <= N_NET_MAX_DEEP_SCAN) &&
+        !((result.nOverlayOffset != -1) && HelperNetClean::probe(sFileName).bBundle)) {
+        result.listPayloads = HelperPayload::find(sFileName).listPayloads;
+        QStringList listPlain;
+        QStringList listEncoded;
+        const HelperPayload::PAYLOAD *pFirstPlain = nullptr;
+        const HelperPayload::PAYLOAD *pFirstEncoded = nullptr;
+
+        for (const HelperPayload::PAYLOAD &payload : result.listPayloads) {
+            const bool bEncoded = HelperPayload::isEncoded(payload);
+            QString sText = QString("%1 in %2").arg(payload.sType, payload.sWhere);
+
+            if (bEncoded) {
+                sText += QString(", %1").arg(HelperPayload::methodToString(payload));
+                pFirstEncoded = pFirstEncoded ? pFirstEncoded : &payload;
+            } else {
+                pFirstPlain = pFirstPlain ? pFirstPlain : &payload;
+            }
+
+            (bEncoded ? listEncoded : listPlain).append(sText);
+        }
+
+        auto join = [](const QStringList &list) { return QStringList(list.mid(0, 5)).join("; ") + ((list.count() > 5) ? QString("; ... (%1 in all)").arg(list.count()) : QString()); };
+
+        if (pFirstEncoded) {
+            // nobody encodes a program by accident: a dropper or crypter decodes and starts it
+            _addIndicator(&result, "hidden_program", CATEGORY_OBFUSCATION, SEVERITY_MEDIUM, 25, "Hidden program", join(listEncoded), LOCATION_HEX, pFirstEncoded->nOffset,
+                          pFirstEncoded->nStoredSize);
+        }
+
+        if (pFirstPlain) {
+            // installers, tools with a driver and many ordinary programs do this
+            _addIndicator(&result, "embedded_program", CATEGORY_INFO, SEVERITY_INFO, 0, "Carries a program", join(listPlain), LOCATION_HEX, pFirstPlain->nOffset,
+                          pFirstPlain->nStoredSize);
+        }
+    }
+
     // ---- rank and score
     std::stable_sort(result.listIndicators.begin(), result.listIndicators.end(), [](const INDICATOR &indicator1, const INDICATOR &indicator2) {
         return indicator1.nWeight > indicator2.nWeight;

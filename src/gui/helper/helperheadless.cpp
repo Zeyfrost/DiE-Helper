@@ -148,6 +148,17 @@ int HelperHeadless::run(const QStringList &listArguments)
         listLines.append(QString("Warning: DiE's signature database could not be loaded; only the Helper's own evidence was used"));
     }
 
+    if (evidence.wrapper.isValid()) {
+        listLines.append(QString("Wrapper: %1 | %2").arg(evidence.wrapper.sName, evidence.wrapper.sLanguage));
+    }
+
+    for (const HelperPayload::PAYLOAD &payload : evidence.listPayloads) {
+        listLines.append(QString("Payload: %1 | %2 | %3 | %4 bytes at 0x%5")
+                             .arg(payload.sWhere, payload.sType, HelperPayload::methodToString(payload))
+                             .arg(payload.nSize)
+                             .arg(payload.nOffset, 0, 16));
+    }
+
     listLines.append(QString("Before: %1").arg(assistant.getOriginalState().verdict.sShort));
     listLines.append(QString("Plan: %1").arg(_oneLine(assistant.getHeadline())));
 

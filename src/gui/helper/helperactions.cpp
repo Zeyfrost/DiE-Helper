@@ -285,6 +285,10 @@ QWidget *HelperActions::createToolBar(QWidget *pParent)
     gate(_addAction(m_pMenuExport, tr("Ghidra / IDA scripts..."), tr("names and comments with the findings, for your disassembler"), SLOT(onAnnotate())), isNative);
     gate(_addAction(m_pMenuExport, tr("Custom signature..."), tr("teach DiE to recognise this packer next time"), SLOT(onSignature())), isNative);
     m_pMenuExport->addSeparator();
+    gate(_addAction(m_pMenuExport, tr("Extract hidden programs"), tr("programs in resources, data or the overlay, also encoded ones"), SLOT(onPayloads())),
+         [this]() { return m_bHasEvidence && !m_evidence.listPayloads.isEmpty(); });
+    gate(_addAction(m_pMenuExport, tr("Extract the program's files"), tr("Python (PyInstaller) or JavaScript (Electron) programs"), SLOT(onSource())),
+         [this]() { return m_bHasEvidence && m_evidence.wrapper.isValid(); });
     gate(_addAction(m_pMenuExport, tr("Extract embedded files..."), tr("files hidden inside (DiE's extractor)"), SLOT(onExtract())),
          [this]() { return !m_sFileName.isEmpty(); });
     gate(_addAction(m_pMenuExport, tr("Save overlay..."), tr("the data appended after the image"), SLOT(onSaveOverlay())), hasOverlay);
@@ -1166,6 +1170,91 @@ void HelperActions::onNetUnwrap()
         if (!result.sMainAssembly.isEmpty()) {
             result.listLog.append(tr("The application's own assembly: %1 (open it in DiE to go on)").arg(QDir::toNativeSeparators(result.sMainAssembly)));
         }
+    }
+
+    _finishFolderAction(sTitle, result.bSuccess, result.sError, result.listLog, sFolder);
+}
+
+void HelperActions::onPayloads()
+{
+    const QString sTitle = tr("Extract hidden programs");
+
+    if (!_isReady(sTitle) || !_hasEvidence(sTitle)) {
+        return;
+    }
+
+    QString sFolder = _getOutputFolder("payloads");
+
+    if (sFolder.isEmpty()) {
+        return;
+    }
+
+    HelperPayload::EXTRACT_RESULT result = {};
+    QString sInput = m_sFileName;
+    const QList<HelperPayload::PAYLOAD> listPayloads = m_evidence.listPayloads;
+
+    if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperPayload::extract(sInput, listPayloads, sFolder, pPdStruct); })) {
+        QDir(sFolder).removeRecursively();
+        _showCancelled(sTitle);
+        return;
+    }
+
+    if (result.bSuccess) {
+        TABLE table = {};
+        table.sTitle = tr("Programs hidden inside the file");
+        table.listHeaders = {tr("File"), tr("Type"), tr("Found in"), tr("How it was stored"), tr("Size (bytes)"), tr("SHA-256")};
+
+        for (const HelperPayload::EXTRACTED &file : result.listFiles) {
+            table.listRows.append({QFileInfo(file.sPath).fileName(), file.payload.sType, file.payload.sWhere, HelperPayload::methodToString(file.payload), QString::number(file.payload.nSize),
+                                   file.sSha256});
+            table.listLocations.append(_location(HelperEvidence::LOCATION_HEX, file.payload.nOffset, file.payload.nStoredSize, 0));
+        }
+
+        _emitTable(table);
+    }
+
+    _finishFolderAction(sTitle, result.bSuccess, result.sError, result.listLog, sFolder);
+}
+
+void HelperActions::onSource()
+{
+    const QString sTitle = tr("Extract the program's files");
+
+    if (!_isReady(sTitle) || !_hasEvidence(sTitle)) {
+        return;
+    }
+
+    QString sFolder = _getOutputFolder("files");
+
+    if (sFolder.isEmpty()) {
+        return;
+    }
+
+    HelperWrapper::EXTRACT_RESULT result = {};
+    QString sInput = m_sFileName;
+    const HelperWrapper::PROBE wrapper = m_evidence.wrapper;
+
+    if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperWrapper::extract(sInput, wrapper, sFolder, pPdStruct); })) {
+        QDir(sFolder).removeRecursively();
+        _showCancelled(sTitle);
+        return;
+    }
+
+    if (result.bSuccess) {
+        TABLE table = {};
+        table.sTitle = tr("Files of the %1 program").arg(wrapper.sLanguage);
+        table.listHeaders = {tr("File"), tr("What"), tr("Size (bytes)")};
+
+        for (const HelperWrapper::EXTRACTED &file : result.listFiles) {
+            if (table.listRows.count() >= 1000) {
+                break;
+            }
+
+            table.listRows.append({QDir::toNativeSeparators(QDir(sFolder).relativeFilePath(file.sPath)), file.sWhat, QString::number(file.nSize)});
+            table.listLocations.append(HelperEvidence::INDICATOR());
+        }
+
+        _emitTable(table);
     }
 
     _finishFolderAction(sTitle, result.bSuccess, result.sError, result.listLog, sFolder);

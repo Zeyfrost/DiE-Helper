@@ -11,6 +11,7 @@
 #include "helperapihash.h"
 #include "helpercil.h"
 #include "helperdecompressor.h"
+#include "helperfiles.h"
 #include "helperhiddenimports.h"
 #include "helperlibsigs.h"
 #include "helpernetinfo.h"
@@ -161,6 +162,18 @@ HelperAssistant::STEP HelperAssistant::_makeStep(KIND kind, qint32 nLayer, const
             result.sWhat = tr("Some programs find Windows functions at run time (by a hash of the name, or by asking GetProcAddress for them) so "
                               "they do not show up as imports. This adds the ones the decode step found to the import table of a copy, so "
                               "disassemblers and DiE list them like any import. The program's own calls are unchanged; it runs the same.");
+            break;
+        case KIND_PAYLOADS:
+            result.sTitle = tr("Extract the hidden programs");
+            result.sWhat = tr("A file can carry whole programs in its resources, in its data or after its end; droppers encode them so that they are not "
+                              "noticed. This decodes each one into a folder. The copies are named .bin so that a double-click cannot start them, and the "
+                              "file itself is not changed.");
+            break;
+        case KIND_SOURCE:
+            result.sTitle = tr("Extract the program's own files");
+            result.sWhat = tr("The EXE is only a starter for a script program kept in an archive. This unpacks the archive into a folder: the scripts or "
+                              "byte code, the libraries and the data files. Files that a double-click would start get .bin or .txt appended. Nothing is run "
+                              "and the EXE is not changed.");
             break;
         case KIND_READABLE:
             result.sTitle = tr("Write a readable copy");
@@ -380,6 +393,12 @@ QList<HelperAssistant::STEP> HelperAssistant::_planCleanup(const STATE &state, b
         if (bHasTls) {
             listResult.append(_makeStep(KIND_TLS, 0, tr("The file has %1 TLS callback(s): code that runs before the entry point.").arg(evidence.listTLSCallbacks.count())));
         }
+    }
+
+    if (!evidence.listPayloads.isEmpty()) {
+        listResult.append(_makeStep(KIND_PAYLOADS, 0, tr("%1 program(s) found inside the file.").arg(evidence.listPayloads.count())));
+    } else if (bAfterUnpack && !evidence.bIsNET) {
+        listResult.append(_makeStep(KIND_PAYLOADS, 0, tr("Programs hidden in a packed file only show once it is unpacked."), true));
     }
 
     bool bObfuscated = HelperVerdict::isObfuscated(state.verdict);
@@ -640,6 +659,23 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
     }
 
     bool bPacked = _isPacked(m_original);
+    const bool bWrapper = evidence.wrapper.isValid();
+    STEP source = _makeStep(KIND_SOURCE, 0, bWrapper ? tr("The program is %1 code; the EXE is only its starter (%2).").arg(evidence.wrapper.sLanguage, evidence.wrapper.sName) : QString());
+
+    if (bWrapper && !bPacked) {
+        // the native code is the wrapper's own starter: the same in every such program, nothing to decode or clean there
+        m_data.listSteps.append(source);
+
+        if (!evidence.listPayloads.isEmpty()) {
+            m_data.listSteps.append(_makeStep(KIND_PAYLOADS, 0, tr("%1 program(s) found inside the file.").arg(evidence.listPayloads.count())));
+        }
+
+        m_data.listSteps.append(_makeStep(KIND_REPORT, 0, tr("A record of what was done and what is left.")));
+        m_sHeadline = tr("%1 program (%2): the EXE only starts it, so there is nothing to unpack in its own code. The plan extracts the program's files.")
+                          .arg(evidence.wrapper.sLanguage, evidence.wrapper.sName);
+        return;
+    }
+
     QList<STEP> listLayer;
     QString sProtector;
 
@@ -655,9 +691,17 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
 
     m_data.listSteps = listLayer;
 
+    if (bWrapper) {
+        m_data.listSteps.prepend(source);  // the archive is read from the original file, packed starter or not
+    }
+
     if (bCanUnpack) {
         m_data.listSteps.append(_planCleanup(m_original, true));
     } else if (bPacked) {
+        if (!evidence.listPayloads.isEmpty()) {
+            m_data.listSteps.append(_makeStep(KIND_PAYLOADS, 0, tr("%1 program(s) found inside the file.").arg(evidence.listPayloads.count())));
+        }
+
         m_data.listSteps.append(_makeStep(KIND_REPORT, 0, tr("A record of what was found and the manual guide.")));
     } else {
         m_data.listSteps.append(_planCleanup(m_original, false));
@@ -688,6 +732,11 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
                          (step.kind == KIND_HIDDEN_IMPORTS) || (step.kind == KIND_READABLE);
         }
 
+        if (!evidence.listPayloads.isEmpty()) {
+            m_sHeadline = tr("Not packed, but the file carries %1 program(s) inside it. The plan extracts them and looks for hidden strings and API hashes (%2 steps).")
+                              .arg(evidence.listPayloads.count())
+                              .arg(nSteps);
+        } else
         m_sHeadline = bLookOnly ? tr("Not packed, and the quick checks found no obfuscation. The steps look deeper: hidden strings and API hashes "
                                      "and the known library code, so the program's own code stands out.")
                                 : tr("Not packed. %1 step(s) apply to clean it up and document it.").arg(nSteps);
@@ -881,6 +930,14 @@ QList<HelperAssistant::OUTPUT> HelperAssistant::getOutputs() const
         listResult.append({m_data.sNetFilesFolder, tr("folder: the files the program carries"), tr("some are programs")});
     }
 
+    if (!m_data.sWrapperFolder.isEmpty() && QFileInfo(m_data.sWrapperFolder).isDir()) {
+        listResult.append({m_data.sWrapperFolder, tr("folder: the script program's files"), tr("no (made safe to look at)")});
+    }
+
+    if (!m_data.sPayloadFolder.isEmpty() && QFileInfo(m_data.sPayloadFolder).isDir()) {
+        listResult.append({m_data.sPayloadFolder, tr("folder: hidden programs"), tr("no (named .bin on purpose)")});
+    }
+
     if (!m_data.sSourceFolder.isEmpty()) {
         listResult.append({m_data.sSourceFolder, tr("folder: C# project (decompiled)"), tr("source code")});
     }
@@ -940,6 +997,8 @@ QString HelperAssistant::kindToString(KIND kind)
         case KIND_NET_STRINGS: return tr("clean-up");
         case KIND_HIDDEN_IMPORTS: return tr("clean-up");
         case KIND_READABLE: return tr("decode");
+        case KIND_PAYLOADS: return tr("extract");
+        case KIND_SOURCE: return tr("source");
         case KIND_SAVE: return tr("save");
         case KIND_REPORT: return tr("report");
     }
@@ -1149,6 +1208,8 @@ void HelperAssistant::_runStep(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
         case KIND_NET_STRINGS: _runNetStrings(&m_data.listSteps[nIndex], pPdStruct); break;
         case KIND_HIDDEN_IMPORTS: _runHiddenImports(nIndex); break;  // may insert a Save step
         case KIND_READABLE: _runReadable(&m_data.listSteps[nIndex]); break;
+        case KIND_PAYLOADS: _runPayloads(&m_data.listSteps[nIndex], pPdStruct); break;
+        case KIND_SOURCE: _runSource(&m_data.listSteps[nIndex], pPdStruct); break;
         case KIND_SAVE: _runSave(&m_data.listSteps[nIndex]); break;
         case KIND_REPORT: _runReport(&m_data.listSteps[nIndex]); break;
     }
@@ -1274,6 +1335,108 @@ void HelperAssistant::_runHiddenImports(qint32 nIndex)
 
     if (!bHasSave) {
         m_data.listSteps.insert(nReport, _makeStep(KIND_SAVE, 0, tr("The copy with the hidden imports, under a clear name.")));
+    }
+}
+
+void HelperAssistant::_runPayloads(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
+{
+    const STATE &state = m_data.current;
+
+    if (state.evidence.listPayloads.isEmpty()) {
+        pStep->status = STEP_SKIPPED;
+        pStep->sResult = tr("Not needed: no hidden programs were found.");
+        return;
+    }
+
+    QString sFolder = QDir(m_sWorkFolder).filePath(QString("%1.payloads").arg(QFileInfo(m_original.sFileName).completeBaseName()));
+
+    if (QFileInfo(sFolder).isDir()) {
+        QDir(sFolder).removeRecursively();  // this assistant's own output of an earlier try
+    }
+
+    HelperPayload::EXTRACT_RESULT result = HelperPayload::extract(state.sFileName, state.evidence.listPayloads, sFolder, pPdStruct);
+    pStep->listLog = result.listLog;
+
+    if (!result.bSuccess) {
+        pStep->status = STEP_FAILED;
+        pStep->sResult = result.sError;
+        return;
+    }
+
+    HelperReport::EXTRA extra = {};
+    extra.sTitle = tr("Programs hidden inside the file (extracted to %1)").arg(QDir::toNativeSeparators(sFolder));
+    extra.listHeaders = {tr("File"), tr("Type"), tr("Found in"), tr("Offset"), tr("How it was stored"), tr("Size"), tr("SHA-256")};
+    qint32 nEncoded = 0;
+
+    for (const HelperPayload::EXTRACTED &file : result.listFiles) {
+        extra.listRows.append({QFileInfo(file.sPath).fileName(), file.payload.sType, file.payload.sWhere, _hex(file.payload.nOffset), HelperPayload::methodToString(file.payload),
+                               HelperFiles::sizeText(file.payload.nSize), file.sSha256});
+        nEncoded += HelperPayload::isEncoded(file.payload) ? 1 : 0;
+    }
+
+    m_data.listDecoded.append(extra);
+    m_data.sPayloadFolder = sFolder;
+    m_data.listWhatsLeft.append(tr("%1 program(s) were inside the file (%2 of them encoded). They are programs of their own: open each one from %3 in DiE and run the assistant on it.")
+                                    .arg(result.listFiles.count())
+                                    .arg(nEncoded)
+                                    .arg(QFileInfo(sFolder).fileName()));
+    pStep->status = STEP_DONE;
+    pStep->sOutput = sFolder;
+    pStep->sResult = tr("Extracted %1 of %2 program(s) (%3 encoded) into %4.").arg(result.listFiles.count()).arg(state.evidence.listPayloads.count()).arg(nEncoded).arg(QFileInfo(sFolder).fileName());
+}
+
+void HelperAssistant::_runSource(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
+{
+    const HelperWrapper::PROBE &wrapper = m_original.evidence.wrapper;
+    QString sFolder = QDir(m_sWorkFolder).filePath(QString("%1.files").arg(QFileInfo(m_original.sFileName).completeBaseName()));
+
+    if (QFileInfo(sFolder).isDir()) {
+        QDir(sFolder).removeRecursively();  // this assistant's own output of an earlier try
+    }
+
+    HelperWrapper::EXTRACT_RESULT result = HelperWrapper::extract(m_original.sFileName, wrapper, sFolder, pPdStruct);
+    pStep->listLog = result.listLog;
+
+    if (!result.bSuccess) {
+        pStep->status = STEP_FAILED;
+        pStep->sResult = result.sError;
+        return;
+    }
+
+    HelperReport::EXTRA extra = {};
+    extra.sTitle = tr("Files of the %1 program (extracted to %2)").arg(wrapper.sLanguage, QDir::toNativeSeparators(sFolder));
+    extra.listHeaders = {tr("File"), tr("What"), tr("Size")};
+    QStringList listMain;
+
+    for (const HelperWrapper::EXTRACTED &file : result.listFiles) {
+        QString sRelative = QDir(sFolder).relativeFilePath(file.sPath);
+
+        if (file.bMain) {
+            listMain.append(sRelative);
+            extra.listRows.prepend({sRelative, file.sWhat, HelperFiles::sizeText(file.nSize)});  // the program's own start first
+        } else if (extra.listRows.count() < N_REPORT_NAMES) {
+            extra.listRows.append({sRelative, file.sWhat, HelperFiles::sizeText(file.nSize)});
+        }
+    }
+
+    m_data.listDecoded.append(extra);
+    m_data.sWrapperFolder = sFolder;
+
+    if (wrapper.format == HelperWrapper::FORMAT_PYINSTALLER) {
+        m_data.listWhatsLeft.append(tr("The Python files are byte code (.pyc), not source text. A Python decompiler turns them back into readable code: remove the added .bin first, "
+                                       "and work on a copy."));
+    }
+
+    pStep->status = STEP_DONE;
+    pStep->sOutput = sFolder;
+    pStep->sResult = tr("Extracted %1 file(s) into %2.").arg(result.listFiles.count()).arg(QFileInfo(sFolder).fileName());
+
+    if (!listMain.isEmpty()) {
+        pStep->sResult += tr(" Start reading at %1.").arg(QStringList(listMain.mid(0, 3)).join(", "));
+    }
+
+    if (result.nSkipped) {
+        pStep->sResult += tr(" %1 entr(y/ies) could not be read.").arg(result.nSkipped);
     }
 }
 
@@ -1987,19 +2150,6 @@ void HelperAssistant::_runAnnotate(STEP *pStep)
     m_data.listDecoded.append(extra);
 }
 
-static QString _sizeText(qint64 nSize)
-{
-    if (nSize >= 1024 * 1024) {
-        return QString("%1 MB").arg(QString::number((double)nSize / (1024.0 * 1024.0), 'f', 1));
-    }
-
-    if (nSize >= 1024) {
-        return QString("%1 KB").arg(QString::number((double)nSize / 1024.0, 'f', 1));
-    }
-
-    return QString("%1 B").arg(nSize);
-}
-
 void HelperAssistant::_runNetUnwrap(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
 {
     const STATE state = m_data.current;
@@ -2029,9 +2179,9 @@ void HelperAssistant::_runNetUnwrap(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
     qint32 nPe = 0;
 
     for (const HelperNetClean::EXTRACTED &file : result.listFiles) {
-        extra.listRows.append({QDir::toNativeSeparators(QDir(sFolder).relativeFilePath(file.sPath)), file.sWhat, _sizeText(file.nSize), file.bAssembly ? tr("yes") : QString()});
+        extra.listRows.append({QDir::toNativeSeparators(QDir(sFolder).relativeFilePath(file.sPath)), file.sWhat, HelperFiles::sizeText(file.nSize), file.bAssembly ? tr("yes") : QString()});
         nPe += file.bAssembly ? 1 : 0;
-        step.listLog.append(QString("%1 (%2, %3)").arg(QDir(sFolder).relativeFilePath(file.sPath), file.sWhat, _sizeText(file.nSize)));
+        step.listLog.append(QString("%1 (%2, %3)").arg(QDir(sFolder).relativeFilePath(file.sPath), file.sWhat, HelperFiles::sizeText(file.nSize)));
     }
 
     m_data.listDecoded.append(extra);
@@ -2307,8 +2457,9 @@ void HelperAssistant::_addRemainingClues()
         // Costura.Fody's compressed libraries explain high-entropy .NET data; they were extracted
         bool bCostura = (state.net.nCostura > 0) && (indicator.sId == QString("net_high_entropy"));
 
-        if ((!bAnti && !bObfuscation) || bCostura || (indicator.sId == QString("tls_callbacks")) || (indicator.sId == QString("net_obfuscated_names"))) {
-            continue;  // TLS and .NET names have their own steps and messages
+        if ((!bAnti && !bObfuscation) || bCostura || (indicator.sId == QString("tls_callbacks")) || (indicator.sId == QString("net_obfuscated_names")) ||
+            ((indicator.sId == QString("hidden_program")) && !m_data.sPayloadFolder.isEmpty())) {
+            continue;  // TLS, .NET names and extracted programs have their own steps and messages
         }
 
         QString sAdvice;

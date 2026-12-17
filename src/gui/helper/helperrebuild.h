@@ -55,7 +55,7 @@ public:
     static RESULT reconstructImports(const QString &sInput, const QString &sOutput, XBinary::PDSTRUCT *pPdStruct = nullptr);
     // After an unpack: removes the packer's own sections from the END of the section table (in place) when
     // isLeftover(name, RVA) says they are the packer's and nothing uses them any more: not the entry point, no data
-    // directory, no relocation entry, no overlay or signature after them. Returns a log line, empty if nothing changed.
+    // directory, no relocation entry, no signature after them; an overlay moves up. Returns a log line, empty if nothing changed.
     static QString dropLeftoverSections(const QString &sFileName, const std::function<bool(const QString &sName, quint32 nRVA)> &isLeftover);
 
 private:

@@ -70,6 +70,15 @@ HelperUnpacker::INFO HelperUnpacker::detect(const QString &sFileName)
                 bool bStub = pe.compareEntryPoint("60BE........8DBE") || pe.compareEntryPoint("53565755488D35") || pe.compareEntryPoint("807C2408") ||
                              pe.compareEntryPoint("48894C2408");
                 result.bLooksLikeBrokenUpx = bStub;
+
+                // the header is fine, DiE only lists the file under another type (a PyInstaller program whose starter
+                // is packed): ordinary UPX, nothing to repair
+                if (bStub && HelperUpx::readPackHeader(sFileName).bIsValid) {
+                    result.bLooksLikeBrokenUpx = false;
+                    result.bAvailable = true;
+                    result.fileType = pe.is64() ? XBinary::FT_PE64_UPX : XBinary::FT_PE32_UPX;
+                    result.sPacker = _packerName(result.fileType);
+                }
             }
         }
     }

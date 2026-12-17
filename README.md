@@ -8,6 +8,7 @@ What it adds to DiE:
 - **Static unpacking**: DiE's built-in unpackers, a UPX header repair, an OEP finder, a generic decompressor that rebuilds a PE, and a reverser for simple decryption loops. It restores UPX 5 files including relocations and imports.
 - **Deobfuscation views**: recovered strings, API-hash resolution, and a .NET view for obfuscated names.
 - **.NET back to C#**: extracts what a .NET program carries (single-file bundles, Costura.Fody libraries, assemblies hidden in resources), writes a copy with readable names in place of scrambled ones and with its hidden strings decrypted, and decompiles it to a C# project with ILSpy's `ilspycmd` (metadata writer, renamer and string decryption adapted from [vmpeel](https://github.com/EGKrb/vmpeel)).
+- **Programs inside programs**: finds complete programs hidden in resources, data or the overlay (also XOR-ed or compressed) and saves them so that a click cannot start them; extracts the scripts of PyInstaller (Python) and Electron (JavaScript) programs.
 - **Library functions**: recognises the library code inside a program (Visual C++ runtime, zlib, OpenSSL, MinGW runtimes...) by signatures and names it, so the program's own code stands out (signature format and matching ported from [Sextant](https://github.com/EGKrb/sextant)).
 - **Tools**: PE edits on copies, HTML/Markdown/JSON reports, Ghidra / IDA scripts, a custom-signature maker, batch scanning, a mode without a window (`--assist`), and optional external tools (upx, de4dot).
 
@@ -58,7 +59,7 @@ bar, the plan beside a details panel, and the evidence list (collapsible).
   - **Packing:** high-entropy sections, EP in last / RWX / non-first section, virtual-only and empty sections,
     raw << virtual size, imports rebuilt at run time (LoadLibrary+GetProcAddress only), PUSHAD / `call $+5` stubs,
     unusual section names, high-entropy overlay
-  - **Obfuscation:** dynamic API resolution, very few strings, elevated code entropy, decryption APIs,
+  - **Obfuscation:** dynamic API resolution, very few strings, elevated code entropy, decryption APIs, programs hidden in encoded form,
     **obfuscated .NET type/method names** (invisible / look-alike / 1-letter names, read from CLI metadata)
   - **Anti-analysis:** anti-debug APIs, timing checks, injection APIs, **TLS callbacks** (code before EP), window/process enumeration
   - When the file is packed, facts that are just side effects of packing (few strings, GetProcAddress) are
@@ -97,6 +98,8 @@ unobfuscated EXE/DLL. For a clean file the plan says so and the main button stay
   they return, worked out by a small IL interpreter; the program never runs), list the obfuscator and packer markers, and **decompile to C#** (option, with `ilspycmd`; the
   project lands in `<name>.src`). A single-file bundle is extracted first, then the application inside gets the
   .NET plan. Packed or protected .NET files also get a manual guide.
+- **Programs hidden inside the file** are extracted to `<name>.payloads`. **PyInstaller and Electron programs** get
+  *Extract the program's own files* (`<name>.files`; Python as `.pyc`) instead of an unpack: the EXE only starts the script.
 - **Run it**: the main button (**Unpack & clean**) runs everything; **Next step** runs one step so you can look at
   what it did; **Start over** plans again. When the run ends, Details shows a summary: before/after, the result
   file, the report, what is left and the manual guide.
@@ -134,7 +137,7 @@ Results open in **Details**: tables with clickable *Location* cells, or a file r
 | **.NET** | Obfuscated type/method names with readable aliases, obfuscator markers (ConfuserEx, Dotfuscator, SmartAssembly, Babel, Agile.NET, .NET Reactor, ...), encrypted/high-entropy method bodies, user strings. |
 | **.NET: extract / readable names / decrypt strings / decompile to C#** | *Extract carried files*: single-file bundle entries (compressed ones inflated), Costura.Fody files, resources (PE files to `assemblies\`). *Readable names*: a copy with every scrambled name replaced; the new metadata goes into a section of its own and the copy is read back before it is saved. *Decrypt strings*: a copy with the decrypted text in place of each call to the string decryptor. *Decompile to C#*: a C# project written by `ilspycmd` (install with `dotnet tool install -g ilspycmd`; found automatically or set in Options -> Helper). Tested: the decompiled C# of a renamed copy with interfaces, overrides, generics, properties and events compiles with no error. |
 | **Repair PE** | Set entry point (pre-filled with the best OEP), rebuild imports (static), add hidden imports (functions found by API hash or GetProcAddress become real imports), restore section flags (drop RWX), rename section, remove TLS callbacks, strip overlay, fix checksum. (The Assistant also has a gentler TLS option that only stops the callbacks.) |
-| **Export** | Report (HTML/Markdown/JSON), **Ghidra / IDA scripts** (`<name>.ghidra.py` / `<name>.ida.py`: library function names, recovered strings, API hashes, the entry point and TLS callbacks as names and comments), **custom signature** (EP pattern with wildcards -> `db_custom/PE/<type>_<name>.2.sg`), extract embedded files (DiE's extractor), save overlay / a section, **batch scan** a folder (table + CSV). |
+| **Export** | Report (HTML/Markdown/JSON), **Ghidra / IDA scripts** (`<name>.ghidra.py` / `<name>.ida.py`: library function names, recovered strings, API hashes, the entry point and TLS callbacks as names and comments), **custom signature** (EP pattern with wildcards -> `db_custom/PE/<type>_<name>.2.sg`), **extract hidden programs** (saved as `.bin` so that a click cannot start them), **extract the program's files** (PyInstaller, Electron), extract embedded files (DiE's extractor), save overlay / a section, **batch scan** a folder (table + CSV). |
 | **Library functions** | Names the library code inside the file (Decode menu): the Visual C++ runtime (signatures made once from your local Visual Studio / Build Tools, never shipped) and MinGW / Clang / GCC builds of zlib, OpenSSL, SQLite, curl, libxml2, zstd, xz, bzip2, Brotli, PCRE2... (Sextant's signature pack, about 50 MB, downloaded on request in **Options -> Helper**). Results: a table of addresses and names, and the libraries with their function counts. Measured against linker maps and symbol tables: about 70% of the Visual C++ runtime's functions named, **no wrong name** on any test program. |
 | **External tools** | Optional, set in Options -> Helper: `upx -d` and a custom command line (`%in%` / `%out%`) appear under Unpack, `de4dot` under Decode. They only ever see a copy. `ilspycmd` (for *Decompile to C#*) only reads the file. |
 
@@ -192,7 +195,8 @@ The official DB lives in the submodule `dep/Detect-It-Easy` (`db/`). The Helper 
 
 Test samples: `_samples\build_samples.cmd` builds hello-world EXEs/DLLs (x86/x64), a .NET sample, an anti-debug/TLS
 sample, a .NET sample with obfuscated names, UPX-packed copies, renamed/scrambled UPX, a fake "unknown packer" and
-UPX on top of the LZMA blob packer (`make_blobpacker.py` makes the blob packers). `_samples\build_net_samples.cmd`
+UPX on top of the LZMA blob packer (`make_blobpacker.py` makes the blob packers), a program with other programs hidden inside, and PyInstaller- and
+Electron-like programs (`make_wrapped_samples.py`). `_samples\build_net_samples.cmd`
 (needs the .NET SDK) builds .NET single-file bundles, a Costura.Fody program, an assembly hidden in a resource and a
 program with scrambled names in interfaces, generics, properties and events.
 They are for scanning only.
@@ -218,6 +222,7 @@ They are for scanning only.
 | Ghidra / IDA scripts | `helperannotate.*` |
 | Simple decryption loops at the entry point / YARA packer rules | `helperstubdecrypt.*` / `helperyara.*` |
 | Without a window (`--assist`) | `helperheadless.*` |
+| Programs hidden inside a file / PyInstaller and Electron / shared file writing | `helperpayload.*` / `helperwrapper.*` / `helperfiles.*` |
 | Report / signature maker / batch scan | `helperreport.*`, `helpersignaturemaker.*`, `helperbatch.*` |
 | Hints loader / Options page / settings | `src/gui/helper/helperhints.*`, `helperoptionswidget.*`, `helpersettings.*` |
 | Build list + install rules | `src/gui/helper/helper.cmake` |
