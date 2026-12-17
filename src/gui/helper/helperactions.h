@@ -61,6 +61,8 @@ private slots:
     void onDecryptStub();
     void onHiddenImports();
     void onReadableCopy();
+    void onPayloads();
+    void onSource();
     bool _hasEvidence(const QString &sTitle);
     bool _isStillPacked() const;
     void onStrings();

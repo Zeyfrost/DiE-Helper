@@ -9,6 +9,8 @@
 #include <QString>
 #include <QStringList>
 
+#include "helperpayload.h"
+#include "helperwrapper.h"
 #include "xbinary.h"
 
 class HelperEvidence {
@@ -98,6 +100,9 @@ public:
         qint32 nNetObfuscatedNames;    // type/method/field names that are non-printable, very short random, or invisible-unicode
         qint32 nNetCostura;            // Costura.Fody embedded libraries (their compression explains high entropy)
         QStringList listNetSampleNames;// a few examples of the suspicious names (escaped)
+        // programs inside the file (native files up to 64 MB) and script programs in a native wrapper
+        QList<HelperPayload::PAYLOAD> listPayloads;
+        HelperWrapper::PROBE wrapper;
         // ranked indicators (sorted by nWeight, descending) and the derived scores (0..100 each)
         QList<INDICATOR> listIndicators;
         qint32 nPackingScore;      // sum of weights of PACKING indicators, capped at 100

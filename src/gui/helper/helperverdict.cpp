@@ -153,6 +153,40 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         }
     }
 
+    // DiE calls PyInstaller a packer; it is a wrapper around byte code, and no native code is compressed. (A real packer
+    // on top of it is still named by its own detection.)
+    const bool bPyInstaller = (evidence.wrapper.format == HelperWrapper::FORMAT_PYINSTALLER);
+
+    if (bPyInstaller) {
+        for (HelperEvidence::INDICATOR &indicator : listDetections) {
+            if ((indicator.category == HelperEvidence::CATEGORY_PACKING) && indicator.sTitle.contains("PyInstaller", Qt::CaseInsensitive)) {
+                indicator.category = HelperEvidence::CATEGORY_INFO;
+                indicator.severity = HelperEvidence::SEVERITY_INFO;
+                indicator.nWeight = 0;
+                indicator.sDetails += tr(" (a wrapper: the program is Python byte code)");
+                continue;
+            }
+
+            // DiE's heuristic on the data after the image: that is PyInstaller's archive. Only when every reason it gives
+            // ("a + b") is about the overlay
+            if ((indicator.category == HelperEvidence::CATEGORY_PACKING) && (indicator.severity != HelperEvidence::SEVERITY_HIGH)) {
+                const QStringList listReasons = indicator.sDetails.section(QString(" - signature "), 0, 0).split(QString(" + "), Qt::SkipEmptyParts);
+                bool bOverlayOnly = !listReasons.isEmpty();
+
+                for (const QString &sReason : listReasons) {
+                    bOverlayOnly = bOverlayOnly && sReason.contains("overlay", Qt::CaseInsensitive);
+                }
+
+                if (bOverlayOnly) {
+                    indicator.category = HelperEvidence::CATEGORY_INFO;
+                    indicator.severity = HelperEvidence::SEVERITY_INFO;
+                    indicator.nWeight = 0;
+                    indicator.sDetails += tr(" (PyInstaller's archive)");
+                }
+            }
+        }
+    }
+
     QList<HelperEvidence::INDICATOR> listAll = listDetections + evidence.listIndicators;
     _rank(&listAll);
 
@@ -169,7 +203,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
 
         if (isObfuscatorType(record.sType, record.sName)) {
             result.listNamedObfuscators.append(sLabel);
-        } else if (HelperHints::isPackingType(record.sType)) {
+        } else if (HelperHints::isPackingType(record.sType) && !(bPyInstaller && record.sName.contains("PyInstaller", Qt::CaseInsensitive))) {
             result.listNamedPackers.append(sLabel);
         }
     }
@@ -240,6 +274,12 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         sShort = tr("Not packed");
         sTabTitle = tr("Packing: none");
         result.level = LEVEL_CLEAN;
+    }
+
+    if (evidence.wrapper.isValid() && !isPacked(result, evidence) && (nPackingScore < N_PACKED_SCORE)) {
+        // what matters about such a file: the EXE is only the starter
+        sHeadline += QString("<br>") + tr("%1 PROGRAM in a wrapper (%2): the EXE only starts it").arg(evidence.wrapper.sLanguage.toUpper().toHtmlEscaped(), evidence.wrapper.sName);
+        sShort += tr(": %1 program (%2)").arg(evidence.wrapper.sLanguage, evidence.wrapper.sName);
     }
 
     if (!result.listNamedObfuscators.isEmpty()) {

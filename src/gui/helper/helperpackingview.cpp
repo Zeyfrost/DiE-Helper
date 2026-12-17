@@ -696,6 +696,17 @@ QString HelperPackingView::_getIndicatorHtml(const HelperEvidence::INDICATOR &in
         default: sMeaning = tr("A neutral fact about the file, shown for context."); break;
     }
 
+    if (indicator.sId == QString("hidden_program")) {
+        sMeaning = tr("A complete program is stored inside this file in encoded form. Ordinary programs have no reason to do that; droppers do it to get a "
+                      "second program past a virus scanner and start it later. Export -> Extract hidden programs saves it so that it cannot be started by a click.");
+    } else if (indicator.sId == QString("embedded_program")) {
+        sMeaning = tr("A complete program is stored inside this file as it is. Installers and many ordinary tools do this (a driver, a helper program), so it says nothing bad by "
+                      "itself. It is worth a look of its own: Export -> Extract hidden programs.");
+    } else if (indicator.sId == QString("script_wrapper")) {
+        sMeaning = tr("The real program is a script; this EXE only starts it. Reading the EXE's own code shows nothing about what the program does: Export -> Extract the "
+                      "program's files gets the scripts.");
+    }
+
     QString sHtml = QString("<h3>%1</h3>").arg(indicator.sTitle.toHtmlEscaped());
     sHtml += QString("<p><b style='color:%1'>%2</b> &middot; %3 &middot; %4</p>")
                  .arg(_severityColor(indicator.severity).name(), HelperEvidence::severityToString(indicator.severity), HelperEvidence::categoryToString(indicator.category),

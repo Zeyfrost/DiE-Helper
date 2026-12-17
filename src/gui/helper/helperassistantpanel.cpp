@@ -210,6 +210,8 @@ bool HelperAssistantPanel::planChangesFile() const
             case HelperAssistant::KIND_LIBRARIES:
             case HelperAssistant::KIND_HIDDEN_IMPORTS:  // both only write copies when the decode step finds something
             case HelperAssistant::KIND_READABLE:
+            case HelperAssistant::KIND_PAYLOADS:  // these two only extract to a folder
+            case HelperAssistant::KIND_SOURCE:
             case HelperAssistant::KIND_NET_DECOMPILE:
             case HelperAssistant::KIND_ANNOTATE:
             case HelperAssistant::KIND_MANUAL_GUIDE:

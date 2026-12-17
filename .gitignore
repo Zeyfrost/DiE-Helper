@@ -12,4 +12,6 @@
 /_samples/*.res
 /_samples/src/hello_res.ico
 /_samples/src/hello_res.txt
+/_samples/src/payload_*.bin
+/_samples/electron_like/
 /_samples/__pycache__/

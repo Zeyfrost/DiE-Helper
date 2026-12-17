@@ -671,9 +671,11 @@ QString HelperRebuild::dropLeftoverSections(const QString &sFileName, const std:
         nRawEnd = qMax<qint64>(nRawEnd, (qint64)section.PointerToRawData + section.SizeOfRawData);
     }
 
-    if ((file.size() > nRawEnd) || (pe.getOptionalHeader_DataDirectory(XPE_DEF::S_IMAGE_DIRECTORY_ENTRY_SECURITY).VirtualAddress != 0)) {
-        return QString();  // an overlay or a signature follows the sections: the layout stays
+    if (pe.getOptionalHeader_DataDirectory(XPE_DEF::S_IMAGE_DIRECTORY_ENTRY_SECURITY).VirtualAddress != 0) {
+        return QString();  // a signature follows the sections, found by its file offset: the layout stays
     }
+
+    const qint64 nOverlaySize = qMax<qint64>(0, file.size() - nRawEnd);
 
     quint32 nEntryPoint = pe.getOptionalHeader_AddressOfEntryPoint();
     QList<qint64> listRelocs = pe.getRelocsAsRVAList();
@@ -727,14 +729,28 @@ QString HelperRebuild::dropLeftoverSections(const QString &sFileName, const std:
     pe.write_array(pe.getSectionsTableOffset() + (qint64)nKeep * 40, QByteArray((listSections.count() - nKeep) * 40, '\0'));
     pe.setFileHeader_NumberOfSections((quint16)nKeep);
     pe.setOptionalHeader_SizeOfImage(((nImageEnd + nAlignment - 1) / nAlignment) * nAlignment);
-    file.resize(nKeptRawEnd);
+
+    // data after the image belongs to the program: it moves up behind the last section it had in the original, where
+    // the program looks for it
+    for (qint64 nDone = 0; nDone < nOverlaySize;) {
+        QByteArray baChunk = file.seek(nRawEnd + nDone) ? file.read(qMin<qint64>(nOverlaySize - nDone, 0x100000)) : QByteArray();
+
+        if (baChunk.isEmpty() || !file.seek(nKeptRawEnd + nDone) || (file.write(baChunk) != baChunk.size())) {
+            return QString("The data after the image could not be moved; the file may be incomplete");
+        }
+
+        nDone += baChunk.size();
+    }
+
+    file.resize(nKeptRawEnd + nOverlaySize);
     {
         XPE peResized(&file);  // the checksum covers the new size: a fresh object, not one that read the old size
         peResized.fixCheckSum();
     }
     file.close();
 
-    return QString("Dropped the packer's own sections (%1): nothing uses them any more").arg(listDropped.join(", "));
+    return QString("Dropped the packer's own sections (%1): nothing uses them any more%2")
+        .arg(listDropped.join(", "), nOverlaySize ? QString("; the %1 bytes after the image moved up behind the program's sections").arg(nOverlaySize) : QString());
 }
 
 HelperRebuild::RESULT HelperRebuild::reconstructImports(const QString &sInput, const QString &sOutput, XBinary::PDSTRUCT *pPdStruct)

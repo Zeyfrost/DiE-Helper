@@ -1,0 +1,412 @@
+// DiE Helper (fork addition): script programs in a native wrapper (see helperwrapper.h).
+#include "helperwrapper.h"
+
+#include <QBuffer>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QtEndian>
+#include <cstring>
+#include <functional>
+
+#include "helperfiles.h"
+#include "subdevice.h"
+#include "xasar.h"
+#include "xpyinstallercarchive.h"
+#include "xpe.h"
+#include "xpyz.h"
+
+// PyInstaller's cookie (big-endian), at the end of the archive:
+//   magic[8], archive length, TOC offset, TOC length, Python version, and since 2.1 the Python DLL's name[64]
+static const char g_szCookieMagic[] = {'M', 'E', 'I', '\x0c', '\x0b', '\x0a', '\x0b', '\x0e'};
+static const qint64 N_COOKIE_SIZE = 88;
+static const qint64 N_COOKIE_SIZE_OLD = 24;
+static const qint64 N_COOKIE_SEARCH = 1024 * 1024;  // a signature after the archive is far smaller
+static const qint64 N_MAX_CODE = 256LL * 1024 * 1024;  // byte code held in memory at once (real programs: a few MB)
+
+static QString _pythonToString(qint32 nVersion)
+{
+    if (nVersion <= 0) {
+        return QString("Python");
+    }
+
+    return (nVersion >= 100) ? QString("Python %1.%2").arg(nVersion / 100).arg(nVersion % 100) : QString("Python %1.%2").arg(nVersion / 10).arg(nVersion % 10);
+}
+
+static bool _probePyInstaller(const QString &sFileName, HelperWrapper::PROBE *pProbe, XBinary::PDSTRUCT *pPdStruct)
+{
+    QFile file(sFileName);
+
+    if (!file.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+
+    const qint64 nFileSize = file.size();
+    const qint64 nTail = qMin(nFileSize, N_COOKIE_SEARCH);
+
+    if (!file.seek(nFileSize - nTail)) {
+        return false;
+    }
+
+    const QByteArray baTail = file.read(nTail);
+    const qint64 nIndex = baTail.lastIndexOf(QByteArray(g_szCookieMagic, sizeof(g_szCookieMagic)));
+
+    if ((nIndex < 0) || (nIndex + N_COOKIE_SIZE_OLD > baTail.size())) {
+        return false;
+    }
+
+    const qint32 nVersion = (qint32)qFromBigEndian<quint32>(baTail.constData() + nIndex + 20);
+
+    // DiE's parser wants the archive to end the file: show it the file up to the end of the cookie
+    for (qint64 nCookieSize : {N_COOKIE_SIZE, N_COOKIE_SIZE_OLD}) {
+        const qint64 nEnd = nFileSize - nTail + nIndex + nCookieSize;
+
+        if (nEnd > nFileSize) {
+            continue;
+        }
+
+        SubDevice subDevice(&file, 0, nEnd);
+
+        if (subDevice.open(QIODevice::ReadOnly) && XPyInstallerCArchive::isValid(&subDevice, pPdStruct)) {
+            pProbe->format = HelperWrapper::FORMAT_PYINSTALLER;
+            pProbe->sName = QString("PyInstaller");
+            pProbe->nPythonVersion = ((nVersion >= 20) && (nVersion < 1000)) ? nVersion : 0;
+            pProbe->sLanguage = _pythonToString(pProbe->nPythonVersion);
+            pProbe->sArchive = sFileName;
+            pProbe->nArchiveEnd = nEnd;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// The EXE itself must be Electron: other programs (updaters, services) can sit in the same folder. Every Electron EXE
+// exports Node.js's functions for native modules; newer ones also have Chromium's "CPADinfo" section.
+static bool _isElectronExe(const QString &sFileName)
+{
+    QFile file(sFileName);
+
+    if (!file.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+
+    XPE pe(&file);
+
+    if (!pe.isValid() || pe.isNETPresent()) {
+        return false;
+    }
+
+    for (const XPE_DEF::IMAGE_SECTION_HEADER &section : pe.getSectionHeaders()) {
+        if (memcmp(section.Name, "CPADinfo", 8) == 0) {
+            return true;
+        }
+    }
+
+    const XPE_DEF::IMAGE_DATA_DIRECTORY exports = pe.getOptionalHeader_DataDirectory(XPE_DEF::S_IMAGE_DIRECTORY_ENTRY_EXPORT);
+
+    if (!exports.VirtualAddress || !exports.Size || (exports.Size > 64 * 1024 * 1024)) {
+        return false;
+    }
+
+    XBinary::_MEMORY_MAP memoryMap = pe.getMemoryMap();
+    const qint64 nOffset = XBinary::relAddressToOffset(&memoryMap, exports.VirtualAddress);
+
+    return (nOffset > 0) && pe.read_array(nOffset, exports.Size).contains("napi_create_function");
+}
+
+static bool _probeElectron(const QString &sFileName, HelperWrapper::PROBE *pProbe, XBinary::PDSTRUCT *pPdStruct)
+{
+    QFileInfo fileInfo(sFileName);
+
+    if (fileInfo.suffix().compare("exe", Qt::CaseInsensitive) != 0) {
+        return false;  // the DLLs in the same folder are not the program
+    }
+
+    QString sArchive = fileInfo.absoluteDir().filePath("resources/app.asar");
+    QFile file(sArchive);
+
+    if (!QFileInfo(sArchive).isFile() || !_isElectronExe(sFileName) || !file.open(QIODevice::ReadOnly) || !XASAR::isValid(&file, pPdStruct)) {
+        return false;
+    }
+
+    pProbe->format = HelperWrapper::FORMAT_ELECTRON;
+    pProbe->sName = QString("Electron");
+    pProbe->sLanguage = QString("JavaScript");
+    pProbe->sArchive = sArchive;
+
+    return true;
+}
+
+HelperWrapper::PROBE HelperWrapper::probe(const QString &sFileName, XBinary::PDSTRUCT *pPdStruct)
+{
+    // one line per format; the first that recognises the file wins
+    typedef bool (*PROBE_FUNCTION)(const QString &, PROBE *, XBinary::PDSTRUCT *);
+    static const PROBE_FUNCTION probes[] = {_probePyInstaller, _probeElectron};
+
+    for (PROBE_FUNCTION function : probes) {
+        PROBE result = {};
+
+        if (function(sFileName, &result, pPdStruct)) {
+            return result;
+        }
+    }
+
+    return PROBE();
+}
+
+// every record of one of DiE's archive classes, unpacked into memory and handed to the callback (false = stop)
+static bool _forEachRecord(XBinary *pArchive, XBinary::PDSTRUCT *pPdStruct, qint32 *pnSkipped,
+                           const std::function<bool(const QString &sName, const XBinary::ARCHIVERECORD &record, const QByteArray &baData)> &function)
+{
+    XBinary::UNPACK_STATE state = {};
+
+    if (!pArchive->initUnpack(&state, pArchive->getDefaultUnpackProperties(), pPdStruct)) {
+        return false;
+    }
+
+    const qint32 nCount = qMin(state.nNumberOfRecords, HelperWrapper::N_MAX_FILES);
+
+    for (qint32 i = 0; (i < nCount) && XBinary::isPdStructNotCanceled(pPdStruct); i++) {
+        const XBinary::ARCHIVERECORD record = pArchive->infoCurrent(&state, pPdStruct);
+        const QString sName = record.mapProperties.value(XBinary::FPART_PROP_ORIGINALNAME).toString();
+        const qint64 nSize = record.mapProperties.value(XBinary::FPART_PROP_UNCOMPRESSEDSIZE).toLongLong();
+
+        if (!record.mapProperties.value(XBinary::FPART_PROP_ISFOLDER, false).toBool()) {
+            QBuffer buffer;
+
+            if ((nSize >= 0) && (nSize <= HelperFiles::N_MAX_ENTRY) && buffer.open(QIODevice::ReadWrite) && pArchive->unpackCurrent(&state, &buffer, pPdStruct)) {
+                if (!function(sName, record, buffer.data())) {
+                    break;
+                }
+            } else {
+                (*pnSkipped)++;
+            }
+        }
+
+        if ((i + 1 < nCount) && !pArchive->moveToNext(&state, pPdStruct)) {
+            *pnSkipped += nCount - i - 1;
+            break;
+        }
+    }
+
+    pArchive->finishUnpack(&state, pPdStruct);
+
+    return true;
+}
+
+// a .pyc file = Python's magic number, fields for the source's date and size (here 0), then the marshalled code
+static QByteArray _pycHeader(const QByteArray &baMagic, qint32 nVersion)
+{
+    const qint32 nMajor = (nVersion >= 100) ? nVersion / 100 : nVersion / 10;
+    const qint32 nMinor = (nVersion >= 100) ? nVersion % 100 : nVersion % 10;
+    const qint32 nFull = nMajor * 100 + nMinor;
+    qint32 nSize = (nFull >= 307) ? 16 : ((nFull >= 303) ? 12 : 8);
+
+    if ((nVersion <= 0) && (baMagic.size() >= 2)) {
+        // no usable version in the archive: the magic number tells (3.7: 3390 and up, 3.3: 3190 and up, Python 2: 60000 and up)
+        const quint16 nMagic = qFromLittleEndian<quint16>(baMagic.constData());
+        nSize = ((nMagic >= 3390) && (nMagic < 20000)) ? 16 : (((nMagic >= 3190) && (nMagic < 3390)) ? 12 : 8);
+    }
+
+    return baMagic + QByteArray(nSize - 4, '\0');
+}
+
+namespace {
+
+// collects the files of one extraction: safe, inert, unique names; size limits
+class WRITER {
+public:
+    WRITER(const QString &sFolder, HelperWrapper::EXTRACT_RESULT *pResult) : m_sFolder(sFolder), m_pResult(pResult), m_nTotal(0) {}
+
+    bool write(const QString &sName, const QByteArray &baData, const QString &sWhat, bool bMain = false)
+    {
+        if ((m_nTotal + baData.size() > HelperFiles::N_MAX_TOTAL) || (m_pResult->listFiles.count() >= HelperWrapper::N_MAX_FILES)) {
+            m_pResult->listLog.append(QString("Stopped at %1: the limit of %2 or %3 files is reached").arg(sName, HelperFiles::sizeText(HelperFiles::N_MAX_TOTAL)).arg(HelperWrapper::N_MAX_FILES));
+            return false;
+        }
+
+        QString sPath = HelperFiles::uniquePath(QDir(m_sFolder).filePath(HelperFiles::inertName(HelperFiles::safeRelative(sName))), &m_setUsed);
+
+        if (!HelperFiles::writeFile(sPath, baData)) {
+            m_pResult->listLog.append(QString("Cannot write %1").arg(sName));
+            m_pResult->nSkipped++;
+            return true;
+        }
+
+        m_nTotal += baData.size();
+        m_pResult->listFiles.append({sPath, sWhat, baData.size(), bMain});
+
+        return true;
+    }
+
+private:
+    QString m_sFolder;
+    HelperWrapper::EXTRACT_RESULT *m_pResult;
+    QSet<QString> m_setUsed;
+    qint64 m_nTotal;
+};
+
+}  // namespace
+
+static void _extractPyInstaller(const HelperWrapper::PROBE &probe, const QString &sFolder, HelperWrapper::EXTRACT_RESULT *pResult, XBinary::PDSTRUCT *pPdStruct)
+{
+    struct ITEM {
+        QString sName;
+        char cType;
+        QByteArray baData;
+    };
+
+    QFile file(probe.sArchive);
+
+    if (!file.open(QIODevice::ReadOnly)) {
+        pResult->sError = QString("Cannot open the file");
+        return;
+    }
+
+    SubDevice subDevice(&file, 0, probe.nArchiveEnd);
+
+    if (!subDevice.open(QIODevice::ReadOnly)) {
+        pResult->sError = QString("Cannot read the archive");
+        return;
+    }
+
+    XPyInstallerCArchive archive(&subDevice);
+    WRITER writer(sFolder, pResult);
+    QList<ITEM> listCode;  // byte code needs Python's magic number, which is only known once the PYZ was seen
+    QByteArray baMagic;
+    qint32 nModules = 0;
+    qint64 nCode = 0;
+
+    bool bRead = _forEachRecord(&archive, pPdStruct, &pResult->nSkipped, [&](const QString &sName, const XBinary::ARCHIVERECORD &record, const QByteArray &baData) {
+        // DiE's record has no type: it is the last byte of the entry's fixed part in the table of contents
+        const qint64 nHeader = record.mapProperties.value(XBinary::FPART_PROP_HEADER_OFFSET).toLongLong();
+        char cType = 0;
+
+        if ((nHeader > 0) && subDevice.seek(nHeader + 17)) {
+            subDevice.getChar(&cType);
+        }
+
+        switch (cType) {
+            case 's':  // scripts: the program's own, and PyInstaller's start-up helpers (pyi...)
+            case 'm':
+            case 'M':
+                if (nCode + baData.size() > N_MAX_CODE) {
+                    pResult->nSkipped++;
+                } else {
+                    nCode += baData.size();
+                    listCode.append({sName, cType, baData});
+                }
+
+                break;
+            case 'o':
+            case 'd': break;  // options and references to other archives: no file
+            case 'z':
+            case 'Z': {
+                if ((baData.size() < 12) || !baData.startsWith(QByteArray("PYZ\0", 4))) {
+                    return writer.write(sName, baData, QString("module archive (unknown format)"));
+                }
+
+                baMagic = baData.mid(4, 4);
+                QBuffer buffer;
+                buffer.setData(baData);
+                buffer.open(QIODevice::ReadOnly);
+                XPYZ pyz(&buffer);
+                const QByteArray baHeader = _pycHeader(baMagic, probe.nPythonVersion);
+                bool bContinue = true;
+                bool bPyz = _forEachRecord(&pyz, pPdStruct, &pResult->nSkipped, [&](const QString &sModule, const XBinary::ARCHIVERECORD &, const QByteArray &baCode) {
+                    QString sPath = sModule;
+
+                    if (sPath.endsWith(".marshal")) {
+                        sPath.chop(8);  // DiE's name for code without its .pyc header
+                    }
+
+                    nModules++;
+                    bContinue = writer.write(QString("modules/") + sPath, baHeader + baCode, QString("Python module"));
+                    return bContinue;
+                });
+
+                if (!bPyz) {
+                    pResult->listLog.append(QString("%1: the module archive could not be read (encrypted by an old PyInstaller, or a newer format); saved as it is").arg(sName));
+                    return writer.write(sName, baData, QString("module archive (not readable)"));
+                }
+
+                return bContinue;
+            }
+            default: return writer.write(QString("files/") + sName, baData, QString("data file or library"));
+        }
+
+        return true;
+    });
+
+    if (!bRead) {
+        pResult->sError = QString("The PyInstaller archive could not be read");
+        return;
+    }
+
+    for (const ITEM &item : listCode) {
+        const bool bOwn = (item.cType == 's') && !item.sName.startsWith("pyi");
+        // before PyInstaller 5.3 modules were stored with their header: Python's magic always ends with CR LF
+        const bool bHasHeader = (item.baData.size() > 16) && (item.baData.at(2) == '\r') && (item.baData.at(3) == '\n');
+        QString sWhat = bOwn ? QString("main script (byte code)") : QString("PyInstaller start-up code");
+
+        if (!bHasHeader && baMagic.isEmpty()) {
+            writer.write(item.sName + QString(".marshal"), item.baData, sWhat + QString(", without its .pyc header"), bOwn);
+            continue;
+        }
+
+        writer.write((bOwn ? QString() : QString("startup/")) + item.sName + QString(".pyc"), (bHasHeader ? QByteArray() : _pycHeader(baMagic, probe.nPythonVersion)) + item.baData, sWhat, bOwn);
+    }
+
+    pResult->listLog.prepend(QString("PyInstaller archive, %1: %2 module(s)").arg(probe.sLanguage).arg(nModules));
+}
+
+static void _extractElectron(const HelperWrapper::PROBE &probe, const QString &sFolder, HelperWrapper::EXTRACT_RESULT *pResult, XBinary::PDSTRUCT *pPdStruct)
+{
+    QFile file(probe.sArchive);
+
+    if (!file.open(QIODevice::ReadOnly)) {
+        pResult->sError = QString("Cannot open %1").arg(QDir::toNativeSeparators(probe.sArchive));
+        return;
+    }
+
+    XASAR archive(&file);
+    WRITER writer(sFolder, pResult);
+
+    if (!_forEachRecord(&archive, pPdStruct, &pResult->nSkipped, [&](const QString &sName, const XBinary::ARCHIVERECORD &, const QByteArray &baData) {
+            QString sLower = sName.toLower();
+            bool bMain = (sLower == "package.json");
+            QString sWhat = bMain ? QString("package.json (its \"main\" names the start script)")
+                                  : (sLower.startsWith("node_modules/") ? QString("library") : QString("program file"));
+            return writer.write(sName, baData, sWhat, bMain);
+        })) {
+        pResult->sError = QString("app.asar could not be read");
+        return;
+    }
+
+    pResult->listLog.prepend(QString("Electron archive %1").arg(QDir::toNativeSeparators(probe.sArchive)));
+}
+
+HelperWrapper::EXTRACT_RESULT HelperWrapper::extract(const QString &sFileName, const PROBE &probe, const QString &sFolder, XBinary::PDSTRUCT *pPdStruct)
+{
+    Q_UNUSED(sFileName)
+    EXTRACT_RESULT result = {};
+
+    switch (probe.format) {
+        case FORMAT_PYINSTALLER: _extractPyInstaller(probe, sFolder, &result, pPdStruct); break;
+        case FORMAT_ELECTRON: _extractElectron(probe, sFolder, &result, pPdStruct); break;
+        case FORMAT_NONE: result.sError = QString("Not a script program in a known wrapper"); break;
+    }
+
+    if (result.nSkipped) {
+        result.listLog.append(QString("%1 entr(y/ies) could not be read or written").arg(result.nSkipped));
+    }
+
+    result.bSuccess = result.sError.isEmpty() && !result.listFiles.isEmpty();
+
+    if (!result.bSuccess && result.sError.isEmpty()) {
+        result.sError = QString("The archive holds no files");
+    }
+
+    return result;
+}

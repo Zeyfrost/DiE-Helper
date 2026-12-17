@@ -10,6 +10,7 @@
 #include <algorithm>
 
 #include "helperapihash.h"
+#include "helperpayload.h"
 #include "xcliassembly.h"
 #include "xdisasmcore.h"
 #include "xpe.h"
@@ -1307,6 +1308,15 @@ HelperStrings::RESULT HelperStrings::recover(const QString &sFileName, XBinary::
     }
 
     file.close();
+
+    // ---- text inside a program the file carries (plain or encoded) belongs to that program, not to this one
+    if (!listRecords.isEmpty()) {
+        const QList<HelperPayload::PAYLOAD> listPayloads = HelperPayload::find(sFileName, pPdStruct).listPayloads;
+
+        listRecords.erase(std::remove_if(listRecords.begin(), listRecords.end(), [&listPayloads](const RECORD &record) {
+                              return HelperPayload::isInside(listPayloads, record.nOffset);
+                          }), listRecords.end());
+    }
 
     // ---- dedup by text (keep the best score), sort, cap
     {

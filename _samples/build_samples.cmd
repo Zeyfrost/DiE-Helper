@@ -25,6 +25,11 @@ cl /nologo /O1 /MT src\obfusc_native.c /Fo:obfusc_native64.obj /Fe:obfusc_native
 cl /nologo /O1 /MT src\strings_hash.c /Fo:strings_hash64.obj /Fe:strings_hash64.exe || exit /b 1
 rc /nologo /fo hello_res64.res src\hello_res.rc || exit /b 1
 cl /nologo /O1 /MT src\hello.c hello_res64.res /Fo:hello_res64.obj /Fe:hello_res64.exe || exit /b 1
+rem a program that carries other programs (the hello builds), and script programs in a wrapper
+python -I "%~dp0make_wrapped_samples.py" prepare || exit /b 1
+rc /nologo /fo payload64.res src\payload.rc || exit /b 1
+cl /nologo /O1 /MT src\payload.c payload64.res /Fo:payload64.obj /Fe:payload64.exe || exit /b 1
+python -I "%~dp0make_wrapped_samples.py" finish || exit /b 1
 endlocal
 rem .NET sample (Framework csc ships with Windows)
 "%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /out:hello_net.exe src\hello_net.cs || exit /b 1
@@ -35,6 +40,10 @@ for %%F in (hello32.exe hello64.exe hello_dll32.dll hello_dll64.dll hello_res32.
     if exist "%%~nF_upx%%~xF" del /q "%%~nF_upx%%~xF"
     upx -q -9 -o "%%~nF_upx%%~xF" "%%F" >nul || exit /b 1
 )
+rem the program with hidden programs, packed (it has an overlay, which UPX copies), and a packed PyInstaller starter
+if exist payload64_upx.exe del /q payload64_upx.exe
+upx -q -9 --overlay=copy -o payload64_upx.exe payload64.exe >nul || exit /b 1
+python -I "%~dp0make_wrapped_samples.py" upx || exit /b 1
 rem renamed-section / scrambled UPX variants (byte patching only)
 python -I "%~dp0patch_samples.py" "%~dp0." || exit /b 1
 rem two-layer sample for the Unpack Assistant: UPX on top of the LZMA blob packer (make_blobpacker.py)

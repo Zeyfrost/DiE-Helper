@@ -27,6 +27,46 @@
     "dll_notes": "For DLLs the UPX stub is the DLL entry point and runs on DLL_PROCESS_ATTACH; it decompresses only once and then jumps to the original DllMain with the original arguments. upx -d handles DLLs normally. For manual unpacking load the DLL in x64dbg (it uses a loader host; enable 'break on DLL entry'/DLL load events), then use the same POPAD/tail-JMP pattern. UPX keeps relocations for DLLs and processes them itself, so the image base at runtime may differ from the preferred one; when dumping, keep or rebuild the relocation directory and verify exports in PE-bear."
   },
 
+  "PyInstaller": {
+    "name": "PyInstaller (Python program in an EXE)",
+    "category": "wrapper",
+    "what_it_does": "Not a packer in the usual sense: the EXE is a small native starter with an archive appended to it. The archive holds the program's Python byte code, the libraries it uses and the Python DLL. When started, it unpacks what it needs (one-file mode: into a temporary _MEI folder) and runs the main script. The native code is the same in every PyInstaller program; the program itself is the Python code.",
+    "oep_pattern": "There is no original entry point to look for: the native code never changes. Look at the archive at the end of the file (it ends with a 'MEI' marker) and at the start scripts in it.",
+    "try_first": [
+      "Use 'Extract the program's own files' in the Unpack Assistant: it writes the scripts and modules as .pyc files and the data files, without running anything.",
+      "Start reading at the main script (the one that is not named pyi...). Your own modules are in the modules folder, next to the standard library ones.",
+      "To get readable source, remove the added .bin from a copy of a .pyc file and give it to a Python decompiler that supports that Python version.",
+      "If a decompiler does not support the version, the byte code can still be listed with Python's own dis module."
+    ],
+    "tools": ["DiE Helper (extraction)", "a Python decompiler such as pycdc", "Python's dis module"],
+    "pitfalls": [
+      "Decompilers support each Python version separately; newer versions are often only partly supported.",
+      "Programs built with the old --key option (removed in PyInstaller 6) encrypt the modules; the key is stored inside the archive.",
+      "Malware authors use PyInstaller a lot, and so do ordinary programs: the wrapper alone says nothing about what the program does."
+    ],
+    "notes": "DiE lists PyInstaller as a packer; the Helper shows it as a wrapper because no native code is compressed."
+  },
+
+  "Electron package": {
+    "name": "Electron (JavaScript program)",
+    "category": "wrapper",
+    "aliases": ["Electron"],
+    "what_it_does": "The EXE is a copy of the Chromium browser with Node.js. The program itself is JavaScript, HTML and CSS, normally in resources\\app.asar next to the EXE: an archive without compression or encryption.",
+    "oep_pattern": "Nothing to look for in the EXE. The start script is the one named by \"main\" in the archive's package.json.",
+    "try_first": [
+      "Use 'Extract the program's own files' in the Unpack Assistant: it writes the content of app.asar to a folder, without running anything.",
+      "Open package.json and follow \"main\".",
+      "Libraries are in node_modules; the program's own code is everything else."
+    ],
+    "tools": ["DiE Helper (extraction)", "a text editor"],
+    "pitfalls": [
+      "The JavaScript is often bundled and minified into one long line; a formatter makes it readable, the original names stay lost.",
+      "Some programs compile their scripts to V8 byte code (.jsc), which cannot simply be read.",
+      "Keep the EXE in its folder: without resources\\app.asar next to it the Helper cannot see the program."
+    ],
+    "notes": "Scripts are saved with .txt added (main.js.txt), because Windows runs .js files on a double-click."
+  },
+
   "MPRESS": {
     "name": "MPRESS",
     "category": "packer",
