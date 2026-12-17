@@ -53,7 +53,7 @@ struct REF;
 
 struct VALUE {
     VTYPE t = V_NULL;
-    quint8 nBox = 0;  // an integer boxed as a char (1) or a bool (2): ToString / Concat print "A" / "True", not a number
+    quint8 nBox = 0;  // an integer boxed as a char (1), a bool (2) or an unsigned type (3): ToString / Concat print "A" / "True" / 4294967295
     qint64 n = 0;
     double d = 0.0;
     QString s;
@@ -435,6 +435,10 @@ QString _strOf(const VALUE &value)
 
             if (value.nBox == 2) {
                 return value.n ? QString("True") : QString("False");
+            }
+
+            if (value.nBox == 3) {
+                return QString::number((quint64)value.n & ((value.t == V_I8) ? ~0ULL : 0xFFFFFFFFULL));
             }
 
             return QString::number(value.n);
@@ -970,7 +974,7 @@ enum BCL_ID {
     B_ARRAY_REVERSE, B_ARRAY_COPY3, B_ARRAY_COPY5, B_BLOCKCOPY, B_BC_TOINT32, B_BC_TOUINT32, B_BC_TOINT64, B_BC_TODOUBLE, B_BC_TOSINGLE,
     B_INITIALIZEARRAY, B_OBJECT_CTOR, B_VALUETYPE_CTOR, B_MS_READBYTE, B_MS_READ, B_MS_WRITE, B_MS_WRITEBYTE, B_MS_TOARRAY, B_MS_LENGTH,
     B_MS_GETPOSITION, B_MS_SETPOSITION, B_MS_FLUSH, B_MS_CLOSE, B_MS_DISPOSE, B_IDISPOSABLE_DISPOSE, B_MATH_MAX, B_MATH_MIN, B_MATH_ABS,
-    B_ENC_UTF8, B_ENC_ASCII, B_ENC_UNICODE, B_ENC_BIGENDIAN, B_ENC_UTF32, B_ENC_DEFAULT, B_ENC_LATIN1, B_OBJECT_TOSTRING
+    B_ENC_UTF8, B_ENC_ASCII, B_ENC_UNICODE, B_ENC_BIGENDIAN, B_ENC_UTF32, B_ENC_DEFAULT, B_ENC_LATIN1, B_OBJECT_TOSTRING, B_STR_TOSPAN, B_SPAN_TOSTRING
 };
 
 const QHash<QString, qint32> &_bclIds()
@@ -1045,6 +1049,11 @@ const QHash<QString, qint32> &_bclIds()
         {"System.Text.Encoding::get_Default/0", B_ENC_DEFAULT},
         {"System.Text.Encoding::get_Latin1/0", B_ENC_LATIN1},
         {"System.Object::ToString/0", B_OBJECT_TOSTRING},
+        // ReadOnlySpan<char> (modern C#: text + c compiles to Concat(span, span)) is modelled as the string it covers
+        {"System.String::op_Implicit/1", B_STR_TOSPAN},
+        {"System.MemoryExtensions::AsSpan/1", B_STR_TOSPAN},
+        {"System.ReadOnlySpan`1::ToString/0", B_SPAN_TOSTRING},
+        {"System.Span`1::ToString/0", B_SPAN_TOSTRING},
     };
 
     return mapIds;
@@ -1767,8 +1776,8 @@ VALUE _binop(quint32 nOp, const VALUE &a, const VALUE &b)
                 _unsupported("division by zero");
             }
 
-            if (bWide && (x == std::numeric_limits<qint64>::min()) && (y == -1)) {
-                _unsupported("overflow");
+            if ((y == -1) && (bWide ? (x == std::numeric_limits<qint64>::min()) : (x == std::numeric_limits<qint32>::min()))) {
+                _unsupported("overflow");  // .NET throws
             }
 
             return fix((quint64)((nOp == 0x5B) ? (x / y) : (x % y)));
@@ -1992,7 +2001,13 @@ VALUE VM::run(const METHOD &method, const QSharedPointer<QHash<qint64, VALUE>> &
             QString sKind = typeKind((quint32)ins.nArg);
 
             if (value.isInt()) {
-                value.nBox = (sKind == "char") ? 1 : ((sKind == "bool") ? 2 : 0);
+                // char / bool print as "A" / "True", unsigned values as unsigned; an enum prints its member name, which is
+                // not modelled: it stops the evaluation instead of giving a wrong text
+                value.nBox = (sKind == "char") ? 1 : ((sKind == "bool") ? 2 : (((sKind == "u4") || (sKind == "u8") || (sKind == "u")) ? 3 : 0));
+
+                if (sKind.startsWith("vt:")) {
+                    _unsupported("a boxed enum");
+                }
             }
 
             push(value);
@@ -2397,6 +2412,13 @@ VALUE VM::_call(quint32 nOp, quint32 nToken, QVector<VALUE> *pStack)
     }
 
     VALUE self = sig.bThis ? popArgs(1).first() : VALUE();
+
+    // a value type built at an address (ldloca s; ...; call instance void ReadOnlySpan<char>::.ctor(...))
+    if ((member.sName == ".ctor") && (self.t == V_REF) && ((member.sType == "System.ReadOnlySpan`1") || (member.sType == "System.Span`1"))) {
+        self.ref->set(_construct(member.sType, sig.listParams, args));
+        return _NOTHING();
+    }
+
     qint32 nId = _bclIds().value(_bclKey(member.sType, member.sName, sig.listParams.count()), -1);
 
     if ((nId == -1) && (member.sType == "System.IO.Stream")) {
@@ -2519,6 +2541,31 @@ VALUE VM::_construct(const QString &sType, const QStringList &listParams, QVecto
         }
 
         return _makeObj(pObj);
+    }
+
+    // new ReadOnlySpan<char>(ref c) / (char[]) / (char[], start, length): the characters it covers, as a string
+    if ((sType == "System.ReadOnlySpan`1") || (sType == "System.Span`1")) {
+        if (listParams == QStringList{"!0&"}) {
+            return _STR(QString(QChar((ushort)(_int(_deref(args.at(0))) & 0xFFFF))));
+        }
+
+        if (!listParams.isEmpty() && (listParams.first() == "!0[]")) {
+            QSharedPointer<ARR> pArr = _arr(args.at(0));
+            qint64 nStart = (listParams.count() == 3) ? _int(args.at(1)) : 0;
+            qint64 nCount = (listParams.count() == 3) ? _int(args.at(2)) : pArr->size();
+
+            if ((pArr->sElem != "char") || (nStart < 0) || (nCount < 0) || (nStart + nCount > pArr->size())) {
+                _unsupported("span");
+            }
+
+            QString sResult;
+
+            for (qint64 i = nStart; i < nStart + nCount; i++) {
+                sResult.append(QChar((ushort)(_int(pArr->get(i)) & 0xFFFF)));
+            }
+
+            return _STR(sResult);
+        }
     }
 
     if ((sType == "System.Object") && listParams.isEmpty()) {
@@ -2794,6 +2841,8 @@ VALUE VM::_bcl(qint32 nId, const VALUE &self, const QStringList &listParams, QVe
         case B_CHAR_TOSTRING0: return self.isInt() ? _STR(QString(chr(self.n))) : _STR(_strOf(self));
         case B_INT_TOSTRING: return _STR(QString::number(_int(self)));
         case B_OBJECT_TOSTRING: return _STR(_strOf(self));  // a boxed value (char, bool, number), a string, a StringBuilder
+        case B_STR_TOSPAN: return _STR((args.at(0).t == V_NULL) ? QString() : _str(args.at(0)));
+        case B_SPAN_TOSTRING: return _STR(_str(self));
         case B_ARRAY_REVERSE: {
             QSharedPointer<ARR> pArr = _arr(args.at(0));
             std::reverse(pArr->listInt.begin(), pArr->listInt.end());

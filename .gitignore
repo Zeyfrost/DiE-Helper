@@ -9,4 +9,7 @@
 /_samples/*.obj
 /_samples/*.lib
 /_samples/*.exp
+/_samples/*.res
+/_samples/src/hello_res.ico
+/_samples/src/hello_res.txt
 /_samples/__pycache__/

@@ -208,11 +208,20 @@ bool HelperAssistantPanel::planChangesFile() const
             case HelperAssistant::KIND_DECODE:
             case HelperAssistant::KIND_NET_NAMES:
             case HelperAssistant::KIND_LIBRARIES:
+            case HelperAssistant::KIND_HIDDEN_IMPORTS:  // both only write copies when the decode step finds something
+            case HelperAssistant::KIND_READABLE:
             case HelperAssistant::KIND_NET_DECOMPILE:
             case HelperAssistant::KIND_ANNOTATE:
             case HelperAssistant::KIND_MANUAL_GUIDE:
             case HelperAssistant::KIND_REPORT:
             case HelperAssistant::KIND_CHECK: break;
+            case HelperAssistant::KIND_NET_UNWRAP:
+                // embedded files are only extracted to a folder; a single-file bundle gives a new program file
+                if (m_assistant.getOriginalState().net.bBundle) {
+                    return true;
+                }
+
+                break;
             default: return true;
         }
     }
@@ -226,9 +235,7 @@ bool HelperAssistantPanel::isOriginalPacked() const
         return false;
     }
 
-    const HelperVerdict::RESULT &verdict = m_assistant.getOriginalState().verdict;
-
-    return !verdict.listNamedPackers.isEmpty() || (verdict.nPackingScore >= 50);
+    return m_assistant.isOriginalPacked();
 }
 
 QString HelperAssistantPanel::getResultFileName() const
@@ -573,7 +580,7 @@ QString HelperAssistantPanel::_getSignChangesHtml() const
 
     if (!listNew.isEmpty()) {
         // after unpacking, signs the packer hid (imports, strings) can show up: they were in the program all along
-        bool bWasPacked = !before.verdict.listNamedPackers.isEmpty() || (before.verdict.nPackingScore >= 50);
+        bool bWasPacked = HelperVerdict::isPacked(before.verdict, before.evidence);
         listLines.append(QString("<b>%1</b> %2").arg(bWasPacked ? tr("Now visible:") : tr("New signs:"), listNew.join(", ").toHtmlEscaped()));
     }
 
@@ -630,6 +637,8 @@ QString HelperAssistantPanel::_getSummaryHtml() const
         sHtml += QString("<p><b>%1</b></p><table cellspacing='0' cellpadding='2'>").arg(tr("What the run wrote:"));
 
         for (const HelperAssistant::OUTPUT &output : listOutputs) {
+            // a folder opens itself; a file only shows its folder ("file" would open it with its default program,
+            // which for an EXE means running the sample)
             bool bFolder = QFileInfo(output.sPath).isDir();
             QString sLink = HelperDetailsView::linkTo(bFolder ? "file" : "folder", output.sPath, QFileInfo(output.sPath).fileName());
             sHtml += QString("<tr><td>%1</td><td>&nbsp;%2</td><td>&nbsp;<i>%3</i></td></tr>").arg(sLink, output.sWhat.toHtmlEscaped(), output.sRuns.toHtmlEscaped());

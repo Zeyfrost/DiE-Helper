@@ -42,8 +42,10 @@
 #include "helpersettings.h"
 #include "helpersignaturemaker.h"
 #include "helperstrings.h"
+#include "helperhiddenimports.h"
+#include "helperreadablecopy.h"
+#include "helperstubdecrypt.h"
 #include "helperunpacker.h"
-#include "helperupx.h"
 #include "helperverdict.h"
 #include "xoptions.h"
 #include "xshortcuts.h"
@@ -179,6 +181,8 @@ HelperActions::HelperActions(QWidget *pParent) : QObject(pParent)
     m_pActionRepairUpx = nullptr;
     m_pActionOep = nullptr;
     m_pActionDecompress = nullptr;
+    m_pActionDecryptStub = nullptr;
+    m_pActionReadable = nullptr;
     m_pActionStrings = nullptr;
     m_pActionApiHashes = nullptr;
     m_pActionNet = nullptr;
@@ -230,9 +234,10 @@ QWidget *HelperActions::createToolBar(QWidget *pParent)
     };
 
     m_pMenuUnpack = addMenuButton(tr("Unpack"), tr("Get the original program back: unpackers, UPX repair, original entry point, decompression"));
-    m_pActionUnpack = _addAction(m_pMenuUnpack, tr("Unpack (built-in)"), tr("DiE's unpackers: UPX, ASPack, FSG, MEW, NsPack, Petite, yC"), SLOT(onUnpack()));
+    m_pActionUnpack = _addAction(m_pMenuUnpack, tr("Unpack (built-in)"), tr("UPX (all versions), ASPack, FSG, MEW, NsPack, Petite, yC"), SLOT(onUnpack()));
     m_pActionRepairUpx = _addAction(m_pMenuUnpack, tr("Repair UPX"), tr("put back renamed sections / wiped \"UPX!\", then unpack"), SLOT(onRepairUpx()));
     m_pActionDecompress = _addAction(m_pMenuUnpack, tr("Decompress && rebuild"), tr("decode the compressed data, build a new EXE/DLL"), SLOT(onDecompress()));
+    m_pActionDecryptStub = _addAction(m_pMenuUnpack, tr("Decrypt the code"), tr("reverse a simple decryption loop at the entry point (xor / add / rol ...)"), SLOT(onDecryptStub()));
     m_pActionOep = _addAction(m_pMenuUnpack, tr("Find OEP"), tr("where the original program starts, found statically"), SLOT(onFindOep()));
 
     m_pMenuDecode = addMenuButton(tr("Decode"), tr("Make hidden things readable: strings, API hashes, library code, .NET names and C# source"));
@@ -240,30 +245,50 @@ QWidget *HelperActions::createToolBar(QWidget *pParent)
     m_pActionApiHashes = _addAction(m_pMenuDecode, tr("API hashes"), tr("turn hash numbers back into Windows function names"), SLOT(onApiHashes()));
     m_pActionNet = _addAction(m_pMenuDecode, tr(".NET view"), tr("obfuscated names, obfuscator markers, encrypted methods"), SLOT(onNetInfo()));
     m_pActionLibraries = _addAction(m_pMenuDecode, tr("Library functions"), tr("recognise known library code (zlib, C runtime...) by signatures"), SLOT(onLibraries()));
+    m_pActionReadable = _addAction(m_pMenuDecode, tr("Readable copy"), tr("a copy with the decoded strings in place, for reading"), SLOT(onReadableCopy()));
     m_pMenuDecode->addSeparator();
     m_pActionNetUnwrap = _addAction(m_pMenuDecode, tr(".NET: extract carried files"), tr("single-file bundle, Costura, assemblies in resources"), SLOT(onNetUnwrap()));
     m_pActionNetRename = _addAction(m_pMenuDecode, tr(".NET: readable names"), tr("a copy with the scrambled names replaced (may break)"), SLOT(onNetRename()));
     m_pActionNetStrings = _addAction(m_pMenuDecode, tr(".NET: decrypt strings"), tr("a copy with the decrypted text in place of the decryptor calls (may break)"), SLOT(onNetStrings()));
     m_pActionNetDecompile = _addAction(m_pMenuDecode, tr(".NET: decompile to C#"), tr("a C# project, written by ILSpy's ilspycmd"), SLOT(onNetDecompile()));
 
+    // entries greyed out when they cannot apply to the open file (checked in _updateButtons)
+    auto gate = [this](QAction *pAction, std::function<bool()> isApplicable) { m_listGated.append(qMakePair(pAction, isApplicable)); };
+    auto isNative = [this]() { return m_bHasEvidence && !m_evidence.bIsNET; };
+    auto isPE = [this]() { return m_bHasEvidence; };
+    auto hasOverlay = [this]() { return m_bHasEvidence && (m_evidence.nOverlayOffset > 0) && (m_evidence.nOverlaySize > 0); };
+    auto hasRwx = [this]() {
+        bool bRwx = false;
+
+        for (const HelperEvidence::SECTION &section : m_evidence.listSections) {
+            bRwx = bRwx || ((section.nIndex >= 0) && section.bWrite && section.bExecute);
+        }
+
+        return m_bHasEvidence && bRwx;
+    };
+
     m_pMenuRepair = addMenuButton(tr("Repair PE"), tr("Small fixes, always written to a NEW copy"));
-    _addAction(m_pMenuRepair, tr("Set entry point..."), tr("pre-filled with the best OEP"), SLOT(onSetEntryPoint()));
-    _addAction(m_pMenuRepair, tr("Rebuild imports"), tr("rebuild a missing import table from leftovers"), SLOT(onRebuildImports()));
-    _addAction(m_pMenuRepair, tr("Restore section flags"), tr("no more writable + executable sections"), SLOT(onRestoreFlags()));
-    _addAction(m_pMenuRepair, tr("Rename section..."), tr("give a section a new name"), SLOT(onRenameSection()));
-    _addAction(m_pMenuRepair, tr("Remove TLS callbacks"), tr("code that runs before the entry point (may break)"), SLOT(onRemoveTls()));
+    gate(_addAction(m_pMenuRepair, tr("Set entry point..."), tr("pre-filled with the best OEP"), SLOT(onSetEntryPoint())), isNative);
+    gate(_addAction(m_pMenuRepair, tr("Rebuild imports"), tr("rebuild a missing import table from leftovers"), SLOT(onRebuildImports())), isNative);
+    gate(_addAction(m_pMenuRepair, tr("Add hidden imports"), tr("functions found by API hash / GetProcAddress become real imports"), SLOT(onHiddenImports())),
+         isNative);
+    gate(_addAction(m_pMenuRepair, tr("Restore section flags"), tr("no more writable + executable sections"), SLOT(onRestoreFlags())), hasRwx);
+    gate(_addAction(m_pMenuRepair, tr("Rename section..."), tr("give a section a new name"), SLOT(onRenameSection())), isPE);
+    gate(_addAction(m_pMenuRepair, tr("Stop TLS callbacks"), tr("code that runs before the entry point: neutralize or remove (may break)"), SLOT(onRemoveTls())),
+         [this]() { return m_bHasEvidence && !m_evidence.listTLSCallbacks.isEmpty(); });
     m_pMenuRepair->addSeparator();
-    _addAction(m_pMenuRepair, tr("Strip overlay"), tr("remove data appended after the image (may break)"), SLOT(onStripOverlay()));
-    _addAction(m_pMenuRepair, tr("Fix checksum"), tr("recompute the PE checksum"), SLOT(onFixChecksum()));
+    gate(_addAction(m_pMenuRepair, tr("Strip overlay"), tr("remove data appended after the image (may break)"), SLOT(onStripOverlay())), hasOverlay);
+    gate(_addAction(m_pMenuRepair, tr("Fix checksum"), tr("recompute the PE checksum"), SLOT(onFixChecksum())), isPE);
 
     m_pMenuExport = addMenuButton(tr("Export"), tr("Save things out of the file, write reports and signatures, scan folders"));
-    _addAction(m_pMenuExport, tr("Report..."), tr("HTML / Markdown / JSON with everything shown here"), SLOT(onReport()));
-    _addAction(m_pMenuExport, tr("Ghidra / IDA scripts..."), tr("names and comments with the findings, for your disassembler"), SLOT(onAnnotate()));
-    _addAction(m_pMenuExport, tr("Custom signature..."), tr("teach DiE to recognise this packer next time"), SLOT(onSignature()));
+    gate(_addAction(m_pMenuExport, tr("Report..."), tr("HTML / Markdown / JSON with everything shown here"), SLOT(onReport())), isPE);
+    gate(_addAction(m_pMenuExport, tr("Ghidra / IDA scripts..."), tr("names and comments with the findings, for your disassembler"), SLOT(onAnnotate())), isNative);
+    gate(_addAction(m_pMenuExport, tr("Custom signature..."), tr("teach DiE to recognise this packer next time"), SLOT(onSignature())), isNative);
     m_pMenuExport->addSeparator();
-    _addAction(m_pMenuExport, tr("Extract embedded files..."), tr("files hidden inside (DiE's extractor)"), SLOT(onExtract()));
-    _addAction(m_pMenuExport, tr("Save overlay..."), tr("the data appended after the image"), SLOT(onSaveOverlay()));
-    _addAction(m_pMenuExport, tr("Save section..."), tr("one section's raw bytes"), SLOT(onSaveSection()));
+    gate(_addAction(m_pMenuExport, tr("Extract embedded files..."), tr("files hidden inside (DiE's extractor)"), SLOT(onExtract())),
+         [this]() { return !m_sFileName.isEmpty(); });
+    gate(_addAction(m_pMenuExport, tr("Save overlay..."), tr("the data appended after the image"), SLOT(onSaveOverlay())), hasOverlay);
+    gate(_addAction(m_pMenuExport, tr("Save section..."), tr("one section's raw bytes"), SLOT(onSaveSection())), isPE);
     m_pMenuExport->addSeparator();
     _addAction(m_pMenuExport, tr("Batch scan a folder..."), tr("verdict of many files in one table"), SLOT(onBatch()));
 
@@ -328,19 +353,28 @@ void HelperActions::_updateButtons()
 
     // entries that do not apply stay visible but greyed out, so every tool can be discovered
     m_pActionUnpack->setEnabled(bPE && m_bUnpackerAvailable);
-    m_pActionUnpack->setText(QString("%1\t%2").arg(m_bUnpackerAvailable ? tr("Unpack %1 (built-in)").arg(m_sUnpacker) : tr("Unpack (built-in)"),
-                                                   m_bUnpackerAvailable ? tr("DiE's own unpacker for this file") : tr("no built-in unpacker recognises this file")));
+    bool bUpx = m_sUnpacker.startsWith("UPX");
+    m_pActionUnpack->setText(QString("%1\t%2").arg(m_bUnpackerAvailable ? tr("Unpack %1").arg(m_sUnpacker) : tr("Unpack (built-in)"),
+                                                   !m_bUnpackerAvailable ? tr("no built-in unpacker recognises this file")
+                                                   : bUpx                ? tr("the Helper's UPX decoder (all versions), DiE's as a fallback")
+                                                                         : tr("DiE's own unpacker for this file")));
     m_pActionRepairUpx->setEnabled(bPE && m_bBrokenUpx);
     m_pActionOep->setEnabled(bPE && !m_evidence.bIsNET);
     m_pActionDecompress->setEnabled(bPE && !m_evidence.bIsNET);
+    m_pActionDecryptStub->setEnabled(bPE && !m_evidence.bIsNET);
     m_pActionStrings->setEnabled(bPE);
     m_pActionApiHashes->setEnabled(bPE && !m_evidence.bIsNET);
     m_pActionNet->setEnabled(bPE && m_evidence.bIsNET);
     m_pActionLibraries->setEnabled(bPE && !m_evidence.bIsNET);
+    m_pActionReadable->setEnabled(bPE && !m_evidence.bIsNET);
     m_pActionNetUnwrap->setEnabled(bPE && (m_evidence.bIsNET || _isNetBundle()));
     m_pActionNetRename->setEnabled(bPE && m_evidence.bIsNET);
     m_pActionNetStrings->setEnabled(bPE && m_evidence.bIsNET);
     m_pActionNetDecompile->setEnabled(bPE && m_evidence.bIsNET);
+
+    for (const QPair<QAction *, std::function<bool()>> &gated : m_listGated) {
+        gated.first->setEnabled(gated.second());
+    }
 
     for (QToolButton *pButton : m_listMenuButtons) {
         pButton->setEnabled(!m_sFileName.isEmpty());
@@ -391,6 +425,22 @@ bool HelperActions::_isReady(const QString &sTitle)
     }
 
     return true;
+}
+
+bool HelperActions::_hasEvidence(const QString &sTitle)
+{
+    // tools that read the analysis (sections, overlay) wait until it is there
+    if (!m_bHasEvidence) {
+        QMessageBox::information(m_pParentWidget, sTitle, tr("The file is still being analysed; try again in a moment."));
+        return false;
+    }
+
+    return true;
+}
+
+bool HelperActions::_isStillPacked() const
+{
+    return m_bHasEvidence && HelperVerdict::isPacked(HelperVerdict::compute(m_evidence, m_listRecords), m_evidence);
 }
 
 bool HelperActions::runInBackground(QWidget *pParent, XShortcuts *pShortcuts, XOptions *pOptions, const QString &sTitle,
@@ -609,19 +659,6 @@ void HelperActions::onFindOep()
     _log(sTitle, QStringList(tr("%1 candidate(s); walk log:").arg(result.listCandidates.count())) + result.listTrace.mid(0, 60));
 }
 
-qint64 HelperActions::_getBestOepRVA()
-{
-    if (m_listOepRVAs.isEmpty() && m_bHasEvidence) {
-        HelperOepFinder::RESULT result = HelperOepFinder::find(m_sFileName);
-
-        for (const HelperOepFinder::CANDIDATE &candidate : result.listCandidates) {
-            m_listOepRVAs.append(candidate.nRVA);
-        }
-    }
-
-    return m_listOepRVAs.isEmpty() ? -1 : m_listOepRVAs.first();
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // Tier 2
 
@@ -702,57 +739,124 @@ void HelperActions::onDecompress()
             return;
         }
 
-        qint64 nOepRVA = _getBestOepRVA();
+        // the same "Decompress and rebuild" as the Assistant's step (UPX finishing, leftover data cleared, the
+        // packer's own sections dropped, a complete EXE/DLL inside saved as it is)
+        HelperUnpacker::RESULT result = {};
+        bool bRebuildImports = HelperVerdict::isImportTableMissing(m_evidence);  // keep a complete import table as it is
 
-        HelperRebuild::OPTIONS options = {};
-        options.nOEP = (nOepRVA >= 0) ? (XADDR)(m_evidence.nImageBase + nOepRVA) : 0;
-        options.nTargetRVA = -1;
-        options.bRebuildImports = (m_evidence.nImportFunctions <= 3);  // keep a complete import table as it is
-        options.bFixChecksum = true;
-        options.bRestoreCharacteristics = true;
-
-        HelperRebuild::RESULT rebuild = {};
-        QByteArray baData = blob.baData;
-        QStringList listUpxLog;
-        QList<HelperUpx::ORIGINAL_SECTION> listOriginalSections;
-
-        // UPX: the stream is the UPX payload when its size matches the pack header -> undo the call/jump filter
-        // on the original code and keep the original section names (both come from headers stored in the stream)
-        HelperUpx::PACKINFO packInfo = HelperUpx::readPackHeader(sInput);
-        qint64 nUpxStreamRVA = -1;
-        bool bIsUpxStream = false;
-
-        if (packInfo.bIsValid && ((qint64)packInfo.nUncompressedSize == baData.size())) {
-            for (const HelperEvidence::SECTION &section : m_evidence.listSections) {
-                if ((section.nIndex >= 0) && (section.nRawSize == 0)) {
-                    nUpxStreamRVA = section.nRVA;
-                    break;
-                }
-            }
-
-            if (nUpxStreamRVA > 0) {
-                bIsUpxStream = HelperUpx::unfilter(&baData, nUpxStreamRVA, packInfo, &listOriginalSections, &listUpxLog);
-            }
-        }
-
-        if (bIsUpxStream) {
-            options.bRebuildImports = false;  // UPX's own packed import list is used instead (finishRebuiltFile)
-        }
-
-        if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { rebuild = HelperRebuild::rebuildWithBlob(sInput, sOutput, baData, options, pPdStruct); })) {
+        if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperUnpacker::rebuildFromBlob(sInput, sOutput, blob, bRebuildImports, pPdStruct); })) {
             QFile::remove(sOutput);
             _showCancelled(sTitle);
             return;
         }
 
-        if (rebuild.bSuccess && bIsUpxStream) {
-            HelperUpx::finishRebuiltFile(sOutput, sInput, baData, nUpxStreamRVA, listOriginalSections, &listUpxLog);
+        QStringList listLog = result.listLog;
+
+        if (!result.sSummary.isEmpty()) {
+            listLog.prepend(result.sSummary);
         }
 
-        QStringList listLog = listUpxLog + rebuild.listLog;
-        listLog.prepend(tr("OEP: %1").arg((nOepRVA >= 0) ? _hex(options.nOEP) : tr("unchanged (no candidate)")));
-        _finishFileAction(sTitle, rebuild.bSuccess, rebuild.sError, listLog, sOutput);
+        _finishFileAction(sTitle, result.bSuccess, result.sError, listLog, sOutput);
     }
+}
+
+void HelperActions::onDecryptStub()
+{
+    const QString sTitle = tr("Decrypt the code");
+
+    if (!_isReady(sTitle)) {
+        return;
+    }
+
+    QString sOutput = _getOutputFileName(QString("decrypted"), tr("Executables (*.exe *.dll);;All files (*)"));
+
+    if (sOutput.isEmpty()) {
+        return;
+    }
+
+    HelperStubDecrypt::RESULT result = {};
+    QString sInput = m_sFileName;
+
+    if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperStubDecrypt::decrypt(sInput, sOutput, pPdStruct); })) {
+        QFile::remove(sOutput);
+        _showCancelled(sTitle);
+        return;
+    }
+
+    QStringList listLog = result.listLog;
+
+    if (result.bSuccess) {
+        listLog.prepend(tr("Code decrypted (%1 over RVA 0x%2, 0x%3 bytes); entry point set to the original one, RVA 0x%4%5.")
+                            .arg(result.sTransform)
+                            .arg(result.nRegionRVA, 0, 16)
+                            .arg(result.nRegionSize, 0, 16)
+                            .arg(result.nOepRVA, 0, 16)
+                            .arg(result.bLoaderRemoved ? tr("; the packer's loader section removed") : QString()));
+    } else {
+        QFile::remove(sOutput);
+    }
+
+    _finishFileAction(sTitle, result.bSuccess, result.sError, listLog, sOutput);
+}
+
+void HelperActions::onHiddenImports()
+{
+    const QString sTitle = tr("Add hidden imports");
+
+    if (!_isReady(sTitle)) {
+        return;
+    }
+
+    QString sOutput = _getOutputFileName(QString("hidden_imports"), tr("Executables (*.exe *.dll);;All files (*)"));
+
+    if (sOutput.isEmpty()) {
+        return;
+    }
+
+    HelperHiddenImports::RESULT result = {};
+    QString sInput = m_sFileName;
+
+    if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperHiddenImports::write(sInput, sOutput, pPdStruct); })) {
+        QFile::remove(sOutput);
+        _showCancelled(sTitle);
+        return;
+    }
+
+    if (!result.bSuccess) {
+        QFile::remove(sOutput);
+    }
+
+    _finishFileAction(sTitle, result.bSuccess, result.sError, result.listLog, sOutput);
+}
+
+void HelperActions::onReadableCopy()
+{
+    const QString sTitle = tr("Readable copy");
+
+    if (!_isReady(sTitle)) {
+        return;
+    }
+
+    QString sOutput = _getOutputFileName(QString("readable"), tr("Executables (*.exe *.dll);;All files (*)"));
+
+    if (sOutput.isEmpty()) {
+        return;
+    }
+
+    HelperReadableCopy::RESULT result = {};
+    QString sInput = m_sFileName;
+
+    if (!_run(sTitle, [&](XBinary::PDSTRUCT *pPdStruct) { result = HelperReadableCopy::write(sInput, sOutput, pPdStruct); })) {
+        QFile::remove(sOutput);
+        _showCancelled(sTitle);
+        return;
+    }
+
+    if (!result.bSuccess) {
+        QFile::remove(sOutput);
+    }
+
+    _finishFileAction(sTitle, result.bSuccess, result.sError, result.listLog, sOutput);
 }
 
 void HelperActions::onRebuildImports()
@@ -1205,7 +1309,12 @@ void HelperActions::onNetDecompile()
 void HelperActions::onSetEntryPoint(){
     const QString sTitle = tr("Set entry point");
 
-    if (!_isReady(sTitle)) {
+    if (!_isReady(sTitle) || !_hasEvidence(sTitle)) {
+        return;
+    }
+
+    if (m_evidence.bIsNET) {
+        QMessageBox::information(m_pParentWidget, sTitle, tr("A .NET program starts at the method named in its .NET header; the PE entry point is only a stub."));
         return;
     }
 
@@ -1222,6 +1331,21 @@ void HelperActions::onSetEntryPoint(){
 
     if (!bOK) {
         QMessageBox::warning(m_pParentWidget, sTitle, tr("Not a hex number: %1").arg(sValue));
+        return;
+    }
+
+    // the new entry point must be inside a section of the image
+    QString sSection;
+
+    for (const HelperEvidence::SECTION &section : m_evidence.listSections) {
+        if ((section.nIndex >= 0) && (nRVA >= section.nRVA) && (nRVA < section.nRVA + qMax(section.nVirtualSize, section.nRawSize))) {
+            sSection = section.sName;
+            break;
+        }
+    }
+
+    if (sSection.isEmpty() || (nRVA <= 0)) {
+        QMessageBox::warning(m_pParentWidget, sTitle, tr("RVA 0x%1 is not inside any section of the file; nothing was written.").arg(nRVA, 0, 16));
         return;
     }
 
@@ -1253,11 +1377,11 @@ void HelperActions::onSaveOverlay()
 {
     const QString sTitle = tr("Save overlay");
 
-    if (!_isReady(sTitle)) {
+    if (!_isReady(sTitle) || !_hasEvidence(sTitle)) {
         return;
     }
 
-    if (m_evidence.nOverlayOffset < 0) {
+    if ((m_evidence.nOverlayOffset <= 0) || (m_evidence.nOverlaySize <= 0)) {
         QMessageBox::information(m_pParentWidget, sTitle, tr("The file has no overlay."));
         return;
     }
@@ -1316,6 +1440,15 @@ void HelperActions::onRestoreFlags()
         return;
     }
 
+    // as the Assistant: a packed file's unpacking code writes into its sections, so the copy would not run
+    if (_isStillPacked() &&
+        (QMessageBox::question(m_pParentWidget, sTitle,
+                               tr("The file is still packed: its unpacking code writes into the sections whose flags this changes, so the copy will "
+                                  "probably not run. Unpack it first.\n\nChange the flags anyway (for reading only)?"),
+                               QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)) {
+        return;
+    }
+
     QString sOutput = _getOutputFileName(QString("flags"), tr("Executables (*.exe *.dll);;All files (*)"));
 
     if (!sOutput.isEmpty()) {
@@ -1365,16 +1498,35 @@ void HelperActions::onRenameSection()
 
 void HelperActions::onRemoveTls()
 {
-    const QString sTitle = tr("Remove TLS callbacks");
+    const QString sTitle = tr("Stop TLS callbacks");
 
     if (!_isReady(sTitle)) {
         return;
     }
 
-    QString sOutput = _getOutputFileName(QString("notls"), tr("Executables (*.exe *.dll);;All files (*)"));
+    // the same two ways as the Assistant: neutralize (the default: only the callback list is emptied, thread-local
+    // data stays) or remove the whole TLS directory (breaks programs that use thread-local variables)
+    QMessageBox messageBox(m_pParentWidget);
+    messageBox.setWindowTitle(sTitle);
+    messageBox.setText(tr("TLS callbacks run before the entry point. Neutralize them (the callback list is emptied, the program's thread-local data "
+                          "stays), or remove the whole TLS directory (also removes the thread-local data, which can break the program)?"));
+    QPushButton *pButtonNeutralize = messageBox.addButton(tr("Neutralize"), QMessageBox::AcceptRole);
+    QPushButton *pButtonRemove = messageBox.addButton(tr("Remove the directory"), QMessageBox::ActionRole);
+    messageBox.addButton(QMessageBox::Cancel);
+    messageBox.setDefaultButton(pButtonNeutralize);
+    messageBox.exec();
+
+    bool bNeutralize = (messageBox.clickedButton() == pButtonNeutralize);
+
+    if (!bNeutralize && (messageBox.clickedButton() != pButtonRemove)) {
+        return;
+    }
+
+    QString sOutput = _getOutputFileName(bNeutralize ? QString("tls_neutralized") : QString("notls"), tr("Executables (*.exe *.dll);;All files (*)"));
 
     if (!sOutput.isEmpty()) {
-        HelperPeSurgery::RESULT result = HelperPeSurgery::removeTls(m_sFileName, sOutput);
+        HelperPeSurgery::RESULT result =
+            bNeutralize ? HelperPeSurgery::neutralizeTlsCallbacks(m_sFileName, sOutput) : HelperPeSurgery::removeTls(m_sFileName, sOutput);
         _finishFileAction(sTitle, result.bSuccess, result.sError, result.listLog, sOutput);
     }
 }

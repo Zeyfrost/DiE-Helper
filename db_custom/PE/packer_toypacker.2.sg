@@ -1,0 +1,26 @@
+// Detect It Easy: detection rule file
+// Author: DiE Helper fork (custom DB)
+
+// toypacker: the DiE-Helper test packer (_samples/make_toypacker.py). The code section is XOR-ed with a one-byte
+// key; a stub in an added section decrypts it in place and jumps to the original entry point:
+//   x86:  pushad; mov esi, start; mov ecx, size; L: xor byte [esi], KEY; inc esi; loop L; popad; jmp OEP (or push OEP; ret)
+//   x64:  push rsi; push rcx; lea rsi, [rip+start]; mov ecx, size; L: xor byte [rsi], KEY; inc rsi; dec ecx; jnz L;
+//         pop rcx; pop rsi; jmp OEP
+// The key, addresses and sizes are wildcarded. The Helper's "Decrypt the code" step reverses it statically.
+
+meta("packer", "toypacker");
+
+function detect() {
+    if (PE.compareEP("60BE........B9........8036..46E2..61E9")) {
+        sOptions = "x86, XOR loop, jmp";
+        bDetected = true;
+    } else if (PE.compareEP("60BE........B9........8036..46E2..6168........C3")) {
+        sOptions = "x86, XOR loop, push/ret";
+        bDetected = true;
+    } else if (PE.compareEP("5651488D35........B9........8036..48FFC6FFC975..595EE9")) {
+        sOptions = "x64, XOR loop";
+        bDetected = true;
+    }
+
+    return result();
+}

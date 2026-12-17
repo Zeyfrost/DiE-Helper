@@ -58,11 +58,30 @@ private:
         quint32 nSizeOfCode;
     };
 
+    // one DLL of UPX's packed import list
+    struct IMPORT_ENTRY {
+        bool bOrdinal;
+        quint16 nOrdinal;
+        QByteArray baName;
+    };
+
+    struct IMPORT_DLL {
+        QByteArray baName;
+        quint32 nIAT;  // RVA of its IAT
+        QList<IMPORT_ENTRY> listEntries;
+    };
+
     static HEADERS _getHeaders(const QByteArray &baStream);
     static bool _applyFilter(unsigned char *pData, qint64 nDataSize, quint8 nFilter, quint8 nFilterCto, quint32 nAddValue);
     static qint64 _findRelocList(const QByteArray &baStream, const HEADERS &headers);
+    static QList<qint64> _relocPositions(const QByteArray &baStream, const HEADERS &headers, qint64 nRelocStart);
+    static bool _rebuildRelocs(class XPE *pPE, const QByteArray &baStream, qint64 nStreamRVA, const HEADERS &headers, QStringList *pListLog);
+    static bool _rebuildResources(class XPE *pPE, const QByteArray &baStream, const HEADERS &headers, QStringList *pListLog);
+    static void _restoreDirectories(class XPE *pPE, const QByteArray &baStream, const HEADERS &headers, QStringList *pListLog);
     static bool _rebuildImports(const QString &sRebuiltFile, const QString &sPackedFile, const QByteArray &baStream, qint64 nStreamRVA, const HEADERS &headers,
                                 QStringList *pListLog);
+    static bool _rebuildImportsInPlace(class XPE *pPE, const QByteArray &baStream, qint64 nStreamRVA, const HEADERS &headers, const QList<IMPORT_DLL> &listDlls,
+                                       QStringList *pListLog);
     static bool _splitIntoOriginalSections(class XPE *pPE, const QByteArray &baStream, const HEADERS &headers, QStringList *pListLog);
 };
 

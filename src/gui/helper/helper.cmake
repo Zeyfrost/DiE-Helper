@@ -40,6 +40,16 @@ set(HELPER_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/helperpeimage.h
     ${CMAKE_CURRENT_LIST_DIR}/helpercil.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helpercil.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperheadless.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperheadless.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperhiddenimports.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperhiddenimports.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperreadablecopy.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperreadablecopy.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperstubdecrypt.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperstubdecrypt.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperyara.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperyara.h
     ${CMAKE_CURRENT_LIST_DIR}/helpernetmeta.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helpernetmeta.h
     ${CMAKE_CURRENT_LIST_DIR}/helpernetclean.cpp

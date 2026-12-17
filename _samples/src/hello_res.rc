@@ -1,0 +1,39 @@
+// Resources for hello_res32/64.exe (hello.c + this file): the UPX-with-resources test sample. UPX compresses most
+// resources and keeps the icon, version info and manifest uncompressed in its own .rsrc, so this exercises both.
+#include <winver.h>
+
+1 ICON "hello_res.ico"
+
+1 VERSIONINFO
+FILEVERSION 1,2,3,4
+PRODUCTVERSION 1,2,3,4
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "DiE-Helper test"
+            VALUE "FileDescription", "Resource test sample"
+            VALUE "FileVersion", "1.2.3.4"
+            VALUE "ProductName", "hello_res"
+            VALUE "ProductVersion", "1.2.3.4"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+
+STRINGTABLE
+BEGIN
+    101, "DiE-Helper resource test: this string lives in a string table."
+    102, "A second string, so the block has more than one entry."
+END
+
+// compressible data: UPX packs it into the image, the unpacked copy must have it back byte for byte
+200 RCDATA "hello_res.txt"
+
+1 24 "hello_res.manifest"

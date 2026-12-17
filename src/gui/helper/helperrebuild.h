@@ -29,6 +29,7 @@
 
 #include <QByteArray>
 #include <QStringList>
+#include <functional>
 
 #include "xbinary.h"
 
@@ -52,6 +53,10 @@ public:
     static RESULT rebuildWithBlob(const QString &sInput, const QString &sOutput, const QByteArray &baDecompressed, const OPTIONS &options,
                                   XBinary::PDSTRUCT *pPdStruct = nullptr);
     static RESULT reconstructImports(const QString &sInput, const QString &sOutput, XBinary::PDSTRUCT *pPdStruct = nullptr);
+    // After an unpack: removes the packer's own sections from the END of the section table (in place) when
+    // isLeftover(name, RVA) says they are the packer's and nothing uses them any more: not the entry point, no data
+    // directory, no relocation entry, no overlay or signature after them. Returns a log line, empty if nothing changed.
+    static QString dropLeftoverSections(const QString &sFileName, const std::function<bool(const QString &sName, quint32 nRVA)> &isLeftover);
 
 private:
     static bool _reconstructImportsInPlace(const QString &sFileName, RESULT *pResult, XBinary::PDSTRUCT *pPdStruct);

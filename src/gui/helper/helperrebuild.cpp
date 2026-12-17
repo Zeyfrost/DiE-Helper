@@ -642,6 +642,101 @@ HelperRebuild::RESULT HelperRebuild::rebuildWithBlob(const QString &sInput, cons
     return result;
 }
 
+QString HelperRebuild::dropLeftoverSections(const QString &sFileName, const std::function<bool(const QString &sName, quint32 nRVA)> &isLeftover)
+{
+    QFile file(sFileName);
+
+    if (!file.open(QIODevice::ReadWrite)) {
+        return QString();
+    }
+
+    XPE pe(&file);
+
+    if (!pe.isValid()) {
+        return QString();
+    }
+
+    QList<XPE_DEF::IMAGE_SECTION_HEADER> listSections = pe.getSectionHeaders();
+    QList<XPE_DEF::IMAGE_DATA_DIRECTORY> listDirectories;
+
+    for (quint32 i = 0; i < 16; i++) {
+        if (i != XPE_DEF::S_IMAGE_DIRECTORY_ENTRY_SECURITY) {  // a file offset, not an RVA
+            listDirectories.append(pe.getOptionalHeader_DataDirectory(i));
+        }
+    }
+
+    qint64 nRawEnd = pe.getOptionalHeader_SizeOfHeaders();
+
+    for (const XPE_DEF::IMAGE_SECTION_HEADER &section : listSections) {
+        nRawEnd = qMax<qint64>(nRawEnd, (qint64)section.PointerToRawData + section.SizeOfRawData);
+    }
+
+    if ((file.size() > nRawEnd) || (pe.getOptionalHeader_DataDirectory(XPE_DEF::S_IMAGE_DIRECTORY_ENTRY_SECURITY).VirtualAddress != 0)) {
+        return QString();  // an overlay or a signature follows the sections: the layout stays
+    }
+
+    quint32 nEntryPoint = pe.getOptionalHeader_AddressOfEntryPoint();
+    QList<qint64> listRelocs = pe.getRelocsAsRVAList();
+    qint32 nKeep = listSections.count();
+
+    while (nKeep > 1) {
+        const XPE_DEF::IMAGE_SECTION_HEADER &section = listSections.at(nKeep - 1);
+        QString sName = QString::fromLatin1((const char *)section.Name, (int)strnlen((const char *)section.Name, 8));
+        quint32 nStart = section.VirtualAddress;
+        quint32 nEnd = nStart + qMax<quint32>(section.Misc.VirtualSize, section.SizeOfRawData);
+        bool bUsed = (nEntryPoint >= nStart) && (nEntryPoint < nEnd);
+
+        for (const XPE_DEF::IMAGE_DATA_DIRECTORY &directory : listDirectories) {
+            bUsed = bUsed || (directory.VirtualAddress && (directory.VirtualAddress < nEnd) && (directory.VirtualAddress + qMax<quint32>(directory.Size, 1) > nStart));
+        }
+
+        for (qint32 i = 0; !bUsed && (i < listRelocs.count()); i++) {
+            bUsed = (listRelocs.at(i) >= nStart) && (listRelocs.at(i) < nEnd);
+        }
+
+        if (bUsed || !isLeftover(sName, nStart)) {
+            break;
+        }
+
+        nKeep--;
+    }
+
+    if (nKeep == listSections.count()) {
+        return QString();
+    }
+
+    QStringList listDropped;
+    qint64 nKeptRawEnd = pe.getOptionalHeader_SizeOfHeaders();
+    quint32 nImageEnd = 0;
+
+    for (qint32 i = 0; i < listSections.count(); i++) {
+        const XPE_DEF::IMAGE_SECTION_HEADER &section = listSections.at(i);
+
+        if (i < nKeep) {
+            if (section.SizeOfRawData) {
+                nKeptRawEnd = qMax<qint64>(nKeptRawEnd, (qint64)section.PointerToRawData + section.SizeOfRawData);
+            }
+
+            nImageEnd = qMax<quint32>(nImageEnd, section.VirtualAddress + qMax<quint32>(section.Misc.VirtualSize, section.SizeOfRawData));
+        } else {
+            listDropped.append(QString::fromLatin1((const char *)section.Name, (int)strnlen((const char *)section.Name, 8)));
+        }
+    }
+
+    quint32 nAlignment = qMax<quint32>(pe.getOptionalHeader_SectionAlignment(), 1);
+    pe.write_array(pe.getSectionsTableOffset() + (qint64)nKeep * 40, QByteArray((listSections.count() - nKeep) * 40, '\0'));
+    pe.setFileHeader_NumberOfSections((quint16)nKeep);
+    pe.setOptionalHeader_SizeOfImage(((nImageEnd + nAlignment - 1) / nAlignment) * nAlignment);
+    file.resize(nKeptRawEnd);
+    {
+        XPE peResized(&file);  // the checksum covers the new size: a fresh object, not one that read the old size
+        peResized.fixCheckSum();
+    }
+    file.close();
+
+    return QString("Dropped the packer's own sections (%1): nothing uses them any more").arg(listDropped.join(", "));
+}
+
 HelperRebuild::RESULT HelperRebuild::reconstructImports(const QString &sInput, const QString &sOutput, XBinary::PDSTRUCT *pPdStruct)
 {
     RESULT result = {};

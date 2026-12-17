@@ -9,6 +9,7 @@
 #include "helpercil.h"
 #include "helperlibsigs.h"
 #include "helpernetclean.h"
+#include "helperyara.h"
 #include "xcliassembly.h"
 #include "xpe.h"
 
@@ -86,7 +87,8 @@ static bool _isUnusualSectionName(const QString &sName)
 
     bool bResult = true;
 
-    if (setStandard.contains(sName) || sName.startsWith(".debug") || sName.startsWith("/")) {
+    // .dhmeta*: the new .NET metadata the Helper's own rename / string decryption wrote
+    if (setStandard.contains(sName) || sName.startsWith(".debug") || sName.startsWith("/") || sName.startsWith(".dhmeta")) {
         bResult = false;
     }
 
@@ -161,6 +163,20 @@ static qint32 _classifyNetName(const QString &sName)
     // Compiler generated
     if (sName.startsWith(QChar('<')) || (sName == ".ctor") || (sName == ".cctor") || sName.startsWith("__StaticArrayInitTypeSize") || sName.startsWith("$")) {
         return 0;
+    }
+
+    // Roslyn names the fields holding array initial data after the data's SHA-256 (older compilers: MD5 / SHA-1 sizes)
+    if ((nLength == 32) || (nLength == 40) || (nLength == 64)) {
+        bool bHex = true;
+
+        for (qint32 i = 0; (i < nLength) && bHex; i++) {
+            ushort nChar = sName.at(i).unicode();
+            bHex = ((nChar >= '0') && (nChar <= '9')) || ((nChar >= 'A') && (nChar <= 'F')) || ((nChar >= 'a') && (nChar <= 'f'));
+        }
+
+        if (bHex) {
+            return 0;
+        }
     }
 
     QString sBase = sName;
@@ -1243,6 +1259,37 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                           .arg(result.nOverlaySize)
                           .arg(_entropyToString(dOverlayEntropy)),
                       LOCATION_HEX, result.nOverlayOffset, result.nOverlaySize);
+    }
+
+    // ---- DiE's YARA packer rules (yara_rules/packer.yar): one more signature source next to DiE's own
+    if (result.nFileSize <= N_NET_MAX_DEEP_SCAN) {
+        HelperYara::RESULT yara = HelperYara::scanPackers(sFileName);
+
+        if (yara.bIsValid && !yara.listMatches.isEmpty()) {
+            // a packer signature at the entry point counts; compiler / installer rules and patterns found anywhere in
+            // the file (they also match inside normal programs) are only listed
+            QStringList listPackers;
+            QStringList listOther;
+
+            for (const HelperYara::MATCH &match : yara.listMatches) {
+                QString sName = HelperYara::displayName(match);
+                QStringList *pList = (match.bAtEntryPoint && !match.bNotPacker) ? &listPackers : &listOther;
+
+                if (!pList->contains(sName)) {
+                    pList->append(sName);
+                }
+            }
+
+            if (!listPackers.isEmpty()) {
+                _addIndicator(&result, "yara_packer", CATEGORY_PACKING, SEVERITY_MEDIUM, 15, QString("YARA: %1").arg(listPackers.first()),
+                              QString("packer.yar signature(s) at the entry point: %1").arg(listPackers.join(", ")), LOCATION_DISASM, -1, 0,
+                              result.nEntryPointAddress);
+            }
+
+            if (!listOther.isEmpty()) {
+                _addIndicator(&result, "yara_other", CATEGORY_INFO, SEVERITY_INFO, 0, "YARA rules", QString("packer.yar: %1").arg(listOther.join(", ")));
+            }
+        }
     }
 
     // ---- Costura.Fody: the compressed libraries it embeds are what makes the image look packed; the Assistant already

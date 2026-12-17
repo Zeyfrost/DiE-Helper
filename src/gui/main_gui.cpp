@@ -23,6 +23,7 @@
 #include <QTimer>
 
 #include "guimainwindow.h"
+#include "helper/helperheadless.h"  // [Helper]
 #include "xsingleapplication.h"
 
 int main(int argc, char *argv[])
@@ -49,6 +50,12 @@ int main(int argc, char *argv[])
     XSingleApplication app(argc, argv);
 
     const QStringList listArguments = QCoreApplication::arguments();
+
+    // [Helper] the Unpack Assistant without a window (tests, scripts): before the single-instance check, so an open
+    // DiE window does not swallow the request
+    if (HelperHeadless::isRequested(listArguments)) {
+        return HelperHeadless::run(listArguments);
+    }
     const bool bUpdateSmoke = listArguments.contains(QString("--smoke-update"));
     app.setProperty("dieUpdateSmoke", bUpdateSmoke);
 

@@ -35,6 +35,16 @@ public:
 
     static RESULT compute(const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords);
 
+    // The one place for the rules every part (card, Assistant, Tools, headless run) applies to a verdict:
+    static const qint32 N_PACKED_SCORE = 50;      // packing score from which a file counts as packed
+    static const qint32 N_SUSPICIOUS_SCORE = 25;  // packing score from which it is "possibly packed"
+    static const qint32 N_OBFUSCATED_SCORE = 25;  // obfuscation score from which a file counts as obfuscated
+    static const qint32 N_IMPORTS_MISSING = 3;    // this many import functions or fewer: the import table is missing
+    // packed: a named packer, or the score; Costura.Fody's compressed libraries alone are not packing
+    static bool isPacked(const RESULT &verdict, const HelperEvidence::RESULT &evidence);
+    static bool isObfuscated(const RESULT &verdict);  // a named obfuscator, or the score
+    static bool isImportTableMissing(const HelperEvidence::RESULT &evidence);
+
     static QList<HelperEvidence::INDICATOR> getDetectionIndicators(const QList<XScanEngine::SCANSTRUCT> &listRecords);
     static QString getRecordTitle(const XScanEngine::SCANSTRUCT &scanStruct);  // "(Heur) Packer: UPX (5.30)"
     static bool isObfuscatorType(const QString &sType, const QString &sName);

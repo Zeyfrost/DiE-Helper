@@ -1,0 +1,18 @@
+// Detect It Easy: detection rule file
+// Author: DiE Helper fork (custom DB)
+
+// blobpacker: the DiE-Helper test packer (_samples/make_blobpacker.py). The code section is compressed (LZMA or zlib)
+// into a ".blob" section; the entry point is a stub in ".stub":
+//   lea rsi, [rip+blob]; lea rdi, [rip+text]; mov ecx, blob size; mov edx, text size; jmp OEP
+// Addresses and sizes are wildcarded. The Helper's "Decompress and rebuild" step unpacks it.
+
+meta("packer", "blobpacker");
+
+function detect() {
+    if (PE.is64() && PE.compareEP("488D35........488D3D........B9........BA........E9")) {
+        sOptions = PE.isSectionNamePresent(".blob") ? "x64, .blob section" : "x64";
+        bDetected = true;
+    }
+
+    return result();
+}

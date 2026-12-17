@@ -93,6 +93,20 @@ static qint32 _classifyNetName(const QString &sName)
         return 0;
     }
 
+    // Roslyn names the fields holding array initial data after the data's SHA-256 (older compilers: MD5 / SHA-1 sizes)
+    if ((nLength == 32) || (nLength == 40) || (nLength == 64)) {
+        bool bHex = true;
+
+        for (qint32 i = 0; (i < nLength) && bHex; i++) {
+            ushort nChar = sName.at(i).unicode();
+            bHex = ((nChar >= '0') && (nChar <= '9')) || ((nChar >= 'A') && (nChar <= 'F')) || ((nChar >= 'a') && (nChar <= 'f'));
+        }
+
+        if (bHex) {
+            return 0;
+        }
+    }
+
     QString sBase = sName;
 
     qint32 nTick = sBase.lastIndexOf(QChar('`'));

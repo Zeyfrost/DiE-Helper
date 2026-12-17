@@ -58,6 +58,11 @@ private slots:
     void onRepairUpx();
     void onFindOep();
     void onDecompress();
+    void onDecryptStub();
+    void onHiddenImports();
+    void onReadableCopy();
+    bool _hasEvidence(const QString &sTitle);
+    bool _isStillPacked() const;
     void onStrings();
     void onApiHashes();
     void onNetInfo();
@@ -94,7 +99,6 @@ private:
     void _log(const QString &sTitle, const QStringList &listLines);
     void _emitTable(const TABLE &table);
     void _updateButtons();
-    qint64 _getBestOepRVA();
     bool _isReady(const QString &sTitle);
 
     QWidget *m_pParentWidget;
@@ -122,6 +126,9 @@ private:
     QAction *m_pActionRepairUpx;
     QAction *m_pActionOep;
     QAction *m_pActionDecompress;
+    QAction *m_pActionDecryptStub;
+    QAction *m_pActionReadable;
+    QList<QPair<QAction *, std::function<bool()>>> m_listGated;  // Repair PE / Export entries and when they apply
     QAction *m_pActionStrings;
     QAction *m_pActionApiHashes;
     QAction *m_pActionNet;
