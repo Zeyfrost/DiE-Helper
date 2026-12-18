@@ -13,5 +13,6 @@
 /_samples/src/hello_res.ico
 /_samples/src/hello_res.txt
 /_samples/src/payload_*.bin
+/_samples/src/autoit_script.bin
 /_samples/electron_like/
 /_samples/__pycache__/

@@ -2,8 +2,11 @@
 // an interpreter. The program itself sits in an archive:
 //   PyInstaller  Python byte code in an archive appended to the EXE
 //   Electron     JavaScript in resources\app.asar next to the EXE
-// The archives are read with DiE's own parsers (XPyInstallerCArchive, XPYZ, XASAR); nothing is run. Other wrappers DiE
-// can read (AutoIt, NSIS, Inno Setup) fit the same table once there is a sample to check them with.
+//   AutoIt       an AutoIt script (compiled to tokens) in the SCRIPT resource or appended to the EXE
+// and installers, whose EXE carries the files it installs:
+//   Inno Setup, NSIS
+// The archives are read with DiE's own parsers (XPyInstallerCArchive, XPYZ, XASAR, XAUTOIT, XInnoSetup, XNSIS); nothing
+// is run. Other installers DiE can read (MSI, InstallShield, WiX Burn...) fit the same table.
 #ifndef HELPERWRAPPER_H
 #define HELPERWRAPPER_H
 
@@ -17,16 +20,21 @@ public:
     enum FORMAT {
         FORMAT_NONE = 0,
         FORMAT_PYINSTALLER,
-        FORMAT_ELECTRON
+        FORMAT_ELECTRON,
+        FORMAT_AUTOIT,
+        FORMAT_INNO,
+        FORMAT_NSIS
     };
 
     struct PROBE {
         FORMAT format;
-        QString sName;        // "PyInstaller", "Electron"
-        QString sLanguage;    // "Python 3.13", "JavaScript"
+        QString sName;        // "PyInstaller", "Electron", "AutoIt", "Inno Setup", "NSIS"
+        QString sLanguage;    // "Python 3.13", "JavaScript", "AutoIt"; installers: "installer"
         QString sArchive;     // the file holding the archive: the EXE itself or app.asar
         qint64 nArchiveEnd;   // PyInstaller: end of the archive in the EXE (a signature can follow)
         qint32 nPythonVersion;  // 27, 38, 313; 0 = unknown
+        bool bInstaller;      // an installer: the EXE carries files to install, it is no script program
+        bool bUninstaller;    // NSIS: the uninstaller an installer wrote (it carries few or no files)
 
         bool isValid() const { return format != FORMAT_NONE; }
     };

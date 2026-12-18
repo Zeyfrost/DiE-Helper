@@ -1242,7 +1242,7 @@ void HelperActions::onSource()
 
     if (result.bSuccess) {
         TABLE table = {};
-        table.sTitle = tr("Files of the %1 program").arg(wrapper.sLanguage);
+        table.sTitle = wrapper.bInstaller ? tr("Files the %1 installer carries").arg(wrapper.sName) : tr("Files of the %1 program").arg(wrapper.sLanguage);
         table.listHeaders = {tr("File"), tr("What"), tr("Size (bytes)")};
 
         for (const HelperWrapper::EXTRACTED &file : result.listFiles) {

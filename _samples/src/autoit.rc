@@ -1,0 +1,2 @@
+// AutoIt test sample: hello.c with an AutoIt container (written by make_autoit_sample.py) where Aut2Exe puts it
+SCRIPT RCDATA "autoit_script.bin"

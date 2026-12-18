@@ -132,6 +132,14 @@ int HelperHeadless::run(const QStringList &listArguments)
     XBinary::PDSTRUCT pdStruct = XBinary::createPdStruct();
     bool bDatabaseLoaded = false;
     HelperEvidence::RESULT evidence = HelperEvidence::analyze(sFileName);
+
+    // the Assistant only works on PE files (16-bit NE programs, MS-DOS files, scripts... are not)
+    if (!evidence.bIsValid) {
+        _print(QString("File: %1\nError: %2: the Unpack Assistant works on PE files (EXE/DLL) only\n")
+                   .arg(QDir::toNativeSeparators(sFileName), evidence.sError.isEmpty() ? QString("Cannot read the file") : evidence.sError));
+        return 1;
+    }
+
     QList<XScanEngine::SCANSTRUCT> listRecords = HelperScan::scanFile(sFileName, options.scanOptions, &pdStruct, &bDatabaseLoaded);
 
     HelperAssistant assistant;

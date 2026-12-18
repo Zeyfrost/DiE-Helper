@@ -4,14 +4,17 @@
 #include <QFile>
 #include <QHash>
 #include <QSet>
+#include <QVector>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 
 #include "helpercil.h"
 #include "helperlibsigs.h"
 #include "helpernetclean.h"
+#include "helpernetinfo.h"
 #include "helperyara.h"
 #include "xcliassembly.h"
 #include "xpe.h"
@@ -302,6 +305,53 @@ static double _getEntropy(XPE *pPE, qint64 nOffset, qint64 nSize)
     return dResult;
 }
 
+static const QStringList &_antiDebugStrong()
+{
+    static const QStringList listResult = {"CheckRemoteDebuggerPresent", "NtQueryInformationProcess", "ZwQueryInformationProcess", "NtSetInformationThread",
+                                           "ZwSetInformationThread"};
+    return listResult;
+}
+
+static const QStringList &_antiDebugWeak()
+{
+    static const QStringList listResult = {"IsDebuggerPresent", "OutputDebugStringA", "OutputDebugStringW"};
+    return listResult;
+}
+
+static const QSet<QString> &_antiDebugFunctions()
+{
+    static const QSet<QString> setResult = QSet<QString>(_antiDebugStrong().begin(), _antiDebugStrong().end()) + QSet<QString>(_antiDebugWeak().begin(), _antiDebugWeak().end());
+    return setResult;
+}
+
+// The import slots that the code reads: x64 with an address relative to the end of the instruction (call/jmp [rip+x],
+// mov reg, [rip+x]: the distance is the instruction's last field), x86 with the absolute address. Raw bytes are enough: a
+// table or text that happens to hold the same value only makes a function count as called, never the other way round
+static QSet<quint32> _readSlots(XPE *pPE, const QList<HelperEvidence::SECTION> &listSections, const QHash<quint32, QString> &mapSlots, bool bIs64, XADDR nImageBase)
+{
+    QSet<quint32> setResult;
+
+    for (const HelperEvidence::SECTION &section : listSections) {
+        if (!section.bExecute || (section.nRawSize < 6) || (setResult.count() == mapSlots.count())) {
+            continue;
+        }
+
+        const QByteArray baCode = pPE->read_array(section.nRawOffset, qMin<qint64>(section.nRawSize, N_ENTROPY_SAMPLE_MAX));
+        const quint8 *p = (const quint8 *)baCode.constData();
+
+        for (qint64 n = 0; n + 4 <= baCode.size(); n++) {
+            const quint32 nValue = (quint32)p[n] | ((quint32)p[n + 1] << 8) | ((quint32)p[n + 2] << 16) | ((quint32)p[n + 3] << 24);
+            const qint64 nSlot = bIs64 ? (qint64)section.nRVA + n + 4 + (qint32)nValue : (qint64)nValue - (qint64)nImageBase;
+
+            if ((nSlot >= 0) && (nSlot <= 0xFFFFFFFFLL) && mapSlots.contains((quint32)nSlot)) {
+                setResult.insert((quint32)nSlot);
+            }
+        }
+    }
+
+    return setResult;
+}
+
 static QStringList _presentFunctions(const QSet<QString> &setFunctions, const QStringList &listNames)
 {
     QStringList listResult;
@@ -358,6 +408,7 @@ struct CODETEST {
     qint32 nKey;            // one-byte key that turns unreadable pieces into calls to the program's own code, or 0
     bool bKeyIsAdd;         // the key was added, not XOR-ed
     qint32 nKeyTargets;     // different places these decoded calls lead to
+    QByteArray baLongKey;   // or a repeating XOR key of 2..16 bytes (positions counted from the start of the section)
     double randomShare() const { return qMax(nPieces ? (double)nRandomPieces / nPieces : 0.0, denseShare()); }
     double denseShare() const { return nSmallPieces ? (double)nDensePieces / nSmallPieces : 0.0; }
     double share() const { return nCalls ? (double)nGood / nCalls : 0.0; }
@@ -377,9 +428,6 @@ static const double D_CODE_PARTLY_UNREADABLE = 0.35;
 static const qint32 N_CODE_SMALL_PIECE = 4096;
 static const double D_CODE_PIECE_RANDOM = 7.9;
 static const double D_CODE_PARTLY_RANDOM = 0.25;
-// .NET: random-looking 4 KB pieces that are no picture or archive. Measured on 879 .NET programs: 3 had 4 or more
-// (unknown compressed data); of 60 copies with encrypted resources, 51 did
-static const qint32 N_NET_LOOSE_RANDOM = 4;
 // decoded calls: no ordinary program of the same 1100 had more than 11 targets at this share
 static const qint32 N_CODE_KEY_MIN_TARGETS = 15;
 static const double D_CODE_KEY_SHARE = 0.6;
@@ -387,6 +435,27 @@ static const double D_CODE_KEY_SHARE = 0.6;
 // is called more than once (or by the plain code). Measured: encrypted code 0.88 in the middle, almost always above 0.3;
 // accidental hits in plain code and tables (absolute addresses that contain the key byte) 0.01 at most
 static const double D_CODE_KEY_REPEATED = 0.3;
+// repeating keys: up to this length, and only with enough unreadable code to count the bytes per position
+static const qint32 N_CODE_LONG_KEY_MAX = 16;
+static const qint64 N_CODE_LONG_KEY_MIN_BYTES = 8 * 1024;
+static const qint32 N_CODE_LONG_KEY_CANDIDATES = 3;  // most common bytes per position, each with 5 likely plain bytes
+static const qint32 N_CODE_LONG_KEY_ROUNDS = 2;
+static const qint32 N_CODE_LONG_KEY_SIGNAL = 5;      // places reached before the alternatives are tried
+
+// Does it look encrypted (looksEncrypted)? Limits measured on 2616 installed programs and on copies with encrypted data:
+// random data stays inside them, tables, text, code and most compressed data do not
+static const qint64 N_RANDOM_MIN_SIZE = 256;            // fewer bytes cannot be told from text or tables
+static const double D_RANDOM_ENTROPY_MARGIN = 0.15;     // below the entropy random data of the same size has
+static const double D_RANDOM_CHI_MAX = 320;             // chi-square against even bytes (random: 255 +- 23)
+static const double D_RANDOM_CORRELATION_MAX = 0.1;
+static const qint32 N_RANDOM_WINDOW = 1024;
+static const qint64 N_RANDOM_STEP = 256;
+static const qint64 N_RANDOM_SCAN_MAX = 4 * 1024 * 1024;  // per section
+// .NET: a random-looking stretch this long is encrypted data (normal: 2 of 878 programs; copies with encrypted resources:
+// 49 of 60). Native programs carry compressed data of this size (fonts, keys, MIME tables): only much longer stretches
+// count there, outside the resources (normal: 4 of 1738 programs, all from one vendor; copies: 12 of 12)
+static const qint64 N_NET_RANDOM_BLOB = 4096;
+static const qint64 N_NATIVE_RANDOM_BLOB = 24 * 1024;
 
 static double _bytesEntropy(const quint8 *p, qint64 nSize)
 {
@@ -459,23 +528,194 @@ static QList<QPair<qint64, qint64>> _knownDataRanges(const QByteArray &baData)
     return listResult;
 }
 
-// random-looking 4 KB pieces that are no picture or archive
-static qint32 _countLooseRandomPieces(const QByteArray &baData)
+bool HelperEvidence::looksEncrypted(const quint8 *pData, qint64 nSize)
 {
-    QByteArray baCovered(baData.size(), 0);
-
-    for (const QPair<qint64, qint64> &range : _knownDataRanges(baData)) {
-        memset(baCovered.data() + range.first, 1, range.second - range.first);
+    if (nSize < N_RANDOM_MIN_SIZE) {
+        return false;
     }
 
-    qint32 nResult = 0;
+    qint64 nCounts[256] = {};
 
-    for (qint64 n = 0; n + N_CODE_SMALL_PIECE <= baData.size(); n += N_CODE_SMALL_PIECE) {
-        if (baCovered.mid(n, N_CODE_SMALL_PIECE).count('\x01') >= N_CODE_SMALL_PIECE / 2) {
+    for (qint64 i = 0; i < nSize; i++) {
+        nCounts[pData[i]]++;
+    }
+
+    // random data of this size: entropy about 8 - 255 / (2 n ln 2), chi-square about 255 +- 23
+    const double dExpectedEntropy = 8.0 - 255.0 / (2.0 * nSize * std::log(2.0));
+    const double dCell = nSize / 256.0;
+    double dChi = 0;
+
+    for (qint64 nCount : nCounts) {
+        dChi += (nCount - dCell) * (nCount - dCell) / dCell;
+    }
+
+    if ((_bytesEntropy(pData, nSize) < dExpectedEntropy - D_RANDOM_ENTROPY_MARGIN) || (dChi > D_RANDOM_CHI_MAX)) {
+        return false;
+    }
+
+    double dSum = 0;
+    double dSquares = 0;
+
+    for (qint64 i = 0; i < nSize; i++) {
+        dSum += pData[i];
+        dSquares += (double)pData[i] * pData[i];
+    }
+
+    const double dDenominator = nSize * dSquares - dSum * dSum;
+    // the correlation of random bytes spreads by about 1 / sqrt(n)
+    const double dCorrelationMax = qMax(D_RANDOM_CORRELATION_MAX, 3.0 / std::sqrt((double)nSize));
+
+    if (dDenominator <= 0) {
+        return false;
+    }
+
+    // tables of rising numbers and other structures show at these distances: in the differences or as correlation
+    for (qint64 nLag : {1, 2, 4}) {
+        const qint64 nPairs = nSize - nLag;
+        qint64 nDifferences[256] = {};
+        double dProducts = 0;
+
+        for (qint64 i = 0; i < nPairs; i++) {
+            nDifferences[(quint8)(pData[i + nLag] - pData[i])]++;
+            dProducts += (double)pData[i] * pData[i + nLag];
+        }
+
+        const double dPairCell = nPairs / 256.0;
+        double dDifferenceChi = 0;
+
+        for (qint64 nCount : nDifferences) {
+            dDifferenceChi += (nCount - dPairCell) * (nCount - dPairCell) / dPairCell;
+        }
+
+        const double dCorrelation = (nSize * (dProducts * nSize / nPairs) - dSum * dSum) / dDenominator;
+
+        if ((dDifferenceChi * nSize / nPairs > D_RANDOM_CHI_MAX) || (std::fabs(dCorrelation) > dCorrelationMax)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool HelperEvidence::isKnownCompressedFormat(const QByteArray &baStart)
+{
+    return _isKnownCompressedFormat(baStart);
+}
+
+// Random-looking stretches that are no picture or archive: 1 KB windows every 256 bytes, judged by looksEncrypted; windows
+// at most two steps apart are joined. Returns (offset, size) pairs. A cheap entropy check comes first, so ordinary data
+// costs little
+static QList<QPair<qint64, qint64>> _randomBlobs(const QByteArray &baData)
+{
+    QList<QPair<qint64, qint64>> listResult;
+    const quint8 *p = (const quint8 *)baData.constData();
+    const qint64 nSize = baData.size();
+
+    if (nSize < N_RANDOM_WINDOW) {
+        return listResult;
+    }
+
+    QVector<qint32> listCovered(nSize + 1, 0);  // prefix count of bytes inside pictures and archives
+
+    {
+        QByteArray baCovered(nSize, 0);
+
+        for (const QPair<qint64, qint64> &range : _knownDataRanges(baData)) {
+            memset(baCovered.data() + range.first, 1, range.second - range.first);
+        }
+
+        for (qint64 i = 0; i < nSize; i++) {
+            listCovered[i + 1] = listCovered[i] + baCovered.at(i);
+        }
+    }
+
+    // n log2 n for each count a window can hold, so the entropy of the sliding window costs 256 additions
+    static const QVector<double> listLog = []() {
+        QVector<double> listValues(N_RANDOM_WINDOW + 1, 0.0);
+
+        for (qint32 i = 1; i <= N_RANDOM_WINDOW; i++) {
+            listValues[i] = i * std::log2((double)i);
+        }
+
+        return listValues;
+    }();
+
+    const double dEntropyMin = 8.0 - 255.0 / (2.0 * N_RANDOM_WINDOW * std::log(2.0)) - D_RANDOM_ENTROPY_MARGIN;
+    qint32 nCounts[256] = {};
+    qint64 nStart = -1;
+    qint64 nLast = -1;
+
+    for (qint64 i = 0; i < N_RANDOM_WINDOW; i++) {
+        nCounts[p[i]]++;
+    }
+
+    for (qint64 k = 0; k * N_RANDOM_STEP + N_RANDOM_WINDOW <= nSize; k++) {
+        const qint64 nOffset = k * N_RANDOM_STEP;
+
+        if (k > 0) {
+            for (qint64 i = nOffset - N_RANDOM_STEP; i < nOffset; i++) {
+                nCounts[p[i]]--;
+                nCounts[p[i + N_RANDOM_WINDOW]]++;
+            }
+        }
+
+        double dSum = 0;
+
+        for (qint32 nCount : nCounts) {
+            dSum += listLog.at(nCount);
+        }
+
+        const double dEntropy = std::log2((double)N_RANDOM_WINDOW) - dSum / N_RANDOM_WINDOW;
+        const bool bRandom = (dEntropy >= dEntropyMin) && (listCovered.at(nOffset + N_RANDOM_WINDOW) - listCovered.at(nOffset) < N_RANDOM_WINDOW / 2) &&
+                             HelperEvidence::looksEncrypted(p + nOffset, N_RANDOM_WINDOW);
+
+        if (!bRandom) {
             continue;
         }
 
-        nResult += (_bytesEntropy((const quint8 *)baData.constData() + n, N_CODE_SMALL_PIECE) >= D_CODE_PIECE_RANDOM) ? 1 : 0;
+        if ((nStart != -1) && (k <= nLast + 2)) {
+            nLast = k;
+            continue;
+        }
+
+        if (nStart != -1) {
+            listResult.append(qMakePair(nStart * N_RANDOM_STEP, (nLast - nStart) * N_RANDOM_STEP + N_RANDOM_WINDOW));
+        }
+
+        nStart = k;
+        nLast = k;
+    }
+
+    if (nStart != -1) {
+        listResult.append(qMakePair(nStart * N_RANDOM_STEP, (nLast - nStart) * N_RANDOM_STEP + N_RANDOM_WINDOW));
+    }
+
+    return listResult;
+}
+
+static qint64 _largestBlob(const QList<QPair<qint64, qint64>> &listBlobs, qint64 *pnOffset = nullptr)
+{
+    qint64 nResult = 0;
+
+    for (const QPair<qint64, qint64> &blob : listBlobs) {
+        if (blob.second > nResult) {
+            nResult = blob.second;
+
+            if (pnOffset) {
+                *pnOffset = blob.first;
+            }
+        }
+    }
+
+    return nResult;
+}
+
+static qint64 _blobsTotal(const QList<QPair<qint64, qint64>> &listBlobs)
+{
+    qint64 nResult = 0;
+
+    for (const QPair<qint64, qint64> &blob : listBlobs) {
+        nResult += blob.second;
     }
 
     return nResult;
@@ -580,6 +820,178 @@ static void _findCodeKey(const QByteArray &baCode, qint64 nRVA, const QList<Help
                 pResult->nKeyTargets = mapTargets.count();
             }
         }
+    }
+
+    // A repeating key of 2..16 bytes: zero is the most common byte of machine code, so in every column (position modulo the
+    // key length) the most common byte is that key byte. The same call test decides, so a wrong guess finds nothing
+    qint64 nPieceBytes = 0;
+
+    for (qint64 nStart : listPieces) {
+        nPieceBytes += qMin(nStart + N_CODE_SMALL_PIECE, nCount) - nStart;
+    }
+
+    if (pResult->nKey || (nPieceBytes < N_CODE_LONG_KEY_MIN_BYTES)) {
+        return;
+    }
+
+    struct KEYSCORE {
+        qint32 nCalls;     // decoded E8 bytes
+        qint32 nGood;      // ... whose distance leads into the program's own code
+        qint32 nTargets;   // different places
+        qint32 nRepeated;  // calls to places called more than once (or by the plain code)
+    };
+
+    auto score = [&](const QByteArray &baKey) {
+        KEYSCORE result = {};
+        const quint8 *pKey = (const quint8 *)baKey.constData();
+        const qint64 nLength = baKey.size();
+        auto decoded = [&](qint64 n) { return (quint8)(p[n] ^ pKey[n % nLength]); };
+        QHash<qint64, qint32> mapTargets;
+
+        for (qint64 nStart : listPieces) {
+            for (qint64 n = nStart; n < qMin(nStart + N_CODE_SMALL_PIECE, nCount); n++) {
+                if (decoded(n) != 0xE8) {
+                    continue;
+                }
+
+                result.nCalls++;
+                quint32 nDistance = 0;
+
+                for (qint32 i = 0; i < 4; i++) {
+                    nDistance |= (quint32)decoded(n + 1 + i) << (8 * i);
+                }
+
+                const qint64 nTarget = nRVA + n + 5 + (qint32)nDistance;
+                const bool bFiller = ((nDistance >> 8) == (nDistance & 0xFFFFFF));  // four equal bytes
+
+                if (!bFiller && isOwnCode(nTarget)) {
+                    mapTargets[nTarget]++;
+                }
+            }
+        }
+
+        for (auto it = mapTargets.constBegin(); it != mapTargets.constEnd(); ++it) {
+            result.nGood += it.value();
+            result.nRepeated += ((it.value() >= 2) || stPlainTargets.contains(it.key())) ? it.value() : 0;
+        }
+
+        result.nTargets = mapTargets.count();
+
+        return result;
+    };
+
+    // the shortest key that repeats to this one
+    auto shortest = [](const QByteArray &baKey) {
+        for (qint32 nPeriod = 1; nPeriod < baKey.size(); nPeriod++) {
+            bool bRepeats = (baKey.size() % nPeriod == 0);
+
+            for (qint32 c = nPeriod; (c < baKey.size()) && bRepeats; c++) {
+                bRepeats = (baKey.at(c) == baKey.at(c % nPeriod));
+            }
+
+            if (bRepeats) {
+                return baKey.left(nPeriod);
+            }
+        }
+
+        return baKey;
+    };
+
+    for (qint32 nLength = 2; nLength <= N_CODE_LONG_KEY_MAX; nLength++) {
+        QVector<qint32> listCounts(nLength * 256, 0);
+
+        for (qint64 nStart : listPieces) {
+            for (qint64 n = nStart; n < qMin(nStart + N_CODE_SMALL_PIECE, nCount); n++) {
+                listCounts[(qint32)(n % nLength) * 256 + p[n]]++;
+            }
+        }
+
+        // per column the most common bytes, most common first: the first guess for the key byte and its alternatives
+        QVector<quint8> listCandidates(nLength * N_CODE_LONG_KEY_CANDIDATES);
+        QByteArray baKey(nLength, 0);
+
+        for (qint32 c = 0; c < nLength; c++) {
+            QVector<qint32> listOrder(256);
+            std::iota(listOrder.begin(), listOrder.end(), 0);
+            const qint32 *pColumn = listCounts.constData() + c * 256;
+            std::partial_sort(listOrder.begin(), listOrder.begin() + N_CODE_LONG_KEY_CANDIDATES, listOrder.end(),
+                              [pColumn](qint32 a, qint32 b) { return pColumn[a] > pColumn[b]; });
+
+            for (qint32 k = 0; k < N_CODE_LONG_KEY_CANDIDATES; k++) {
+                listCandidates[c * N_CODE_LONG_KEY_CANDIDATES + k] = (quint8)listOrder.at(k);
+            }
+
+            baKey[c] = (char)listOrder.at(0);
+        }
+
+        // the most common byte of plain code is 00 in most programs, but 48 (x64 prefix), 0F, 8B or FF in others, often
+        // in every position at once: start from the guess that decodes calls best. A key that repeats a shorter one was
+        // tried with that length already (and one byte above)
+        const QByteArray baTop = baKey;
+        KEYSCORE best = {};
+        bool bStart = false;
+
+        for (quint8 nPlain : {0x00, 0x48, 0x0F, 0x8B, 0xFF}) {
+            QByteArray baTry = baTop;
+
+            for (qint32 c = 0; c < nLength; c++) {
+                baTry[c] = (char)((quint8)baTop.at(c) ^ nPlain);
+            }
+
+            if (shortest(baTry).size() < nLength) {
+                continue;
+            }
+
+            const KEYSCORE trial = score(baTry);
+
+            if (!bStart || (trial.nRepeated > best.nRepeated)) {
+                baKey = baTry;
+                best = trial;
+                bStart = true;
+            }
+        }
+
+        if (!bStart) {
+            continue;
+        }
+
+        // in x64 code 48, FF or 8B can be more common than 00 at a position: when some calls already decode, try the
+        // alternatives one key byte at a time and keep what gives more calls to places called again (wrong bytes give
+        // calls to random places, which are seldom called twice)
+        if (best.nTargets >= N_CODE_LONG_KEY_SIGNAL) {
+            for (qint32 nRound = 0; nRound < N_CODE_LONG_KEY_ROUNDS; nRound++) {
+                for (qint32 c = 0; c < nLength; c++) {
+                    for (qint32 k = 0; k < N_CODE_LONG_KEY_CANDIDATES; k++) {
+                        for (quint8 nPlain : {0x00, 0x48, 0x0F, 0x8B, 0xFF}) {
+                            const char cCandidate = (char)(listCandidates.at(c * N_CODE_LONG_KEY_CANDIDATES + k) ^ nPlain);
+
+                            if (cCandidate == baKey.at(c)) {
+                                continue;
+                            }
+
+                            QByteArray baTry = baKey;
+                            baTry[c] = cCandidate;
+                            const KEYSCORE trial = score(baTry);
+
+                            if (trial.nRepeated > best.nRepeated) {
+                                baKey = baTry;
+                                best = trial;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if ((best.nGood >= N_CODE_KEY_MIN_TARGETS) && (best.nGood >= D_CODE_KEY_SHARE * best.nCalls) && (best.nTargets >= N_CODE_KEY_MIN_TARGETS) &&
+            (best.nRepeated >= D_CODE_KEY_REPEATED * best.nGood) && (best.nTargets > pResult->nKeyTargets)) {
+            pResult->baLongKey = shortest(baKey);
+            pResult->nKeyTargets = best.nTargets;
+        }
+    }
+
+    if (pResult->baLongKey.size() == 1) {
+        pResult->baLongKey.clear();  // one byte after all: the one-byte search above is the authority for those
     }
 }
 
@@ -952,6 +1364,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                                             "ExitProcess",    "GetModuleHandleA",       "GetModuleHandleW"};
 
     QSet<QString> setFunctions;
+    QHash<quint32, QString> mapAntiDebugSlots;  // import slot (RVA) -> anti-debug function, to see whether the code still calls it
     qint32 nOtherFunctions = 0;
     {
         QList<XPE::IMPORT_HEADER> listImports = pe.getImports(&memoryMap, nullptr);
@@ -969,6 +1382,10 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
 
                 if (!sFunction.isEmpty()) {
                     setFunctions.insert(sFunction);
+                }
+
+                if (_antiDebugFunctions().contains(sFunction)) {
+                    mapAntiDebugSlots.insert((quint32)importHeader.listPositions.at(j).nThunkRVA, sFunction);
                 }
 
                 if (sFunction.isEmpty() || !setLoader.contains(sFunction)) {
@@ -1117,16 +1534,35 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
     const bool bTestCode = !result.bIsNET && !bHybrid && ((nMachine == 0x014C) || (nMachine == 0x8664));
 
     result.bHybrid = bHybrid;
-    QList<qint32> listLooseRandom;  // .NET, per section: random-looking 4 KB pieces that are no picture or archive; -1 = not measured
+    // per section: random-looking stretches that are no picture or archive (offsets inside the section). .NET: every section
+    // (resources live in .text); native: data sections, not the resources (installers keep their compressed payload there)
+    // and not Qt's compressed MIME table
+    QList<QList<QPair<qint64, qint64>>> listRandomBlobs;
 
     for (const SECTION &section : listReal) {
-        listLooseRandom.append((result.bIsNET && (section.nRawSize >= 2 * N_CODE_SMALL_PIECE))
-                                   ? _countLooseRandomPieces(pe.read_array(section.nRawOffset, qMin<qint64>(section.nRawSize, 4 * 1024 * 1024)))
-                                   : -1);
+        const bool bScan = result.bIsNET ? (section.nRawSize >= N_NET_RANDOM_BLOB)
+                                         : (!section.bExecute && (section.nRawSize >= N_NATIVE_RANDOM_BLOB) && (section.sName != ".rsrc") && (section.sName != ".qtmimed"));
+
+        listRandomBlobs.append(bScan ? _randomBlobs(pe.read_array(section.nRawOffset, qMin<qint64>(section.nRawSize, N_RANDOM_SCAN_MAX)))
+                                     : QList<QPair<qint64, qint64>>());
     }
+
+    // .NET resources tested one by one: also the small ones (a key, a configuration) that no stretch of 4 KB shows
+    const QList<HelperNetInfo::RESOURCE> listEncryptedResources =
+        (result.bIsNET && (result.nFileSize <= N_NET_MAX_DEEP_SCAN)) ? HelperNetInfo::encryptedResources(&file) : QList<HelperNetInfo::RESOURCE>();
 
     for (const SECTION &section : listReal) {
         listCodeTests.append((bTestCode && section.bExecute && (section.nRawSize >= N_ENTROPY_MIN_SIZE)) ? _testCode(&pe, section, listReal) : CODETEST());
+    }
+
+    // anti-debug functions the code still calls (judged below, only when all the code is readable)
+    const bool bSlotsChecked = bTestCode && !mapAntiDebugSlots.isEmpty();
+    QSet<QString> setAntiDebugCalled;
+
+    if (bSlotsChecked) {
+        for (quint32 nSlot : _readSlots(&pe, listReal, mapAntiDebugSlots, result.bIs64, result.nImageBase)) {
+            setAntiDebugCalled.insert(mapAntiDebugSlots.value(nSlot));
+        }
     }
 
     file.close();
@@ -1185,6 +1621,17 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                 _addIndicator(&result, "code_one_byte_key", CATEGORY_PACKING, SEVERITY_HIGH, 50, "Code is encrypted with one byte",
                               QString("%1: decoded with %2 0x%3, its call instructions lead to %4 places in the program's own code")
                                   .arg(_sectionLabel(section), test.bKeyIsAdd ? QString("sub") : QString("xor"), QString::number(test.nKey, 16).toUpper().rightJustified(2, QChar('0')))
+                                  .arg(test.nKeyTargets),
+                              LOCATION_HEX, section.nRawOffset, section.nRawSize);
+                continue;
+            }
+
+            if (!test.baLongKey.isEmpty()) {
+                bKeyFound = true;
+                _addIndicator(&result, "code_long_key", CATEGORY_PACKING, SEVERITY_HIGH, 50, QString("Code is encrypted with a %1-byte key").arg(test.baLongKey.size()),
+                              QString("%1: decoded with xor %2 (repeating, from the start of the section), its call instructions lead to %3 places in the "
+                                      "program's own code")
+                                  .arg(_sectionLabel(section), QString(test.baLongKey.toHex(' ').toUpper()))
                                   .arg(test.nKeyTargets),
                               LOCATION_HEX, section.nRawOffset, section.nRawSize);
                 continue;
@@ -1278,7 +1725,8 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                 _addIndicator(&result, "high_entropy_section", CATEGORY_PACKING, SEVERITY_MEDIUM, 8, QString("High entropy resources (%1)").arg(_sectionLabel(section)),
                               sDetails + ", resources are compressed or encrypted", LOCATION_HEX, section.nRawOffset, section.nRawSize);
             }
-        } else if (result.bIsNET && (section.dEntropy >= D_ENTROPY_HIGH) && (listLooseRandom.at(i) >= 0) && (listLooseRandom.at(i) < N_NET_LOOSE_RANDOM)) {
+        } else if (result.bIsNET && (section.dEntropy >= D_ENTROPY_HIGH) && (section.nRawSize >= N_NET_RANDOM_BLOB) &&
+                   (_largestBlob(listRandomBlobs.at(i)) < N_NET_RANDOM_BLOB)) {
             result.listDenseNotRandom.append(section.sName);
             _addIndicator(&result, "high_entropy_section", CATEGORY_PACKING, SEVERITY_LOW, 3, QString("Dense data: %1").arg(_sectionLabel(section)),
                           sDetails + ", pictures, archives or tables: nothing in it looks encrypted", LOCATION_HEX, section.nRawOffset, section.nRawSize);
@@ -1300,6 +1748,35 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                 _addIndicator(&result, "high_entropy_section", CATEGORY_PACKING, result.bCodeReadable ? SEVERITY_LOW : SEVERITY_MEDIUM, result.bCodeReadable ? 3 : 10,
                               QString("Elevated entropy: %1").arg(_sectionLabel(section)), sDetails, LOCATION_HEX, section.nRawOffset, section.nRawSize);
             }
+        }
+    }
+
+    // ---- OBFUSCATION: a long random-looking stretch in the data of a native program (a payload it decrypts itself)
+    if (!result.bIsNET) {
+        QStringList listData;
+        qint64 nDataOffset = -1;
+        qint64 nDataSize = 0;
+
+        for (qint32 i = 0; i < nNumberOfSections; i++) {
+            qint64 nBlobOffset = 0;
+            const qint64 nBlob = _largestBlob(listRandomBlobs.at(i), &nBlobOffset);
+
+            if (nBlob >= N_NATIVE_RANDOM_BLOB) {
+                const SECTION &section = listReal.at(i);
+                listData.append(QString("%1: %2 KB at %3").arg(_sectionLabel(section)).arg(nBlob / 1024).arg(_hex(section.nRawOffset + nBlobOffset)));
+
+                if (nBlob > nDataSize) {
+                    nDataOffset = section.nRawOffset + nBlobOffset;
+                    nDataSize = nBlob;
+                }
+            }
+        }
+
+        if (!listData.isEmpty()) {
+            _addIndicator(&result, "encrypted_data", CATEGORY_OBFUSCATION, SEVERITY_MEDIUM, 10, "Encrypted or compressed data",
+                          QString("Random-looking data that is no picture, archive or table: %1. A payload the program decrypts or unpacks itself")
+                              .arg(listData.join(", ")),
+                          LOCATION_HEX, nDataOffset, nDataSize);
         }
     }
 
@@ -1664,12 +2141,13 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         for (qint32 i = 0; i < nNumberOfSections; i++) {
             const SECTION &section = listReal.at(i);
 
-            const bool bLoose = (listLooseRandom.at(i) >= N_NET_LOOSE_RANDOM);
+            const bool bLoose = (_largestBlob(listRandomBlobs.at(i)) >= N_NET_RANDOM_BLOB);
 
             if (((section.dEntropy >= D_ENTROPY_HIGH) && (section.nRawSize >= N_ENTROPY_MIN_SIZE) && !result.listDenseNotRandom.contains(section.sName)) || bLoose) {
                 listHigh.append(QString("%1 (%2, entropy %3%4)")
                                     .arg(_sectionLabel(section), _rawRangeToString(section), _entropyToString(section.dEntropy),
-                                         bLoose ? QString(", %1 KB random-looking that is no picture or archive").arg(listLooseRandom.at(i) * 4) : QString()));
+                                         bLoose ? QString(", %1 KB random-looking that is no picture or archive").arg(_blobsTotal(listRandomBlobs.at(i)) / 1024)
+                                                : QString()));
 
                 if (nFirstHighOffset == -1) {
                     nFirstHighOffset = section.nRawOffset;
@@ -1683,13 +2161,47 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                           QString("High entropy in a .NET image: %1 (encrypted resources or embedded payload)").arg(listHigh.join(", ")), LOCATION_HEX, nFirstHighOffset,
                           nFirstHighSize);
         }
+
+        if (!listEncryptedResources.isEmpty()) {
+            QStringList listNames;
+
+            for (const HelperNetInfo::RESOURCE &resource : listEncryptedResources) {
+                listNames.append(QString("%1 (%2 bytes)").arg(resource.sName).arg(resource.nSize));
+            }
+
+            _addIndicator(&result, "net_encrypted_resources", CATEGORY_OBFUSCATION, SEVERITY_MEDIUM, 12, "Encrypted .NET resources",
+                          QString("Resources whose bytes look random and are no known format: %1%2. The program decrypts them itself (a payload, a key or settings)")
+                              .arg(QStringList(listNames.mid(0, 8)).join(", "), (listNames.count() > 8) ? QString(", ...") : QString()),
+                          LOCATION_HEX, listEncryptedResources.first().nOffset, listEncryptedResources.first().nSize);
+        }
     }
 
     // ---- ANTIANALYSIS: imports
     {
-        QStringList listStrong = _presentFunctions(setFunctions, {"CheckRemoteDebuggerPresent", "NtQueryInformationProcess", "ZwQueryInformationProcess",
-                                                                  "NtSetInformationThread", "ZwSetInformationThread"});
-        QStringList listWeak = _presentFunctions(setFunctions, {"IsDebuggerPresent", "OutputDebugStringA", "OutputDebugStringW"});
+        QStringList listStrong = _presentFunctions(setFunctions, _antiDebugStrong());
+        QStringList listWeak = _presentFunctions(setFunctions, _antiDebugWeak());
+
+        // imported but no instruction reads its import slot: nothing calls it (after a clean-up, or a leftover import).
+        // Only when all the code is readable: in packed code the calls cannot be seen
+        if (bSlotsChecked && result.bCodeReadable) {
+            QStringList listUnused;
+
+            for (const QString &sFunction : listStrong + listWeak) {
+                if (!setAntiDebugCalled.contains(sFunction)) {
+                    listUnused.append(sFunction);
+                }
+            }
+
+            if (!listUnused.isEmpty()) {
+                for (const QString &sFunction : listUnused) {
+                    listStrong.removeAll(sFunction);
+                    listWeak.removeAll(sFunction);
+                }
+
+                _addIndicator(&result, "antidebug_unused", CATEGORY_INFO, SEVERITY_INFO, 0, "Anti-debug imports not called",
+                              QString("Imports %1, but no instruction of the code calls %2").arg(listUnused.join(", "), (listUnused.count() == 1) ? "it" : "them"));
+            }
+        }
 
         // the Nt functions have many ordinary uses (a third of the Windows files with them check nothing)
         const bool bClear = listStrong.contains("CheckRemoteDebuggerPresent");
@@ -1870,7 +2382,8 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
     result.wrapper = HelperWrapper::probe(sFileName);
 
     if (result.wrapper.isValid()) {
-        if (result.wrapper.format == HelperWrapper::FORMAT_PYINSTALLER) {
+        if (result.wrapper.format != HelperWrapper::FORMAT_ELECTRON) {
+            // the compressed archive in the file is the wrapper's or the installer's, not packed code
             static const QSet<QString> stExplained = {"overlay_high_entropy", "high_file_entropy"};
 
             for (INDICATOR &indicator : result.listIndicators) {
@@ -1878,20 +2391,32 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                     indicator.category = CATEGORY_INFO;
                     indicator.severity = SEVERITY_INFO;
                     indicator.nWeight = 0;
-                    indicator.sDetails += QString(" (PyInstaller's archive)");
+                    indicator.sDetails += QString(" (%1's archive)").arg(result.wrapper.sName);
                 }
             }
         }
 
-        _addIndicator(&result, "script_wrapper", CATEGORY_INFO, SEVERITY_INFO, 0, QString("%1 program").arg(result.wrapper.sName),
-                      (result.wrapper.format == HelperWrapper::FORMAT_ELECTRON)
-                          ? QString("The program is %1 code in resources\\app.asar next to this file; the EXE only starts it").arg(result.wrapper.sLanguage)
-                          : QString("The program is %1 code in an archive at the end of the file; the EXE only starts it").arg(result.wrapper.sLanguage));
+        if (result.wrapper.bInstaller) {
+            _addIndicator(&result, "installer", CATEGORY_INFO, SEVERITY_INFO, 0, QString("%1 installer").arg(result.wrapper.sName),
+                          result.wrapper.bUninstaller ? QString("The uninstaller an NSIS installer wrote: its uninstall script and a few helper files at most")
+                                                      : QString("The files it installs are compressed in this EXE; its own code is the installer's, the same in "
+                                                                "every %1 setup")
+                                                            .arg(result.wrapper.sName));
+        } else {
+            _addIndicator(&result, "script_wrapper", CATEGORY_INFO, SEVERITY_INFO, 0, QString("%1 program").arg(result.wrapper.sName),
+                          (result.wrapper.format == HelperWrapper::FORMAT_ELECTRON)
+                              ? QString("The program is %1 code in resources\\app.asar next to this file; the EXE only starts it").arg(result.wrapper.sLanguage)
+                          : (result.wrapper.format == HelperWrapper::FORMAT_AUTOIT)
+                              ? QString("The program is an AutoIt script stored in the file; the EXE is AutoIt's interpreter, which runs it")
+                              : QString("The program is %1 code in an archive at the end of the file; the EXE only starts it").arg(result.wrapper.sLanguage));
+        }
     }
 
-    // ---- programs hidden in resources, section data or the overlay (a .NET bundle or a PyInstaller archive holds the
-    // program's own files: they have their own extraction)
-    if (!result.bIsNET && (result.wrapper.format != HelperWrapper::FORMAT_PYINSTALLER) && (result.nFileSize <= N_NET_MAX_DEEP_SCAN) &&
+    // ---- programs hidden in resources, section data or the overlay (a .NET bundle, a PyInstaller or AutoIt program and
+    // an installer hold their own files: they have their own extraction)
+    const bool bOwnArchive = result.wrapper.isValid() && (result.wrapper.format != HelperWrapper::FORMAT_ELECTRON);
+
+    if (!result.bIsNET && !bOwnArchive && (result.nFileSize <= N_NET_MAX_DEEP_SCAN) &&
         !((result.nOverlayOffset != -1) && HelperNetClean::probe(sFileName).bBundle)) {
         result.listPayloads = HelperPayload::find(sFileName).listPayloads;
         QStringList listPlain;

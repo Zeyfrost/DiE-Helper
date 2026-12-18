@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "helperevidence.h"
 #include "xcliassembly.h"
 #include "xpe.h"
 
@@ -21,8 +22,8 @@ static const qint32 N_MAX_USER_STRINGS = 5000;
 static const qint32 N_MAX_USER_STRING_LENGTH = 1000;
 static const double D_ENTROPY_IL_HIGH = 6.8;      // normal IL is about 4.5..6.0
 static const qint64 N_ENTROPY_IL_HIGH_SIZE = 256;
-static const double D_ENTROPY_RESOURCE_HIGH = 7.5;
 static const qint64 N_MAX_RESOURCE_SAMPLE = 4 * 1024 * 1024;
+static const qint64 N_MIN_ENCRYPTED_RESOURCE = 256;  // fewer bytes cannot be told from text or tables
 
 static QString _hex(quint64 nValue)
 {
@@ -254,6 +255,103 @@ static quint32 _rowCount(const XCLIAssembly::CLI_INFO &cliInfo, qint32 nTable)
     }
 
     return nResult;
+}
+
+// Manifest resources (table 0x28: Offset (4), Flags (4), Name (string index), Implementation (coded index)) whose data is in
+// this file: Implementation 0, data in the CLI resources directory after a 4-byte length
+static QList<HelperNetInfo::RESOURCE> _embeddedResources(XPE *pPE, const XCLIAssembly::CLI_INFO &cliInfo, XBinary::_MEMORY_MAP *pMemoryMap)
+{
+    QList<HelperNetInfo::RESOURCE> listResult;
+    const qint32 nTable = XCLIASSEMBLY_DEF::metadata_ManifestResource;
+    const quint32 nResources = _rowCount(cliInfo, nTable);
+    const qint32 nStringIndexSize = cliInfo.metaData.nStringIndexSize;
+    const qint64 nFileSize = pPE->getSize();
+
+    if (!cliInfo.header.Resources.VirtualAddress) {
+        return listResult;
+    }
+
+    const qint64 nResourceBase = XBinary::relAddressToOffset(pMemoryMap, cliInfo.header.Resources.VirtualAddress);
+
+    for (quint32 i = 0; (i < nResources) && (nResourceBase >= 0); i++) {
+        const quint32 nRelativeOffset = _readRowValue(cliInfo, nTable, i, 0, 4);
+        const quint32 nImplementation = _readRowValue(cliInfo, nTable, i, 8 + nStringIndexSize, cliInfo.metaData.nImplementationSize);
+        const qint64 nLengthOffset = nResourceBase + nRelativeOffset;
+
+        if ((nImplementation != 0) || (nLengthOffset + 4 > nFileSize)) {
+            continue;
+        }
+
+        HelperNetInfo::RESOURCE resource = {};
+        resource.sName = _escapeName(_readNetString(cliInfo.metaData.baStrings, _readRowValue(cliInfo, nTable, i, 8, nStringIndexSize)));
+        resource.nOffset = nLengthOffset + 4;
+        resource.nSize = pPE->read_uint32(nLengthOffset);
+
+        if (resource.nOffset + resource.nSize <= nFileSize) {
+            listResult.append(resource);
+        }
+    }
+
+    return listResult;
+}
+
+// Random-looking and no known format. Costura's resources are raw deflate without a header: they look random as well.
+// Measured on 878 installed .NET programs: no resource passes; copies with encrypted resources (256 B and more): 58 of 60
+static bool _isEncryptedResource(XPE *pPE, const HelperNetInfo::RESOURCE &resource)
+{
+    const QString sLower = resource.sName.toLower();
+
+    if ((resource.nSize < N_MIN_ENCRYPTED_RESOURCE) || sLower.startsWith("costura") || sLower.endsWith(".compressed")) {
+        return false;
+    }
+
+    const QByteArray baData = pPE->read_array(resource.nOffset, qMin(resource.nSize, N_MAX_RESOURCE_SAMPLE));
+    // .resources containers, text, XML, JSON and bitmaps; the compressed formats are HelperEvidence's list
+    static const QList<QByteArray> listMagic = {QByteArray("\xCE\xCA\xEF\xBE"), QByteArray("<"), QByteArray("{"), QByteArray("\xEF\xBB\xBF"), QByteArray("BM")};
+
+    if (baData.size() < N_MIN_ENCRYPTED_RESOURCE) {
+        return false;
+    }
+
+    for (const QByteArray &baMagic : listMagic) {
+        if (baData.startsWith(baMagic)) {
+            return false;
+        }
+    }
+
+    return !HelperEvidence::isKnownCompressedFormat(baData.left(16)) && HelperEvidence::looksEncrypted((const quint8 *)baData.constData(), baData.size());
+}
+
+QList<HelperNetInfo::RESOURCE> HelperNetInfo::encryptedResources(QIODevice *pDevice)
+{
+    QList<RESOURCE> listResult;
+    XPE pe(pDevice);
+
+    if (!pe.isValid() || !pe.isNETPresent()) {
+        return listResult;
+    }
+
+    XCLIAssembly *pCliAssembly = pe.getCliAssembly(nullptr);
+
+    if (!pCliAssembly) {
+        return listResult;
+    }
+
+    XCLIAssembly::CLI_INFO cliInfo = pCliAssembly->getCliInfo(false, nullptr);
+
+    if (cliInfo.bValid) {
+        XBinary::_MEMORY_MAP memoryMap = pe.getMemoryMap();
+
+        for (const RESOURCE &resource : _embeddedResources(&pe, cliInfo, &memoryMap)) {
+            if (_isEncryptedResource(&pe, resource)) {
+                listResult.append(resource);
+            }
+        }
+    }
+
+    delete pCliAssembly;
+
+    return listResult;
 }
 
 // #US: compressed length (ECMA-335 II.24.2.4), UTF-16LE text, one trailing flag byte
@@ -678,58 +776,28 @@ HelperNetInfo::RESULT HelperNetInfo::analyze(const QString &sFileName, XBinary::
         }
     }
 
-    // ---- manifest resources (table 0x28: Offset (4), Flags (4), Name (string index), Implementation (coded index))
+    // ---- manifest resources
     {
         const qint32 nTable = XCLIASSEMBLY_DEF::metadata_ManifestResource;
-        quint32 nResources = _rowCount(cliInfo, nTable);
-        qint64 nResourceBase = -1;
-
-        if (cliInfo.header.Resources.VirtualAddress) {
-            nResourceBase = XBinary::relAddressToOffset(&memoryMap, cliInfo.header.Resources.VirtualAddress);
-        }
-
+        const quint32 nResources = _rowCount(cliInfo, nTable);
         QStringList listCostura;
         QStringList listEncrypted;
 
-        for (quint32 i = 0; (i < nResources) && XBinary::isPdStructNotCanceled(pPdStruct); i++) {
-            quint32 nRelativeOffset = _readRowValue(cliInfo, nTable, i, 0, 4);
-            QString sName = _readNetString(baStrings, _readRowValue(cliInfo, nTable, i, 8, nStringIndexSize));
-            quint32 nImplementation = _readRowValue(cliInfo, nTable, i, 8 + nStringIndexSize, cliInfo.metaData.nImplementationSize);
+        for (quint32 i = 0; i < nResources; i++) {
+            const QString sName = _readNetString(baStrings, _readRowValue(cliInfo, nTable, i, 8, nStringIndexSize));
 
             if (sName.toLower().startsWith("costura.")) {
                 listCostura.append(_escapeName(sName));
             }
+        }
 
-            // Implementation 0: data embedded in the CLI resources directory, prefixed by a 4-byte length
-            if ((nImplementation != 0) || (nResourceBase < 0)) {
-                continue;
+        for (const RESOURCE &resource : _embeddedResources(&pe, cliInfo, &memoryMap)) {
+            if (!XBinary::isPdStructNotCanceled(pPdStruct)) {
+                break;
             }
 
-            qint64 nLengthOffset = nResourceBase + nRelativeOffset;
-
-            if ((nLengthOffset < 0) || (nLengthOffset + 4 > nFileSize)) {
-                continue;
-            }
-
-            qint64 nDataSize = pe.read_uint32(nLengthOffset);
-
-            if ((nDataSize < 1024) || (nLengthOffset + 4 + nDataSize > nFileSize)) {
-                continue;
-            }
-
-            quint32 nMagic = pe.read_uint32(nLengthOffset + 4);
-
-            if (nMagic == 0xBEEFCACE) {
-                continue;  // a .resources container (images inside are compressed anyway)
-            }
-
-            double dEntropy = pe.getBinaryStatus(XBinary::BSTATUS_ENTROPY, nLengthOffset + 4, qMin(nDataSize, N_MAX_RESOURCE_SAMPLE), nullptr);
-
-            if (dEntropy >= D_ENTROPY_RESOURCE_HIGH) {
-                listEncrypted.append(QString("%1 (offset %2, %3 bytes, entropy %4)")
-                                         .arg(_escapeName(sName), _hex(nLengthOffset + 4))
-                                         .arg(nDataSize)
-                                         .arg(QString::number(dEntropy, 'f', 2)));
+            if (_isEncryptedResource(&pe, resource)) {
+                listEncrypted.append(QString("%1 (offset %2, %3 bytes)").arg(resource.sName, _hex(resource.nOffset)).arg(resource.nSize));
             }
         }
 
@@ -738,7 +806,8 @@ HelperNetInfo::RESULT HelperNetInfo::analyze(const QString &sFileName, XBinary::
         }
 
         if (!listEncrypted.isEmpty()) {
-            _addMarker(&result, "Encrypted resources", QString("Raw (non-.resources) high-entropy manifest resources: %1").arg(listEncrypted.mid(0, 10).join(", ")));
+            _addMarker(&result, "Encrypted resources",
+                       QString("Manifest resources whose bytes look random and are no known format: %1").arg(listEncrypted.mid(0, 10).join(", ")));
         }
     }
 

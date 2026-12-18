@@ -46,6 +46,8 @@ set(HELPER_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/helperpayload.h
     ${CMAKE_CURRENT_LIST_DIR}/helperwrapper.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperwrapper.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperautoit.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperautoit.h
     ${CMAKE_CURRENT_LIST_DIR}/helperheadless.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperheadless.h
     ${CMAKE_CURRENT_LIST_DIR}/helperhiddenimports.cpp

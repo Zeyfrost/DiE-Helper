@@ -43,7 +43,8 @@ QString HelperFiles::inertName(const QString &sPath)
 {
     static const QSet<QString> stPrograms = {"exe", "com", "scr", "pif", "cpl",  "msi",  "msp", "msix", "appx", "lnk",
                                              "url", "jar", "chm", "gadget", "application", "appref-ms", "pyc", "pyo", "pyz", "pyzw"};
-    static const QSet<QString> stScripts = {"bat", "cmd", "ps1", "psm1", "ps1xml", "vbs", "vbe", "js", "jse", "wsf", "wsh", "wsc", "hta", "sct", "reg", "inf", "py", "pyw"};
+    static const QSet<QString> stScripts = {"bat", "cmd", "ps1", "psm1", "ps1xml", "vbs", "vbe", "js", "jse", "wsf", "wsh", "wsc", "hta", "sct", "reg", "inf", "py", "pyw",
+                                            "au3", "a3x", "ahk"};  // AutoIt and AutoHotkey run their scripts on a double-click once installed
     QString sSuffix = QFileInfo(sPath).suffix().toLower();
 
     if (stPrograms.contains(sSuffix)) {
@@ -62,8 +63,9 @@ QString HelperFiles::uniquePath(const QString &sPath, QSet<QString> *pSetUsed)
     QString sResult = sPath;
     QFileInfo fileInfo(sPath);
 
+    // the number goes before all the extensions: "tool_2.exe.bin", not "tool.exe_2.bin"
     for (qint32 i = 2; pSetUsed->contains(sResult.toLower()); i++) {
-        sResult = QDir(fileInfo.path()).filePath(QString("%1_%2%3").arg(fileInfo.completeBaseName()).arg(i).arg(fileInfo.suffix().isEmpty() ? QString() : "." + fileInfo.suffix()));
+        sResult = QDir(fileInfo.path()).filePath(QString("%1_%2%3").arg(fileInfo.baseName()).arg(i).arg(fileInfo.completeSuffix().isEmpty() ? QString() : "." + fileInfo.completeSuffix()));
     }
 
     pSetUsed->insert(sResult.toLower());

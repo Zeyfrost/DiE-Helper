@@ -119,6 +119,12 @@ public:
     // Reads and analyses the file. Safe to call from a worker thread. Never executes anything.
     static RESULT analyze(const QString &sFileName);
 
+    // bytes that look encrypted: as random as random data of that size (entropy, chi-square of the bytes and of the differences
+    // 1, 2 and 4 bytes apart, correlation at the same distances). Compressed data can pass too; tables and text do not
+    static bool looksEncrypted(const quint8 *pData, qint64 nSize);
+    // starts like a picture, sound, archive, compressed stream or program (also after a 4- or 8-byte length)
+    static bool isKnownCompressedFormat(const QByteArray &baStart);
+
     static QString severityToString(SEVERITY severity);
     static QString categoryToString(CATEGORY category);
 };

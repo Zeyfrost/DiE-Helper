@@ -67,6 +67,62 @@
     "notes": "Scripts are saved with .txt added (main.js.txt), because Windows runs .js files on a double-click."
   },
 
+  "AutoIt": {
+    "name": "AutoIt (script program in an EXE)",
+    "category": "wrapper",
+    "aliases": ["AutoIt compiled script"],
+    "what_it_does": "The EXE is AutoIt's interpreter. The program is an AutoIt script, compiled to tokens, encrypted and usually compressed, stored in the resource SCRIPT (older versions: after the image), together with the files it adds with FileInstall.",
+    "oep_pattern": "Nothing to look for in the EXE: the interpreter is the same in every AutoIt program. The program is the script.",
+    "try_first": [
+      "Use 'Extract the program's own files' in the Unpack Assistant: it decrypts the script, turns the tokens back into .au3 text (script.au3.txt) and saves the FileInstall files, without running anything.",
+      "Read the script from the top; the functions it defines follow at the end."
+    ],
+    "tools": ["DiE Helper (extraction)", "a text editor"],
+    "pitfalls": [
+      "Comments and the original formatting are gone: tokens keep only the code, and names written in capitals may be stored in capitals.",
+      "Obfuscators rename variables and functions and hide strings in calls such as BinaryToString or StringReverse; the script still has to be read.",
+      "A UPX-packed AutoIt EXE is unpacked first; its script is unchanged."
+    ],
+    "notes": "The script's token format is the one AutoIt-Ripper (MIT) documents; the Helper reads it statically."
+  },
+
+  "Inno Setup Module": {
+    "name": "Inno Setup (installer)",
+    "category": "installer",
+    "aliases": ["Inno Setup"],
+    "what_it_does": "A setup program. Its own code is Inno Setup's; the files it installs are compressed after the image (zlib, bzip2, LZMA or LZMA2), with a compiled Pascal script for custom steps.",
+    "oep_pattern": "Nothing to unpack: the program of interest is one of the files the setup installs.",
+    "try_first": [
+      "Use 'Extract the program's own files' in the Unpack Assistant: it writes the files as they would be installed ({app} becomes _app_), without installing anything.",
+      "Look at the program in _app_, not at the setup."
+    ],
+    "tools": ["DiE Helper (extraction)", "innoextract (zlib license)"],
+    "pitfalls": [
+      "A setup with a password keeps its files encrypted; without the password they cannot be read.",
+      "The [Code] script is compiled and is not among the extracted files."
+    ],
+    "notes": "DiE's .NET Reactor 2.X-3.X rule matches every Delphi entry point, Inno Setup's included; the Helper treats it as doubtful when the code is readable."
+  },
+
+  "Nullsoft Scriptable Install System": {
+    "name": "NSIS (installer)",
+    "category": "installer",
+    "aliases": ["NSIS"],
+    "what_it_does": "A setup program. Its own code is NSIS's; the install script and the files are compressed after the image (zlib, bzip2 or LZMA, often as one solid block). Uninstallers it writes carry the uninstall script and few or no files.",
+    "oep_pattern": "Nothing to unpack: the program of interest is one of the files the setup installs.",
+    "try_first": [
+      "Use 'Extract the program's own files' in the Unpack Assistant: it writes the files the setup carries, without installing anything.",
+      "Plug-in DLLs (System.dll, nsDialogs.dll...) in _PLUGINSDIR belong to NSIS, not to the program."
+    ],
+    "tools": ["DiE Helper (extraction)", "7-Zip (opens NSIS setups)"],
+    "pitfalls": [
+      "The install script itself is not rebuilt as .nsi text.",
+      "Files with the same name for different folders get a number (USBPcap_2.sys): the setup only keeps the folder in its script.",
+      "DiE's generic heuristic calls the data after the image a strange overlay: it is the setup's own archive."
+    ],
+    "notes": "Droppers often hide in NSIS setups: look at every file, and at what the plug-in calls do."
+  },
+
   "MPRESS": {
     "name": "MPRESS",
     "category": "packer",

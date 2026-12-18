@@ -30,7 +30,19 @@ python -I "%~dp0make_wrapped_samples.py" prepare || exit /b 1
 rc /nologo /fo payload64.res src\payload.rc || exit /b 1
 cl /nologo /O1 /MT src\payload.c payload64.res /Fo:payload64.obj /Fe:payload64.exe || exit /b 1
 python -I "%~dp0make_wrapped_samples.py" finish || exit /b 1
+rem an AutoIt program: our own script in Aut2Exe's container, in the SCRIPT resource and after the image
+python -I "%~dp0make_autoit_sample.py" prepare || exit /b 1
+rc /nologo /fo autoit64.res src\autoit.rc || exit /b 1
+cl /nologo /O1 /MT src\hello.c autoit64.res /Fo:autoit_like64.obj /Fe:autoit_like64.exe || exit /b 1
+python -I "%~dp0make_autoit_sample.py" finish || exit /b 1
 endlocal
+rem Inno Setup installers of our own files (only when ISCC points to Inno Setup's compiler, ISCC.exe)
+if defined ISCC (
+    "%ISCC%" /Q /O. /Finno_hello64 /DComp=lzma2 src\inno_hello.iss || exit /b 1
+    "%ISCC%" /Q /O. /Finno_hello64_zip /DComp=zip src\inno_hello.iss || exit /b 1
+) else (
+    echo ISCC is not set: the Inno Setup samples are left out
+)
 rem .NET sample (Framework csc ships with Windows)
 "%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /out:hello_net.exe src\hello_net.cs || exit /b 1
 del /q *.obj *.lib *.exp *.res 2>nul

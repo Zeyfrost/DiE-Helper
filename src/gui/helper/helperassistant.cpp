@@ -660,7 +660,11 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
 
     bool bPacked = _isPacked(m_original);
     const bool bWrapper = evidence.wrapper.isValid();
-    STEP source = _makeStep(KIND_SOURCE, 0, bWrapper ? tr("The program is %1 code; the EXE is only its starter (%2).").arg(evidence.wrapper.sLanguage, evidence.wrapper.sName) : QString());
+    const QString sSourceWhy = !bWrapper                           ? QString()
+                               : evidence.wrapper.bUninstaller ? tr("An %1: it carries its uninstall script and a few helper files at most.").arg(evidence.wrapper.sName)
+                               : evidence.wrapper.bInstaller   ? tr("A %1 installer: the files it installs are inside it, compressed.").arg(evidence.wrapper.sName)
+                                                             : tr("The program is %1 code; the EXE is only its starter (%2).").arg(evidence.wrapper.sLanguage, evidence.wrapper.sName);
+    STEP source = _makeStep(KIND_SOURCE, 0, sSourceWhy);
 
     if (bWrapper && !bPacked) {
         // the native code is the wrapper's own starter: the same in every such program, nothing to decode or clean there
@@ -671,8 +675,15 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
         }
 
         m_data.listSteps.append(_makeStep(KIND_REPORT, 0, tr("A record of what was done and what is left.")));
-        m_sHeadline = tr("%1 program (%2): the EXE only starts it, so there is nothing to unpack in its own code. The plan extracts the program's files.")
-                          .arg(evidence.wrapper.sLanguage, evidence.wrapper.sName);
+        m_sHeadline = evidence.wrapper.bUninstaller
+                          ? tr("%1: its own code is NSIS's, so there is nothing to unpack in it. The plan extracts the files it carries (nothing is run or removed).")
+                                .arg(evidence.wrapper.sName)
+                      : evidence.wrapper.bInstaller
+                          ? tr("%1 installer: its own code is %1's, so there is nothing to unpack in it. The plan extracts the files it would install (nothing is "
+                               "installed).")
+                                .arg(evidence.wrapper.sName)
+                          : tr("%1 program (%2): the EXE only starts it, so there is nothing to unpack in its own code. The plan extracts the program's files.")
+                                .arg(evidence.wrapper.sLanguage, evidence.wrapper.sName);
         return;
     }
 
@@ -1404,7 +1415,8 @@ void HelperAssistant::_runSource(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
     }
 
     HelperReport::EXTRA extra = {};
-    extra.sTitle = tr("Files of the %1 program (extracted to %2)").arg(wrapper.sLanguage, QDir::toNativeSeparators(sFolder));
+    extra.sTitle = wrapper.bInstaller ? tr("Files the %1 installer carries (extracted to %2)").arg(wrapper.sName, QDir::toNativeSeparators(sFolder))
+                                      : tr("Files of the %1 program (extracted to %2)").arg(wrapper.sLanguage, QDir::toNativeSeparators(sFolder));
     extra.listHeaders = {tr("File"), tr("What"), tr("Size")};
     QStringList listMain;
 
@@ -1425,6 +1437,12 @@ void HelperAssistant::_runSource(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
     if (wrapper.format == HelperWrapper::FORMAT_PYINSTALLER) {
         m_data.listWhatsLeft.append(tr("The Python files are byte code (.pyc), not source text. A Python decompiler turns them back into readable code: remove the added .bin first, "
                                        "and work on a copy."));
+    } else if (wrapper.format == HelperWrapper::FORMAT_INNO) {
+        m_data.listWhatsLeft.append(tr("Inno Setup's own install script ([Code] section) is compiled and is not among the files; the program to look at is one of the "
+                                       "installed files (most often under app)."));
+    } else if (wrapper.format == HelperWrapper::FORMAT_NSIS) {
+        m_data.listWhatsLeft.append(tr("The NSIS install script itself is not rebuilt as text; the program to look at is one of the installed files (most often under "
+                                       "INSTDIR)."));
     }
 
     pStep->status = STEP_DONE;

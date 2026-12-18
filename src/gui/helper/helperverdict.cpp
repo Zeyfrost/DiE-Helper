@@ -78,7 +78,7 @@ static qint32 _heuristicWeight(const QString &sReasons, qint32 nFull)
     static const QRegularExpression regExpMinor(
         "^(Custom DOS|No IAT|Empty IAT|Empty EAT|No EAT|Phantom EAT|Strange exports|No-SEH|Section names repeating|Text section is not first|Only one section|"
         "Anti-debug|High entropy VA without ASLR|ASLR with stripped relocs|Sections like Nullsoft|Sections like a protector|Recurring import names|Embedded PE|Base of code mismatch|SFX|"
-        "Short names|Watermark|Modified build info|Modified managed EP|CLR constructor|Virtualization|Anti-ILDASM|Strange EP position|"
+        "EXE as DLL|Short names|Watermark|Modified build info|Modified managed EP|CLR constructor|Virtualization|Anti-ILDASM|Strange EP position|"
         ".* has wrong (offset|size)|.* zero padding)",
         QRegularExpression::CaseInsensitiveOption);
     const QStringList listReasons = sReasons.split(QString(" + "), Qt::SkipEmptyParts);
@@ -95,9 +95,10 @@ static qint32 _heuristicWeight(const QString &sReasons, qint32 nFull)
     return listReasons.isEmpty() ? nFull : qMin(nResult, nFull);
 }
 
-// DiE rules that also match ordinary files: VMProtect's "DS" only counts bit instructions near the entry point, and the
-// Warbird rule for drivers takes PAGEVRFY (the Driver Verifier's code) for a sign. Doubtful when the code is readable and
-// the protector's own sections are missing
+// DiE rules that also match ordinary files: VMProtect's "DS" only counts bit instructions near the entry point, the
+// Warbird rule for drivers takes PAGEVRFY (the Driver Verifier's code) for a sign, and .NET Reactor "2.X-3.X" is only the
+// entry point every Delphi program starts with (Inno Setup's own setups among them). Doubtful when the code is readable
+// and the protector's own sections (or .NET code) are missing
 static bool _isDoubtful(const XScanEngine::SCANSTRUCT &record, const HelperEvidence::RESULT &evidence)
 {
     if (!evidence.bCodeReadable || record.bIsHeuristic || record.bIsAHeuristic) {
@@ -121,6 +122,10 @@ static bool _isDoubtful(const XScanEngine::SCANSTRUCT &record, const HelperEvide
 
     if (record.sName.contains("Warbird", Qt::CaseInsensitive)) {
         return !bWarbird;
+    }
+
+    if (record.sName.contains(".NET Reactor", Qt::CaseInsensitive)) {
+        return !evidence.bIsNET && (record.sVersion == QString("2.X-3.X"));
     }
 
     return false;
@@ -302,8 +307,10 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     // DiE calls PyInstaller a packer; it is a wrapper around byte code, and no native code is compressed. (A real packer
     // on top of it is still named by its own detection.)
     const bool bPyInstaller = (evidence.wrapper.format == HelperWrapper::FORMAT_PYINSTALLER);
+    // the data after the image is the wrapper's or the installer's archive
+    const bool bArchiveAfterImage = evidence.wrapper.isValid() && (evidence.wrapper.format != HelperWrapper::FORMAT_ELECTRON);
 
-    if (evidence.bOverlayIsSignature && !bPyInstaller) {
+    if (evidence.bOverlayIsSignature && !bArchiveAfterImage) {
         // "Overlay high entropy" / "Strange overlay" is the digital signature
         for (HelperEvidence::INDICATOR &indicator : listDetections) {
             if ((indicator.category == HelperEvidence::CATEGORY_PACKING) && (indicator.severity != HelperEvidence::SEVERITY_HIGH) && _onlyAboutOverlay(indicator.sDetails)) {
@@ -315,9 +322,9 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         }
     }
 
-    if (bPyInstaller) {
+    if (bArchiveAfterImage) {
         for (HelperEvidence::INDICATOR &indicator : listDetections) {
-            if ((indicator.category == HelperEvidence::CATEGORY_PACKING) && indicator.sTitle.contains("PyInstaller", Qt::CaseInsensitive)) {
+            if (bPyInstaller && (indicator.category == HelperEvidence::CATEGORY_PACKING) && indicator.sTitle.contains("PyInstaller", Qt::CaseInsensitive)) {
                 indicator.category = HelperEvidence::CATEGORY_INFO;
                 indicator.severity = HelperEvidence::SEVERITY_INFO;
                 indicator.nWeight = 0;
@@ -325,13 +332,30 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
                 continue;
             }
 
-            // DiE's heuristic on the data after the image: that is PyInstaller's archive. Only when every reason it gives
-            // ("a + b") is about the overlay
+            // DiE's heuristic on the data after the image: that is the wrapper's or installer's archive. When every
+            // reason it gives ("a + b") is about the overlay it says nothing; otherwise the other reasons count alone
             if ((indicator.category == HelperEvidence::CATEGORY_PACKING) && (indicator.severity != HelperEvidence::SEVERITY_HIGH) && _onlyAboutOverlay(indicator.sDetails)) {
                 indicator.category = HelperEvidence::CATEGORY_INFO;
                 indicator.severity = HelperEvidence::SEVERITY_INFO;
                 indicator.nWeight = 0;
-                indicator.sDetails += tr(" (PyInstaller's archive)");
+                indicator.sDetails += tr(" (%1's archive)").arg(evidence.wrapper.sName);
+            } else if ((indicator.category == HelperEvidence::CATEGORY_PACKING) && (indicator.severity != HelperEvidence::SEVERITY_HIGH) &&
+                       indicator.sTitle.contains("(Heur)") && indicator.sDetails.contains(" - signature ")) {
+                QStringList listOther;
+
+                for (const QString &sReason : indicator.sDetails.section(QString(" - signature "), 0, 0).split(QString(" + "), Qt::SkipEmptyParts)) {
+                    if (!sReason.contains("overlay", Qt::CaseInsensitive)) {
+                        listOther.append(sReason.trimmed());
+                    }
+                }
+
+                const qint32 nWeight = _heuristicWeight(listOther.join(QString(" + ")), indicator.nWeight);
+
+                if (nWeight < indicator.nWeight) {
+                    indicator.nWeight = nWeight;
+                    indicator.severity = HelperEvidence::SEVERITY_LOW;
+                    indicator.sDetails += tr(" (the overlay is %1's archive)").arg(evidence.wrapper.sName);
+                }
             }
         }
     }
@@ -438,9 +462,17 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     }
 
     if (evidence.wrapper.isValid() && !isPacked(result, evidence) && (nPackingScore < N_PACKED_SCORE)) {
-        // what matters about such a file: the EXE is only the starter
-        sHeadline += QString("<br>") + tr("%1 PROGRAM in a wrapper (%2): the EXE only starts it").arg(evidence.wrapper.sLanguage.toUpper().toHtmlEscaped(), evidence.wrapper.sName);
-        sShort += tr(": %1 program (%2)").arg(evidence.wrapper.sLanguage, evidence.wrapper.sName);
+        // what matters about such a file: the EXE is only the starter, or only the setup
+        if (evidence.wrapper.bUninstaller) {
+            sHeadline += QString("<br>") + tr("UNINSTALLER (%1)").arg(evidence.wrapper.sName.toHtmlEscaped());
+            sShort += tr(": %1").arg(evidence.wrapper.sName);
+        } else if (evidence.wrapper.bInstaller) {
+            sHeadline += QString("<br>") + tr("INSTALLER (%1): the files it installs are inside").arg(evidence.wrapper.sName.toHtmlEscaped());
+            sShort += tr(": %1 installer").arg(evidence.wrapper.sName);
+        } else {
+            sHeadline += QString("<br>") + tr("%1 PROGRAM in a wrapper (%2): the EXE only starts it").arg(evidence.wrapper.sLanguage.toUpper().toHtmlEscaped(), evidence.wrapper.sName);
+            sShort += tr(": %1 program (%2)").arg(evidence.wrapper.sLanguage, evidence.wrapper.sName);
+        }
     }
 
     if (!result.listNamedObfuscators.isEmpty()) {

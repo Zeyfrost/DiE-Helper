@@ -699,18 +699,30 @@ QString HelperPackingView::_getIndicatorHtml(const HelperEvidence::INDICATOR &in
     if (indicator.sId == QString("code_one_byte_key")) {
         sMeaning = tr("Code of this program is stored encrypted with a single byte. The Helper tried all keys: with this one, the decoded call instructions lead "
                       "into the program's own code, which does not happen by chance. The program decodes itself when it starts.");
+    } else if (indicator.sId == QString("code_long_key")) {
+        sMeaning = tr("Code of this program is stored XOR-encrypted with a short key that repeats. With this key the decoded call instructions lead into the "
+                      "program's own code, which does not happen by chance. The program decodes itself when it starts.");
     } else if (indicator.sId == QString("code_not_readable")) {
         sMeaning = tr("In ordinary programs most call instructions lead to other functions of the same program. Here almost none do, so these bytes are not machine "
                       "code yet: the code is compressed or encrypted and is restored when the program starts.");
     } else if (indicator.sId == QString("code_partly_not_readable")) {
         sMeaning = tr("A large part of the code section holds no machine code. Ordinary programs keep some tables there, but not this much: part of the code is "
                       "probably encrypted or protected.");
+    } else if (indicator.sId == QString("encrypted_data")) {
+        sMeaning = tr("A long stretch of the program's data is as random as encrypted data: no picture, archive or table looks like this. Loaders carry their payload "
+                      "this way. Compressed data can look the same, so this sign alone does not prove it.");
+    } else if (indicator.sId == QString("net_encrypted_resources")) {
+        sMeaning = tr("These resources are as random as encrypted data and are no known format (no picture, text or .resources file). Normal .NET programs store "
+                      "readable resources; loaders store their payload, a key or their settings encrypted and decrypt them when they run.");
     } else if (indicator.sId == QString("hidden_program")) {
         sMeaning = tr("A complete program is stored inside this file in encoded form. Ordinary programs have no reason to do that; droppers do it to get a "
                       "second program past a virus scanner and start it later. Export -> Extract hidden programs saves it so that it cannot be started by a click.");
     } else if (indicator.sId == QString("embedded_program")) {
         sMeaning = tr("A complete program is stored inside this file as it is. Installers and many ordinary tools do this (a driver, a helper program), so it says nothing bad by "
                       "itself. It is worth a look of its own: Export -> Extract hidden programs.");
+    } else if (indicator.sId == QString("installer")) {
+        sMeaning = tr("A setup program: the EXE's own code is the installer's and says nothing about the program it installs. That program is among the files the "
+                      "setup carries: Export -> Extract the program's files gets them, without installing anything.");
     } else if (indicator.sId == QString("script_wrapper")) {
         sMeaning = tr("The real program is a script; this EXE only starts it. Reading the EXE's own code shows nothing about what the program does: Export -> Extract the "
                       "program's files gets the scripts.");

@@ -9,9 +9,13 @@
 #include <cstring>
 #include <functional>
 
+#include "helperautoit.h"
 #include "helperfiles.h"
 #include "subdevice.h"
 #include "xasar.h"
+#include "xautoit.h"
+#include "xinnosetup.h"
+#include "xnsis.h"
 #include "xpyinstallercarchive.h"
 #include "xpe.h"
 #include "xpyz.h"
@@ -138,11 +142,159 @@ static bool _probeElectron(const QString &sFileName, HelperWrapper::PROBE *pProb
     return true;
 }
 
+// AutoIt: Aut2Exe's marker (a GUID, then "AU3!EA05" or "AU3!EA06") at the start of the RCDATA resource SCRIPT (3.2.6 and
+// later) or of the data after the image (older). DiE's own check takes the text "AU3!EA06" anywhere in the file, which
+// programs that only mention it (scanners, this one) contain too
+static const char g_szAutoItMagic[] = "\xA3\x48\x4B\xBE\x98\x6C\x4A\xA9\x99\x4C\x53\x0A\x86\xD6\x48\x7D" "AU3!EA0";
+static const qint64 N_AUTOIT_OVERLAY_SEARCH = 64 * 1024;
+
+static bool _probeAutoIt(const QString &sFileName, HelperWrapper::PROBE *pProbe, XBinary::PDSTRUCT *pPdStruct)
+{
+    QFile file(sFileName);
+
+    if (!file.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+
+    XPE pe(&file);
+
+    if (!pe.isValid() || pe.isNETPresent()) {
+        return false;
+    }
+
+    const QByteArray baMagic(g_szAutoItMagic, sizeof(g_szAutoItMagic) - 1);
+    auto isMarker = [&](const QByteArray &baData) {
+        return baData.startsWith(baMagic) && (baData.size() >= baMagic.size() + 1) && ((baData.at(baMagic.size()) == '5') || (baData.at(baMagic.size()) == '6'));
+    };
+    bool bFound = false;
+    QString sVersion;
+
+    for (const XPE::RESOURCE_RECORD &record : pe.getResources(2000)) {
+        if ((record.irin[0].nID == 10) && record.irin[1].bIsName && (record.irin[1].sName.compare("SCRIPT", Qt::CaseInsensitive) == 0) && (record.nOffset > 0)) {
+            const QByteArray baStart = pe.read_array(record.nOffset, baMagic.size() + 1);
+
+            if (isMarker(baStart)) {
+                bFound = true;
+                sVersion = QString("EA0") + QChar(baStart.at(baMagic.size()));
+                break;
+            }
+        }
+    }
+
+    const qint64 nOverlay = pe.getOverlayOffset();
+
+    if (!bFound && (nOverlay > 0)) {
+        const QByteArray baOverlay = pe.read_array(nOverlay, N_AUTOIT_OVERLAY_SEARCH);
+        const qint32 nIndex = baOverlay.indexOf(baMagic);
+
+        if ((nIndex >= 0) && isMarker(baOverlay.mid(nIndex))) {
+            bFound = true;
+            sVersion = QString("EA0") + QChar(baOverlay.at(nIndex + baMagic.size()));
+        }
+    }
+
+    if (!bFound || !XAUTOIT::isValid(&file, pPdStruct)) {
+        return false;
+    }
+
+    pProbe->format = HelperWrapper::FORMAT_AUTOIT;
+    pProbe->sName = QString("AutoIt %1").arg(sVersion);
+    pProbe->sLanguage = QString("AutoIt");
+    pProbe->sArchive = sFileName;
+
+    return true;
+}
+
+// Inno Setup: the loader's offset table (RCDATA 11111, or "Inno" at 0x30 in old versions) checked by DiE's XInnoSetup
+static bool _probeInno(const QString &sFileName, HelperWrapper::PROBE *pProbe, XBinary::PDSTRUCT *pPdStruct)
+{
+    QFile file(sFileName);
+
+    if (!file.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+
+    XPE pe(&file);
+
+    if (!pe.isValid() || pe.isNETPresent() || (pe.getOverlayOffset() <= 0)) {
+        return false;
+    }
+
+    bool bTable = (pe.read_array(0x30, 4) == QByteArray("Inno"));
+
+    for (const XPE::RESOURCE_RECORD &record : pe.getResources(2000)) {
+        bTable = bTable || ((record.irin[0].nID == 10) && !record.irin[1].bIsName && (record.irin[1].nID == 11111));
+    }
+
+    XInnoSetup inno(&file);
+
+    if (!bTable || !inno.isValid(pPdStruct)) {
+        return false;
+    }
+
+    pProbe->format = HelperWrapper::FORMAT_INNO;
+    pProbe->sName = QString("Inno Setup");
+    pProbe->sLanguage = QString("installer");
+    pProbe->sArchive = sFileName;
+    pProbe->bInstaller = true;
+
+    return true;
+}
+
+// NSIS: the first header (flags, 0xDEADBEEF, "NullsoftInst") at a multiple of 512 bytes in the data after the image, where
+// NSIS's own loader looks for it. DiE's own check takes the text "NullsoftInst" anywhere in the file
+static const qint64 N_NSIS_SEARCH = 4 * 1024 * 1024;
+
+static bool _probeNsis(const QString &sFileName, HelperWrapper::PROBE *pProbe, XBinary::PDSTRUCT *pPdStruct)
+{
+    QFile file(sFileName);
+
+    if (!file.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+
+    XPE pe(&file);
+    const qint64 nOverlay = pe.isValid() ? pe.getOverlayOffset() : -1;
+
+    if ((nOverlay <= 0) || pe.isNETPresent()) {
+        return false;
+    }
+
+    const qint64 nFileSize = file.size();
+    qint64 nHeader = -1;
+    quint32 nFlags = 0;
+
+    for (qint64 n = (nOverlay / 512) * 512; (n + 28 <= nFileSize) && (n < nOverlay + N_NSIS_SEARCH); n += 512) {
+        const QByteArray baHeader = pe.read_array(n, 20);
+
+        if ((baHeader.size() == 20) && (baHeader.mid(4, 16) == QByteArray("\xEF\xBE\xAD\xDE" "NullsoftInst", 16))) {
+            nHeader = n;
+            nFlags = qFromLittleEndian<quint32>(baHeader.constData());
+            break;
+        }
+    }
+
+    XNSIS nsis(&file);
+
+    if ((nHeader < 0) || !nsis.isValid(pPdStruct)) {
+        return false;
+    }
+
+    pProbe->format = HelperWrapper::FORMAT_NSIS;
+    pProbe->bUninstaller = (nFlags & 1);  // FH_FLAGS_UNINSTALL
+    pProbe->sName = pProbe->bUninstaller ? QString("NSIS uninstaller") : QString("NSIS");
+    pProbe->sLanguage = QString("installer");
+    pProbe->sArchive = sFileName;
+    pProbe->bInstaller = true;
+
+    return true;
+}
+
 HelperWrapper::PROBE HelperWrapper::probe(const QString &sFileName, XBinary::PDSTRUCT *pPdStruct)
 {
     // one line per format; the first that recognises the file wins
     typedef bool (*PROBE_FUNCTION)(const QString &, PROBE *, XBinary::PDSTRUCT *);
-    static const PROBE_FUNCTION probes[] = {_probePyInstaller, _probeElectron};
+    static const PROBE_FUNCTION probes[] = {_probePyInstaller, _probeElectron, _probeAutoIt, _probeInno, _probeNsis};
 
     for (PROBE_FUNCTION function : probes) {
         PROBE result = {};
@@ -387,6 +539,73 @@ static void _extractElectron(const HelperWrapper::PROBE &probe, const QString &s
     pResult->listLog.prepend(QString("Electron archive %1").arg(QDir::toNativeSeparators(probe.sArchive)));
 }
 
+// DiE's XAUTOIT gives the script as tokens (EA06) or as text (EA05) and the files FileInstall added under their names
+static void _extractAutoIt(const HelperWrapper::PROBE &probe, const QString &sFolder, HelperWrapper::EXTRACT_RESULT *pResult, XBinary::PDSTRUCT *pPdStruct)
+{
+    QFile file(probe.sArchive);
+
+    if (!file.open(QIODevice::ReadOnly)) {
+        pResult->sError = QString("Cannot open the file");
+        return;
+    }
+
+    XAUTOIT archive(&file);
+    WRITER writer(sFolder, pResult);
+    qint32 nAdded = 0;
+
+    if (!_forEachRecord(&archive, pPdStruct, &pResult->nSkipped, [&](const QString &sName, const XBinary::ARCHIVERECORD &, const QByteArray &baData) {
+            if (sName == QString("autoit_script.au3.tokens")) {
+                QString sText;
+                QString sError;
+                const bool bText = HelperAutoIt::decompile(baData, &sText, &sError);
+
+                if (!bText) {
+                    pResult->listLog.append(QString("The script's tokens could not all be read (%1): saved as they are%2").arg(sError, sText.isEmpty() ? QString() : QString(", with the part that could")));
+                    writer.write(QString("script.au3.tokens"), baData, QString("the script as AutoIt's tokens"));
+                }
+
+                return sText.isEmpty() || writer.write(QString("script.au3"), sText.toUtf8(), bText ? QString("main script (from AutoIt's tokens)") : QString("main script, first part"), true);
+            }
+
+            if (sName.contains(QString("AUTOIT SCRIPT"), Qt::CaseInsensitive) || sName.contains(QString("AUTOIT UNICODE SCRIPT"), Qt::CaseInsensitive)) {
+                return writer.write(QString("script.au3"), baData, QString("main script"), true);  // older versions keep the text itself
+            }
+
+            nAdded++;
+            return writer.write(QString("files/") + sName, baData, QString("file added with FileInstall"));
+        })) {
+        pResult->sError = QString("The AutoIt script could not be read");
+        return;
+    }
+
+    pResult->listLog.prepend(QString("%1 script, %2 file(s) added with FileInstall").arg(probe.sName).arg(nAdded));
+}
+
+// installers: every file they carry, under the name it is installed as ({app}\..., $INSTDIR\... made safe)
+static void _extractInstaller(const HelperWrapper::PROBE &probe, const QString &sFolder, HelperWrapper::EXTRACT_RESULT *pResult, XBinary::PDSTRUCT *pPdStruct)
+{
+    QFile file(probe.sArchive);
+
+    if (!file.open(QIODevice::ReadOnly)) {
+        pResult->sError = QString("Cannot open the file");
+        return;
+    }
+
+    XInnoSetup inno(&file);
+    XNSIS nsis(&file);
+    XBinary *pArchive = (probe.format == HelperWrapper::FORMAT_INNO) ? (XBinary *)&inno : (XBinary *)&nsis;
+    WRITER writer(sFolder, pResult);
+
+    if (!_forEachRecord(pArchive, pPdStruct, &pResult->nSkipped, [&](const QString &sName, const XBinary::ARCHIVERECORD &, const QByteArray &baData) {
+            return writer.write(sName, baData, QString("installed file"));
+        })) {
+        pResult->sError = QString("The %1 data could not be read").arg(probe.sName);
+        return;
+    }
+
+    pResult->listLog.prepend(QString("%1: %2 file(s)").arg(probe.sName).arg(pResult->listFiles.count()));
+}
+
 HelperWrapper::EXTRACT_RESULT HelperWrapper::extract(const QString &sFileName, const PROBE &probe, const QString &sFolder, XBinary::PDSTRUCT *pPdStruct)
 {
     Q_UNUSED(sFileName)
@@ -395,6 +614,9 @@ HelperWrapper::EXTRACT_RESULT HelperWrapper::extract(const QString &sFileName, c
     switch (probe.format) {
         case FORMAT_PYINSTALLER: _extractPyInstaller(probe, sFolder, &result, pPdStruct); break;
         case FORMAT_ELECTRON: _extractElectron(probe, sFolder, &result, pPdStruct); break;
+        case FORMAT_AUTOIT: _extractAutoIt(probe, sFolder, &result, pPdStruct); break;
+        case FORMAT_INNO:
+        case FORMAT_NSIS: _extractInstaller(probe, sFolder, &result, pPdStruct); break;
         case FORMAT_NONE: result.sError = QString("Not a script program in a known wrapper"); break;
     }
 
@@ -402,10 +624,18 @@ HelperWrapper::EXTRACT_RESULT HelperWrapper::extract(const QString &sFileName, c
         result.listLog.append(QString("%1 entr(y/ies) could not be read or written").arg(result.nSkipped));
     }
 
+    // an uninstaller may carry nothing but its script: that is a result too
+    if (result.sError.isEmpty() && result.listFiles.isEmpty() && probe.bUninstaller) {
+        result.listLog.append(QString("The uninstaller carries no files (only its uninstall script)"));
+        result.bSuccess = true;
+        return result;
+    }
+
     result.bSuccess = result.sError.isEmpty() && !result.listFiles.isEmpty();
 
     if (!result.bSuccess && result.sError.isEmpty()) {
-        result.sError = QString("The archive holds no files");
+        result.sError = result.nSkipped ? QString("None of its %1 entr(y/ies) could be read (damaged data, or a check sum that does not match)").arg(result.nSkipped)
+                                        : QString("The archive holds no files");
     }
 
     return result;
