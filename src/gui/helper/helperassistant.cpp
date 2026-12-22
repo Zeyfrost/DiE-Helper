@@ -609,18 +609,18 @@ QString HelperAssistant::_netHeadline(const STATE &state, bool bFromBundle) cons
     }
 
     if (bRename) {
-        return tr("Not packed: there is nothing to unpack. This .NET program is obfuscated in its names (%1 scrambled): the plan writes a copy with "
+        return tr("Nothing to unpack. This .NET program is obfuscated in its names (%1 scrambled): the plan writes a copy with "
                   "readable names.%2")
             .arg(state.evidence.nNetObfuscatedNames)
             .arg(sDecompile);
     }
 
     if (bUnwrap) {
-        return tr("Not packed, but the program carries other assemblies inside it: the plan extracts them.%1").arg(sDecompile);
+        return tr("Nothing to unpack, but the program carries other assemblies inside it: the plan extracts them.%1").arg(sDecompile);
     }
 
     if (bDecompile) {
-        return tr("Not packed, and the names are readable.%1 .NET code can be turned back into C#: the plan decompiles it with ILSpy.")
+        return tr("Nothing to unpack, and the names are readable.%1 .NET code can be turned back into C#: the plan decompiles it with ILSpy.")
             .arg(sStrings);
     }
 
@@ -660,7 +660,7 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
         }
 
         m_data.listSteps.append(_makeStep(KIND_REPORT, 0, tr("A record of what was found.")));
-        m_sHeadline = _isPacked(m_original) ? tr("Packed Linux program. It is not unpacked here.") : tr("Not packed.");
+        m_sHeadline = _isPacked(m_original) ? tr("Packed Linux program. It is not unpacked here.") : tr("Nothing to unpack.");
         return;
     }
 
@@ -778,13 +778,13 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
         }
 
         if (!evidence.listPayloads.isEmpty()) {
-            m_sHeadline = tr("Not packed, but the file carries %1 program(s) inside it. The plan extracts them and looks for hidden strings and API hashes (%2 steps).")
+            m_sHeadline = tr("Nothing to unpack, but the file carries %1 program(s) inside it. The plan extracts them and looks for hidden strings and API hashes (%2 steps).")
                               .arg(evidence.listPayloads.count())
                               .arg(nSteps);
         } else
-        m_sHeadline = bLookOnly ? tr("Not packed, and the quick checks found no obfuscation. The steps look deeper: hidden strings and API hashes "
-                                     "and the known library code, so the program's own code stands out.")
-                                : tr("Not packed. %1 step(s) apply to clean it up and document it.").arg(nSteps);
+        m_sHeadline = bLookOnly ? tr("Nothing to unpack. The steps look for hidden strings and API hashes and name the known library code, "
+                                     "so the program's own code stands out.")
+                                : tr("Nothing to unpack. %1 step(s) apply to clean it up and document it.").arg(nSteps);
     } else {
         m_sHeadline = tr("Already clean: nothing to unpack or repair.");
     }

@@ -597,6 +597,8 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     QString sHeadline;
     QString sShort;
     QString sTabTitle;
+    bool bNotPacked = false;
+    QStringList listFound;  // not packed: what the file is, and what was found in it
 
     bool bOnlyWarbird = !result.listNamedPackers.isEmpty();
 
@@ -642,9 +644,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         sTabTitle = tr("Packing: possibly packed");
         result.level = LEVEL_SUSPICIOUS;
     } else {
-        sHeadline = tr("NOT PACKED");
-        sShort = tr("Not packed");
-        sTabTitle = tr("Packing: none");
+        bNotPacked = true;  // the text then starts with what else was found
         result.level = LEVEL_CLEAN;
     }
 
@@ -653,19 +653,23 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         if (evidence.wrapper.bUninstaller) {
             sHeadline += QString("<br>") + tr("UNINSTALLER (%1)").arg(evidence.wrapper.sName.toHtmlEscaped());
             sShort += tr(": %1").arg(evidence.wrapper.sName);
+            listFound.append(evidence.wrapper.sName);
         } else if (evidence.wrapper.bInstaller) {
             sHeadline += QString("<br>") + tr("INSTALLER (%1): the files it installs are inside").arg(evidence.wrapper.sName.toHtmlEscaped());
             sShort += tr(": %1 installer").arg(evidence.wrapper.sName);
+            listFound.append(tr("%1 installer").arg(evidence.wrapper.sName));
         } else {
             sHeadline += QString("<br>") + tr("%1 PROGRAM in a wrapper (%2): the EXE only starts it").arg(evidence.wrapper.sLanguage.toUpper().toHtmlEscaped(), evidence.wrapper.sName);
             sShort += tr(": %1 program (%2)").arg(evidence.wrapper.sLanguage, evidence.wrapper.sName);
+            listFound.append(tr("%1 program (%2)").arg(evidence.wrapper.sLanguage, evidence.wrapper.sName));
         }
     }
 
     if (!result.listNamedObfuscators.isEmpty()) {
         sHeadline += QString("<br>") + tr("OBFUSCATED: %1").arg(result.listNamedObfuscators.join(", "));
         sShort += tr(" + obfuscated (%1)").arg(result.listNamedObfuscators.join(", "));
-        sTabTitle = result.listNamedPackers.isEmpty() ? tr("Packing: obfuscated (%1)").arg(result.listNamedObfuscators.first()) : sTabTitle + tr(" + obfuscated");
+        listFound.append(tr("Obfuscated: %1").arg(result.listNamedObfuscators.join(", ")));
+        sTabTitle = bNotPacked ? tr("Obfuscated: %1").arg(result.listNamedObfuscators.first()) : sTabTitle + tr(" + obfuscated");
         result.level = LEVEL_PACKED;
     } else {
         // name what was found instead of only a score: "ANTI-ANALYSIS: Anti-debug APIs, TLS callbacks"
@@ -700,13 +704,39 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
             sHeadline += QString("<br><span style='color:%1'>%2</span>").arg(colorOrange.name(), listParts.join(QString(" | ")).toHtmlEscaped());
             sShort += listObfuscation.isEmpty() ? tr(" + anti-analysis") : tr(" + obfuscation");
 
-            if (result.listNamedPackers.isEmpty() && (nPackingScore < 25)) {
-                sTabTitle = listObfuscation.isEmpty() ? tr("Packing: none, anti-analysis") : tr("Packing: none, obfuscated");
+            if (!listObfuscation.isEmpty()) {
+                listFound.append(tr("Likely obfuscated"));
+            }
+
+            if (!listAnti.isEmpty()) {
+                listFound.append(tr("Anti-analysis"));
+            }
+
+            if (bNotPacked) {
+                sTabTitle = listObfuscation.isEmpty() ? tr("Anti-analysis") : tr("Likely obfuscated");
                 result.level = LEVEL_SUSPICIOUS;
             } else {
                 sTabTitle += listObfuscation.isEmpty() ? tr(" + anti-analysis") : tr(" + obfuscation");
             }
         }
+    }
+
+    if (bNotPacked) {
+        if (listFound.isEmpty()) {
+            sHeadline = tr("NO PROTECTION FOUND");
+            listFound.append(tr("No protection found"));
+        } else if (sHeadline.startsWith("<br>")) {
+            sHeadline.remove(0, 4);
+        }
+
+        // "Likely obfuscated + anti-analysis"
+        sShort = listFound.first();
+
+        for (qint32 i = 1; i < listFound.count(); i++) {
+            sShort += QString(" + ") + listFound.at(i).left(1).toLower() + listFound.at(i).mid(1);
+        }
+
+        sTabTitle = sTabTitle.isEmpty() ? tr("Protection: none") : sTabTitle;
     }
 
     result.color = (result.level == LEVEL_PACKED) ? colorRed : ((result.level == LEVEL_SUSPICIOUS) ? colorOrange : colorGreen);
