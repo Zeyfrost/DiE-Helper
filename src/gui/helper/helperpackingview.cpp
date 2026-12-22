@@ -732,6 +732,10 @@ QString HelperPackingView::_getIndicatorHtml(const HelperEvidence::INDICATOR &in
                       "method that has no ordinary use (the NtGlobalFlag heap bits, ProcessDebugObjectHandle / ProcessDebugFlags, hiding a thread from "
                       "the debugger, hardware-breakpoint and guard-page tests, int 2Dh, patching DbgUiRemoteBreakin...). Under a debugger the program "
                       "may behave differently: hide the debugger (ScyllaHide) or read the code statically.");
+    } else if (indicator.sId == QString("flattened_code")) {
+        sMeaning = tr("The order of the code is hidden: a loop picks the next block by a random number. Decompilers show one big switch.");
+    } else if (indicator.sId == QString("virtual_machine")) {
+        sMeaning = tr("Part of the program is stored as encrypted instructions that only its own virtual machine can run. A decompiler shows the machine, not what it does.");
     } else if (indicator.sId == QString("hidden_functions")) {
         sMeaning = tr("The program finds Windows functions by a number instead of their name, so they are missing from its imports.");
     } else if (indicator.sId == QString("exception_handler")) {

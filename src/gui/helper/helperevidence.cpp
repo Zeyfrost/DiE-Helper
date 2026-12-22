@@ -418,6 +418,7 @@ struct CODETEST {
     bool bKeyIsAdd;         // the key was added, not XOR-ed
     qint32 nKeyTargets;     // different places these decoded calls lead to
     QByteArray baLongKey;   // or a repeating XOR key of 2..16 bytes (positions counted from the start of the section)
+    bool bText;             // only text characters: code stored as letters (hex, base64)
     double randomShare() const { return qMax(nPieces ? (double)nRandomPieces / nPieces : 0.0, denseShare()); }
     double denseShare() const { return nSmallPieces ? (double)nDensePieces / nSmallPieces : 0.0; }
     double share() const { return nCalls ? (double)nGood / nCalls : 0.0; }
@@ -487,9 +488,10 @@ static double _bytesEntropy(const quint8 *p, qint64 nSize)
 }
 
 static const qint32 N_MAX_GZIP_TRIES = 256;
+static const qint32 N_MAX_ZLIB_TRIES = 4096;
 static const qint64 N_MAX_GZIP_OUTPUT = 64LL * 1024 * 1024;
 
-// Pictures and archives whose end can be found (PNG, JPEG, ZIP, gzip): their bytes look random for an ordinary reason
+// Pictures and archives whose end can be found (PNG, JPEG, ZIP, gzip, zlib): their bytes look random for an ordinary reason
 static QList<QPair<qint64, qint64>> _knownDataRanges(const QByteArray &baData)
 {
     QList<QPair<qint64, qint64>> listResult;
@@ -548,6 +550,25 @@ static QList<QPair<qint64, qint64>> _knownDataRanges(const QByteArray &baData)
         }
 
         i = baData.indexOf(baGzip, nEnd);
+    }
+
+    // zlib: only two bytes to recognize it by, so it must really unpack, to more than it was
+    nTries = 0;
+
+    for (qint64 i = baData.indexOf('\x78'); (i != -1) && (i + N_RANDOM_WINDOW <= nSize) && (nTries < N_MAX_ZLIB_TRIES); i = baData.indexOf('\x78', i + 1)) {
+        if (((p[i + 1] != 0x01) && (p[i + 1] != 0x5E) && (p[i + 1] != 0x9C) && (p[i + 1] != 0xDA)) || ((p[i + 2] & 6) == 6)) {
+            continue;
+        }
+
+        QByteArray baOutput;
+        qint64 nConsumed = 0;
+        nTries++;
+
+        if (HelperDecompressor::decompress(HelperDecompressor::ALGO_ZLIB, QByteArray::fromRawData(baData.constData() + i, nSize - i), &baOutput, N_MAX_GZIP_OUTPUT, &nConsumed) &&
+            (nConsumed >= N_RANDOM_WINDOW) && (baOutput.size() > nConsumed)) {
+            listResult.append(qMakePair(i, qMin(nSize, i + nConsumed)));
+            i += nConsumed - 1;
+        }
     }
 
     return listResult;
@@ -1078,7 +1099,27 @@ static CODETEST _testCode(XBinary *pPE, const HelperEvidence::SECTION &section, 
         result.nDensePieces += ((n + N_CODE_SMALL_PIECE <= nSize) && (_getEntropy(pPE, section.nRawOffset + n, N_CODE_SMALL_PIECE) >= D_CODE_PIECE_RANDOM)) ? 1 : 0;
     }
 
+    // machine code uses nearly all 256 byte values
+    if (baCode.size() >= N_CODE_PIECE) {
+        qint64 nText = 0;
+
+        for (char cByte : baCode) {
+            nText += (((cByte >= 0x20) && (cByte < 0x7F)) || (cByte == '\r') || (cByte == '\n')) ? 1 : 0;
+        }
+
+        result.bText = (nText * 100 >= (qint64)baCode.size() * 95);
+    }
+
     _findCodeKey(baCode, section.nRVA, listSections, &result);
+
+    // readable code and a "key" that is mostly the same few bytes: tables inside the code, nothing is encrypted
+    if ((result.baLongKey.size() >= 8) && (result.share() >= D_CODE_READABLE)) {
+        const QSet<char> setKey(result.baLongKey.cbegin(), result.baLongKey.cend());
+
+        if (setKey.count() * 2 <= result.baLongKey.size()) {
+            result.baLongKey.clear();
+        }
+    }
 
     return result;
 }
@@ -1605,6 +1646,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
     // debugger checks and VirtualProtect calls in the code, and what each TLS callback's code reaches
     QList<HelperCodeChecks::SITE> listCodeSites;
     HelperApiHash::BYNUMBER byNumber = {};  // functions looked up by number
+    HelperCodeChecks::OBFUSCATION obfuscation = {};
     QList<QStringList> listTlsChecks;  // per callback: the checks its code reaches
     bool bTlsJudged = false;           // every callback is code that could be followed
     QSet<XADDR> setEntryReach;         // code the entry point reaches (for a DLL: DllMain, run when it is loaded)
@@ -1620,6 +1662,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         const HelperCodeChecks::INPUT codeInput = HelperCodeChecks::read(&pe, N_ENTROPY_SAMPLE_MAX);
         listCodeSites = HelperCodeChecks::find(codeInput);
         byNumber = HelperApiHash::lookedUpByNumber(codeInput);
+        obfuscation = HelperCodeChecks::obfuscation(codeInput);
         bTlsJudged = !result.listTLSCallbacks.isEmpty();
 
         if (bHasEntryPoint && result.bIsDll && !listCodeSites.isEmpty()) {
@@ -1688,6 +1731,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         double dPartly = 0.0;
         qint32 nMostCalls = 0;
         bool bKeyFound = false;
+        bool bTextCode = false;
 
         for (qint32 i = 0; i < listReal.count(); i++) {
             const SECTION &section = listReal.at(i);
@@ -1705,6 +1749,13 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
 
             const CODETEST &test = listCodeTests.at(i);
             listAllTests.append(QString("%1: %2 of %3").arg(_sectionLabel(section)).arg(test.nGood).arg(test.nCalls));
+
+            if (test.bText) {
+                bTextCode = true;
+                _addIndicator(&result, "code_not_readable", CATEGORY_PACKING, SEVERITY_HIGH, 50, "Code is not readable",
+                              QString("%1: letters instead of machine code").arg(_sectionLabel(section)), LOCATION_HEX, section.nRawOffset, section.nRawSize);
+                continue;
+            }
 
             if (test.nKey) {
                 // the key is known: no need to judge this section by its calls
@@ -1759,7 +1810,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
             }
         }
 
-        result.bCodeUnreadable = bKeyFound || (pUnreadable != nullptr);
+        result.bCodeUnreadable = bKeyFound || bTextCode || (pUnreadable != nullptr);
         pPartlyUnreadable = pUnreadable ? nullptr : pPartly;
         dPartlyUnreadable = dPartly;
         result.bCodeReadable = (nTested > 0) && bAllReadable && !bVirtualCode && !bKeyFound && !pPartly;
@@ -2284,6 +2335,16 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         const QString sNames = listNames.isEmpty() ? QString("names not found") : listNames.mid(0, 4).join(", ") + ((listNames.count() > 4) ? QString(", ...") : QString());
         _addIndicator(&result, "hidden_functions", CATEGORY_OBFUSCATION, SEVERITY_MEDIUM, 12, "Functions looked up by number", QString("%1: %2").arg(byNumber.nNumbers).arg(sNames),
                       LOCATION_DISASM, -1, 0, byNumber.nResolver);
+    }
+
+    if (obfuscation.nStates) {
+        _addIndicator(&result, "flattened_code", CATEGORY_OBFUSCATION, SEVERITY_MEDIUM, 12, "Flattened code", QString("%1 blocks chosen by random numbers").arg(obfuscation.nStates),
+                      LOCATION_DISASM, -1, 0, obfuscation.nFlattened);
+    }
+
+    if (obfuscation.nDecodedJumps) {
+        _addIndicator(&result, "virtual_machine", CATEGORY_OBFUSCATION, SEVERITY_MEDIUM, 15, "Virtual machine", "Runs encrypted code of its own", LOCATION_DISASM, -1, 0,
+                      obfuscation.nMachine);
     }
 
     // ---- encrypted code and an exception handler: some programs decrypt themselves in the handler. Worth a look, no more
@@ -2976,7 +3037,11 @@ HelperEvidence::RESULT HelperEvidence::_analyzeElf(QFile *pFile, RESULT result)
                              ((test.nDensePieces >= 4) && (test.denseShare() >= D_CODE_PARTLY_RANDOM)) ||
                              ((test.nDensePieces >= 2) && (test.denseShare() >= D_CODE_PARTLY_UNREADABLE));
 
-        if (bKey) {
+        if (test.bText) {
+            result.bCodeUnreadable = true;
+            _addIndicator(&result, "code_not_readable", CATEGORY_PACKING, SEVERITY_HIGH, 50, "Code is not readable",
+                          QString("%1: letters instead of machine code").arg(_sectionLabel(section)), LOCATION_HEX, section.nRawOffset, section.nRawSize);
+        } else if (bKey) {
             result.bCodeUnreadable = true;
             _addIndicator(&result, "code_one_byte_key", CATEGORY_PACKING, SEVERITY_HIGH, 50, QString("Code is encrypted with a %1-byte key").arg(test.nKey ? 1 : test.baLongKey.size()),
                           QString("%1: %2 %3").arg(_sectionLabel(section), (test.nKey && test.bKeyIsAdd) ? QString("sub") : QString("xor"),
@@ -3080,8 +3145,20 @@ HelperEvidence::RESULT HelperEvidence::_analyzeElf(QFile *pFile, RESULT result)
 
     // ---- what the code asks for
     if (elf.bIsX86) {
-        const QList<HelperCodeChecks::SITE> listSites = HelperCodeChecks::find(HelperCodeChecks::read(elf, baFile, N_CODE_CHECKS_MAX));
+        const HelperCodeChecks::INPUT codeInput = HelperCodeChecks::read(elf, baFile, N_CODE_CHECKS_MAX);
+        const QList<HelperCodeChecks::SITE> listSites = HelperCodeChecks::find(codeInput);
+        const HelperCodeChecks::OBFUSCATION obfuscation = HelperCodeChecks::obfuscation(codeInput);
         _addCodeChecks(&result, listSites, QSet<XADDR>());
+
+        if (obfuscation.nStates) {
+            _addIndicator(&result, "flattened_code", CATEGORY_OBFUSCATION, SEVERITY_MEDIUM, 12, "Flattened code", QString("%1 blocks chosen by random numbers").arg(obfuscation.nStates),
+                          LOCATION_DISASM, -1, 0, obfuscation.nFlattened);
+        }
+
+        if (obfuscation.nDecodedJumps) {
+            _addIndicator(&result, "virtual_machine", CATEGORY_OBFUSCATION, SEVERITY_MEDIUM, 15, "Virtual machine", "Runs encrypted code of its own", LOCATION_DISASM, -1, 0,
+                          obfuscation.nMachine);
+        }
 
         for (const HelperCodeChecks::SITE &site : listSites) {
             if ((site.kind == HelperCodeChecks::KIND_PROTECT) && (site.nProtect != -1) && ((site.nProtect & 6) == 6)) {

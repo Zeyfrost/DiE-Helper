@@ -30,6 +30,8 @@ static const qint32 N_SCORE_ENCODED = 50;   // decoded text must reach this ...
 static const qint32 N_SCORE_ROLLING = 60;   // (rolling XOR has 256 keys per start: stricter)
 static const qint32 N_SCORE_ADVANTAGE = 15; // ... and beat the raw bytes read as text by this much
 static const qint32 N_SCORE_RAW_MAX = 30;   // raw bytes that already read like a string are plain data, not an encoded string
+static const qint32 N_NEIGHBOUR_MAX = 40;   // characters of the text before that are read
+static const qint32 N_SCORE_NEIGHBOUR = 40;
 static const qint32 N_STACK_BONUS = 20;     // a string built byte by byte on the stack is strong evidence by itself
 // short text ended by its own encoded NUL ("[-] wrong key\n" xor 0x5A ends with 0x5A): a lower score is enough when it reads
 // like words and its key ends at least two such strings in the file
@@ -1095,11 +1097,53 @@ static bool _isInside(const QMap<qint64, qint64> &mapRanges, qint64 nOffset)
     return nOffset < iter.value();
 }
 
-// pMapTerminated: where short text that ended with its own encoded NUL goes (its key is confirmed after the scan); null
-// when the run did not end that way
-static void _considerCandidate(const quint8 *pRaw, const QByteArray &baDecoded, qint64 nOffset, const QString &sMethod, qint32 nMinScore,
-                               QHash<qint64, CANDIDATE> *pMapBest, XBinary::_MEMORY_MAP *pMemoryMap, QHash<qint64, CANDIDATE> *pMapTerminated = nullptr)
+// Texts stored back to back, each with its own key: with one key the end of the text before it can read as characters too
+// ("...Dcannot open the file"). The text before ends with its own key (its encoded NUL), and that key makes it readable.
+// Returns how many bytes belong to it. nBefore: how many bytes there are in front of pRaw
+static qint32 _neighbourLength(const quint8 *pRaw, const QByteArray &baDecoded, bool bIsAdd, qint32 nBefore)
 {
+    for (qint32 i = baDecoded.size() - N_MIN_ENCODED_LENGTH; i > 0; i--) {
+        const quint8 nZero = pRaw[i - 1];
+        QByteArray baBefore;
+
+        for (qint32 j = i - 2; (j >= -nBefore) && (i - j <= N_NEIGHBOUR_MAX); j--) {
+            const quint8 nByte = bIsAdd ? (quint8)(pRaw[j] - nZero) : (quint8)(pRaw[j] ^ nZero);
+
+            if (!_isTextByte(nByte)) {
+                break;
+            }
+
+            baBefore.prepend((char)nByte);
+        }
+
+        if ((baBefore.size() >= N_MIN_ENCODED_LENGTH) && _quickLooksLikeText(baBefore)) {
+            const QString sBefore = QString::fromLatin1(baBefore);
+            const qint32 nScore = _scoreText(sBefore);
+
+            if ((nScore >= N_SCORE_NEIGHBOUR) && _readsLikeWords(sBefore) &&
+                (nScore >= _scoreText(QString::fromLatin1(baDecoded.left(i - 1).right(baBefore.size()))) + N_SCORE_ADVANTAGE)) {
+                return i;
+            }
+        }
+    }
+
+    return 0;
+}
+
+// pMapTerminated: where short text that ended with its own encoded NUL goes (its key is confirmed after the scan); null
+// when the run did not end that way. nBefore: bytes in front of pRaw where a text with another key may end, -1: do not look
+static void _considerCandidate(const quint8 *pRaw, const QByteArray &baDecoded, qint64 nOffset, const QString &sMethod, qint32 nMinScore,
+                               QHash<qint64, CANDIDATE> *pMapBest, XBinary::_MEMORY_MAP *pMemoryMap, QHash<qint64, CANDIDATE> *pMapTerminated = nullptr, qint32 nBefore = -1)
+{
+    if (nBefore >= 0) {
+        const qint32 nNeighbour = _neighbourLength(pRaw, baDecoded, sMethod.startsWith(QString("add ")), nBefore);
+
+        if (nNeighbour) {
+            _considerCandidate(pRaw + nNeighbour, baDecoded.mid(nNeighbour), nOffset + nNeighbour, sMethod, nMinScore, pMapBest, pMemoryMap, pMapTerminated);
+            return;
+        }
+    }
+
     if (!_isDiverse(baDecoded) || !_quickLooksLikeText(baDecoded)) {
         return;
     }
@@ -1199,7 +1243,7 @@ static void _bruteForceTable(const QByteArray &baData, qint64 nBaseOffset, const
                                      ((i + 1 >= nSize) || (pData[i + 1] == 0) || (pData[i + 1] == nZeroRaw) || !_isPrintableByte(pData[i + 1]));
 
                 _considerCandidate(pData + nRunStart, baDecoded, nBaseOffset + nRunStart, sMethod, N_SCORE_ENCODED, pMapBest, pMemoryMap,
-                                   bKeyEnd ? pMapTerminated : nullptr);
+                                   bKeyEnd ? pMapTerminated : nullptr, pMapTerminated ? nRunStart : -1);
             }
 
             nRunStart = i + 1;

@@ -44,6 +44,13 @@ static const qint64 N_TIMER_BODY = 0x30;        // Linux: a function around rdts
 static const qint64 N_TRACE_EXEC = 0x600;       // Linux: bytes from ptrace(PTRACE_TRACEME) to the exec of a debugger's child
 static const qint64 N_TRACER_RANGE = 0x200;     // Linux: bytes from "TracerPid" to the call that reads its number
 static const qint64 N_STUB_MAX = 0x100;         // Linux: a function around a system call, this small, only passes it on
+// flattened code and virtual machines, measured on 1800 ordinary programs
+static const qint32 N_FLAT_STATES = 6;
+static const qint32 N_FLAT_BLOCK = 60;          // instructions of a block read for the next state
+static const qint64 N_FLAT_GAP = 0x1000;        // compares further apart belong to different code
+static const qint32 N_MACHINE_BACK = 72;        // bytes before a jump read for where its target comes from
+static const qint32 N_MACHINE_MIN = 5;          // fewer happen by accident in data
+static const qint32 N_MACHINE_MAX = 64;
 static const qint64 N_NEARBY = 0x100;          // bytes around a call searched for what belongs to it (ContextFlags, the ret byte...)
 
 // what the import is used for; for the Nt functions only the call with a debugger class says something.
@@ -592,10 +599,10 @@ private:
         return sResult;
     }
 
-    // Linux: "syscall" or "int 0x80", a call of the kernel
+    // Linux: "syscall", "int 0x80" or "call gs:[0x10]" (the C library's way on 32-bit), a call of the kernel
     bool _isSystemCall(const XDisasmAbstract::DISASM_RESULT &insn) const
     {
-        return m_input.bLinux && ((insn.nOpcode == X86_INS_SYSCALL) || ((insn.nOpcode == X86_INS_INT) && (insn.sOperands == QString("0x80"))));
+        return m_input.bLinux && ((insn.nOpcode == X86_INS_SYSCALL) || ((insn.nOpcode == X86_INS_INT) && (insn.sOperands == QString("0x80"))) || (!m_input.bIs64 && insn.bIsCall && insn.sOperands.contains(QString("gs:[0x10]"))));
     }
 
     // the registers a call does not keep; Linux passes arguments in rdi and rsi too
@@ -2083,7 +2090,8 @@ static void _addSystemCalls(const HelperCodeChecks::INPUT &input, DECODER *pDeco
         const char *pData = code.baData.constData();
 
         for (qint64 n = 1; n + 2 <= code.baData.size() - N_PAD; n++) {
-            const bool bCall = input.bIs64 ? (((quint8)pData[n] == 0x0F) && ((quint8)pData[n + 1] == 0x05)) : (((quint8)pData[n] == 0xCD) && ((quint8)pData[n + 1] == 0x80));
+            const bool bCall = input.bIs64 ? (((quint8)pData[n] == 0x0F) && ((quint8)pData[n + 1] == 0x05))
+                                            : ((((quint8)pData[n] == 0xCD) && ((quint8)pData[n + 1] == 0x80)) || (memcmp(pData + n, "\x65\xFF\x15\x10\0\0\0", 7) == 0));
 
             if (!bCall || pDecoder->before(b, n, 32).isEmpty()) {
                 continue;
@@ -4053,6 +4061,269 @@ QSet<XADDR> HelperCodeChecks::reach(const INPUT &input, XADDR nAddress, qint32 n
     }
 
     return setResult;
+}
+
+// the registers inside the brackets of a memory operand
+static QList<qint32> _addressRegisters(const QString &sOperand)
+{
+    QList<qint32> listResult;
+    const qint32 nOpen = sOperand.indexOf(QChar('['));
+
+    for (const QString &sPart : sOperand.mid(nOpen + 1, sOperand.indexOf(QChar(']')) - nOpen - 1).split(QChar(' '), Qt::SkipEmptyParts)) {
+        const qint32 nFamily = _family(sPart.section(QChar('*'), 0, 0));
+
+        if (nFamily != -1) {
+            listResult.append(nFamily);
+        }
+    }
+
+    return listResult;
+}
+
+// Flattened control flow: "cmp state, K1; je block", and the block sets the state to K2, another number of the same group.
+// Random numbers: programs that translate error codes or device numbers do the same with numbers that share their upper or
+// lower half, and readers of file formats with numbers that are text. nStates: how many numbers lead on to another one
+static void _findFlattened(const HelperCodeChecks::INPUT &input, DECODER *pDecoder, HelperCodeChecks::OBFUSCATION *pResult)
+{
+    struct COMPARE {
+        qint64 nPos;
+        quint32 nValue;
+        qint64 nTarget;  // where the code goes on when the state is this number
+    };
+
+    for (qint32 b = 0; b < input.listCode.count(); b++) {
+        const HelperCodeChecks::CODE &code = input.listCode.at(b);
+        const char *pData = code.baData.constData();
+        const qint64 nSize = code.baData.size() - N_PAD;
+        QList<COMPARE> listCompares;
+
+        auto judge = [&]() {
+            QSet<quint32> setValues;
+
+            for (const COMPARE &compare : listCompares) {
+                setValues.insert(compare.nValue);
+            }
+
+            if (setValues.count() < N_FLAT_STATES) {
+                return;
+            }
+
+            QSet<quint32> setFrom;
+            QSet<quint32> setTo;  // many different ones: comparing interface ids leads to one error code again and again
+            QSet<quint32> setStates;
+
+            for (const COMPARE &compare : listCompares) {
+                qint64 nPos = compare.nTarget;
+                qint32 nJumps = 0;
+
+                for (qint32 i = 0; i < N_FLAT_BLOCK; i++) {
+                    const XDisasmAbstract::DISASM_RESULT insn = pDecoder->at(b, nPos);
+
+                    if (!insn.bIsValid || insn.bIsRet) {
+                        break;
+                    }
+
+                    if ((insn.nImmSize == 4) && ((insn.nOpcode == X86_INS_MOV) || (insn.nOpcode == X86_INS_CMP))) {
+                        const quint32 nValue = _readU32(pData + nPos + insn.nImmOffset);
+
+                        if ((insn.nOpcode == X86_INS_CMP) && setValues.contains(nValue)) {
+                            break;  // back at the place that chooses
+                        }
+
+                        if ((insn.nOpcode == X86_INS_MOV) && (nValue != compare.nValue) && setValues.contains(nValue)) {
+                            setFrom.insert(compare.nValue);
+                            setTo.insert(nValue);
+                            setStates.insert(compare.nValue);
+                            setStates.insert(nValue);
+                        }
+                    }
+
+                    nPos += insn.nSize;
+
+                    if (insn.bIsJmp && !insn.bIsCondJmp && (insn.relType != XDisasmAbstract::RELTYPE_JMP_COND)) {
+                        if ((insn.relType == XDisasmAbstract::RELTYPE_NONE) || (++nJumps > 2)) {
+                            break;
+                        }
+
+                        nPos = (qint64)(insn.nXrefToRelative - code.nAddress);
+                    }
+                }
+            }
+
+            QSet<quint32> setUpper;
+            QSet<quint32> setLower;
+            qint32 nText = 0;
+
+            for (quint32 nValue : setStates) {
+                setUpper.insert(nValue >> 16);
+                setLower.insert(nValue & 0xFFFF);
+                bool bText = true;
+
+                for (qint32 i = 0; i < 32; i += 8) {
+                    bText = bText && (((nValue >> i) & 0xFF) >= 0x20) && (((nValue >> i) & 0xFF) < 0x7F);
+                }
+
+                nText += bText ? 1 : 0;
+            }
+
+            const qint32 nStates = setStates.count();
+
+            if ((setFrom.count() >= N_FLAT_STATES) && (setTo.count() * 2 >= setFrom.count()) && (setFrom.count() * 5 >= setValues.count() * 3) && (setUpper.count() * 10 >= nStates * 9) &&
+                (setLower.count() * 10 >= nStates * 9) && (nText * 2 < nStates)) {
+                pResult->nFlattened = pResult->nStates ? pResult->nFlattened : (code.nAddress + listCompares.first().nPos);
+                pResult->nStates += setFrom.count();
+            }
+        };
+
+        for (qint64 n = 0; n + 16 <= nSize; n++) {
+            const quint8 nByte = (quint8)pData[n];
+            const quint8 nNext = (quint8)pData[n + 1];
+
+            if ((nByte != 0x3D) && ((nByte != 0x81) || ((nNext & 0x38) != 0x38))) {
+                continue;
+            }
+
+            const XDisasmAbstract::DISASM_RESULT insn = pDecoder->at(b, n);
+
+            if (!insn.bIsValid || (insn.nOpcode != X86_INS_CMP) || (insn.nImmSize != 4)) {
+                continue;
+            }
+
+            const quint32 nValue = _readU32(pData + n + insn.nImmOffset);
+
+            // no small numbers, and no simple ones (0x00800080)
+            const QSet<quint8> setBytes = {(quint8)nValue, (quint8)(nValue >> 8), (quint8)(nValue >> 16), (quint8)(nValue >> 24)};
+
+            if ((nValue < 0x100000) || (nValue >= 0xFFF00000) || (setBytes.count() < 3)) {
+                continue;
+            }
+
+            const XDisasmAbstract::DISASM_RESULT jump = pDecoder->at(b, n + insn.nSize);
+            const bool bEqual = jump.bIsValid && (jump.nOpcode == X86_INS_JE);
+
+            if (!bEqual && (!jump.bIsValid || (jump.nOpcode != X86_INS_JNE))) {
+                continue;
+            }
+
+            if (!listCompares.isEmpty() && (n - listCompares.last().nPos >= N_FLAT_GAP)) {
+                judge();
+                listCompares.clear();
+            }
+
+            listCompares.append({n, nValue, bEqual ? (qint64)(jump.nXrefToRelative - code.nAddress) : (n + insn.nSize + jump.nSize)});
+        }
+
+        judge();
+    }
+}
+
+// A virtual machine that hides its own instructions (VMProtect and others): the next instruction is read from memory, decoded
+// with a key held in a register, and decides where the code jumps. Ordinary interpreters jump by what they read as it is
+static void _findMachine(const HelperCodeChecks::INPUT &input, DECODER *pDecoder, HelperCodeChecks::OBFUSCATION *pResult)
+{
+    enum VALUE { VALUE_OTHER = 0, VALUE_READ, VALUE_DECODED };
+    const qint32 nStack = 4;
+
+    for (qint32 b = 0; b < input.listCode.count(); b++) {
+        const HelperCodeChecks::CODE &code = input.listCode.at(b);
+        const char *pData = code.baData.constData();
+        const qint64 nSize = code.baData.size() - N_PAD;
+
+        for (qint64 n = 1; (n + 8 <= nSize) && (pResult->nDecodedJumps < N_MACHINE_MAX); n++) {
+            const quint8 nNext = (quint8)pData[n + 1];
+
+            if (((quint8)pData[n] != 0xFF) || (((nNext & 0xF8) != 0xE0) && (nNext != 0x24))) {
+                continue;
+            }
+
+            const qint64 nJump = (input.bIs64 && (((quint8)pData[n - 1] & 0xF0) == 0x40)) ? (n - 1) : n;
+            const XDisasmAbstract::DISASM_RESULT jump = pDecoder->at(b, nJump);
+
+            if (!jump.bIsValid || !jump.bIsJmp) {
+                continue;
+            }
+
+            VALUE values[16] = {};
+            bool bFixed[16] = {};  // holds a number from the code: no changing key (Rust flips the top bit before a jump table)
+            auto best = [&](const QList<qint32> &listRegisters) {
+                VALUE result = VALUE_OTHER;
+
+                for (qint32 nRegister : listRegisters) {
+                    result = qMax(result, values[nRegister]);
+                }
+
+                return result;
+            };
+
+            for (const XDisasmAbstract::DISASM_RESULT &insn : pDecoder->before(b, nJump, N_MACHINE_BACK)) {
+                if (insn.bIsCall || insn.bIsJmp || insn.bIsCondJmp || insn.bIsRet) {
+                    std::fill(std::begin(values), std::end(values), VALUE_OTHER);
+                    std::fill(std::begin(bFixed), std::end(bFixed), false);
+                    continue;
+                }
+
+                const qint32 nTo = _family(_firstOperand(insn));
+                const QString sFrom = _secondOperand(insn);
+                const qint32 nFrom = _family(sFrom);
+                const bool bMemory = sFrom.contains(QChar('['));
+
+                if (nTo == -1) {
+                    continue;
+                }
+
+                const QList<qint32> listAddress = bMemory ? _addressRegisters(sFrom) : QList<qint32>();
+                // read through a register, not from the stack or a fixed place
+                const bool bRead = bMemory && !listAddress.isEmpty() && !listAddress.contains(nStack);
+
+                const bool bKeyFixed = (nFrom != -1) && (bFixed[nTo] || bFixed[nFrom]);
+                const bool bMove = (insn.nOpcode == X86_INS_MOV) || (insn.nOpcode == X86_INS_MOVABS);
+                bFixed[nTo] = bMove && !bMemory && ((nFrom == -1) || bFixed[nFrom]);
+
+                switch (insn.nOpcode) {
+                    case X86_INS_MOV:
+                    case X86_INS_MOVABS:
+                    case X86_INS_MOVZX:
+                    case X86_INS_MOVSX:
+                    case X86_INS_MOVSXD:
+                        values[nTo] = bMemory ? ((best(listAddress) == VALUE_DECODED) ? VALUE_DECODED : (bRead ? VALUE_READ : VALUE_OTHER)) : ((nFrom != -1) ? values[nFrom] : VALUE_OTHER);
+                        break;
+                    case X86_INS_XOR:
+                        if (bMemory) {
+                            values[nTo] = bRead ? VALUE_DECODED : VALUE_OTHER;
+                        } else if (nFrom != -1) {
+                            values[nTo] = ((nFrom != nTo) && (qMax(values[nTo], values[nFrom]) != VALUE_OTHER)) ? (bKeyFixed ? qMax(values[nTo], values[nFrom]) : VALUE_DECODED) : VALUE_OTHER;
+                        }
+                        break;
+                    case X86_INS_LEA: values[nTo] = best(listAddress); break;
+                    case X86_INS_ADD:
+                    case X86_INS_SUB: values[nTo] = (nFrom != -1) ? qMax(values[nTo], values[nFrom]) : values[nTo]; break;
+                    default: break;
+                }
+            }
+
+            const qint32 nTarget = _family(jump.sOperands);
+
+            if (((nTarget != -1) ? values[nTarget] : best(_addressRegisters(jump.sOperands))) == VALUE_DECODED) {
+                pResult->nMachine = pResult->nDecodedJumps ? pResult->nMachine : (code.nAddress + nJump);
+                pResult->nDecodedJumps++;
+            }
+        }
+    }
+}
+
+HelperCodeChecks::OBFUSCATION HelperCodeChecks::obfuscation(const INPUT &input)
+{
+    OBFUSCATION result = {};
+    DECODER decoder(input);
+
+    _findFlattened(input, &decoder, &result);
+    _findMachine(input, &decoder, &result);
+
+    if (result.nDecodedJumps < N_MACHINE_MIN) {
+        result.nDecodedJumps = 0;
+    }
+
+    return result;
 }
 
 QString HelperCodeChecks::protectToString(qint64 nProtect)

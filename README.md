@@ -62,7 +62,7 @@ bar, the plan beside a details panel, and the evidence list (collapsible).
     compressed or encrypted, also when only part of it is; an XOR key of 1 to 16 bytes is found and named), high-entropy sections, EP in last / RWX / non-first section, virtual-only and empty sections,
     raw << virtual size, imports rebuilt at run time (LoadLibrary+GetProcAddress only), PUSHAD / `call $+5` stubs,
     unusual section names, high-entropy overlay
-  - **Obfuscation:** dynamic API resolution, functions looked up by number, very few strings, elevated code entropy, decryption APIs, programs hidden in encoded form, encrypted data in data sections and in .NET resources,
+  - **Obfuscation:** dynamic API resolution, functions looked up by number, flattened code, virtual machines, very few strings, elevated code entropy, decryption APIs, programs hidden in encoded form, encrypted data in data sections and in .NET resources,
     **obfuscated .NET type/method names** (invisible / look-alike / 1-letter names, read from CLI metadata)
   - **Anti-analysis:** debugger, virtual machine and analysis-tool checks in native and .NET code, at their address. They
     count only when the program acts on the answer or the method has no normal use; others are listed as not confirmed.
@@ -208,7 +208,7 @@ Test samples: `_samples\build_samples.cmd` builds hello-world EXEs/DLLs (x86/x64
 sample, a program with debugger checks in its code (`antidebug_checks`, x86/x64), a .NET sample with obfuscated names, UPX-packed copies, renamed/scrambled UPX, a fake "unknown packer" and
 UPX on top of the LZMA blob packer (`make_blobpacker.py` makes the blob packers), a program with other programs hidden inside, and PyInstaller- and
 Electron-like programs (`make_wrapped_samples.py`), an AutoIt-like program (`make_autoit_sample.py`), and two Inno Setup
-installers when `ISCC` is set to Inno Setup's compiler (`ISCC.exe`). `_samples\build_anti_samples.cmd` and `build_anti_net_samples.cmd` build the anti-analysis test programs, `build_anti_elf_samples.cmd` (needs Zig) the Linux ones. `_samples\build_net_samples.cmd`
+installers when `ISCC` is set to Inno Setup's compiler (`ISCC.exe`). `_samples\build_anti_samples.cmd` and `build_anti_net_samples.cmd` build the anti-analysis test programs, `build_anti_elf_samples.cmd` (needs Zig) the Linux ones, `make_crypt_samples.py` (needs Zig) encrypted and obfuscated programs for both. `_samples\build_net_samples.cmd`
 (needs the .NET SDK) builds .NET single-file bundles, a Costura.Fody program, an assembly hidden in a resource and a
 program with scrambled names in interfaces, generics, properties and events.
 They are for scanning only.

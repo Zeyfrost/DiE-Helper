@@ -133,6 +133,16 @@ public:
     // the sites grouped into places: sites at most nGap bytes apart belong together (sites sorted by address)
     static QList<QList<SITE>> places(const QList<SITE> &listSites, qint64 nGap);
 
+    // code made hard to read on purpose
+    struct OBFUSCATION {
+        qint32 nStates;      // flattened control flow: blocks chosen by random numbers, each block sets the next number
+        XADDR nFlattened;    // the first place
+        qint32 nDecodedJumps;  // a virtual machine: jumps whose target is read from memory and decoded with a changing key
+        XADDR nMachine;      // the first of them
+    };
+
+    static OBFUSCATION obfuscation(const INPUT &input);
+
     static QString protectToString(qint64 nProtect);
 };
 
