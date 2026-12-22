@@ -45,6 +45,7 @@ bar, the plan beside a details panel, and the evidence list (collapsible).
   - *PACKED / PROTECTED: \<name\>* when DiE has a signature for the packer
   - *LIKELY PACKED - unknown packer* when it does not but the file evidence says so
   - *PROTECTED: Microsoft Warbird* for Windows files where only some functions are encrypted
+  - *PROTECTED: VMProtect* for .NET and 64-bit Linux programs, also when nothing is packed
   - an *OBFUSCATION: ...* / *ANTI-ANALYSIS: ...* line naming what was found
   - scores (packing, obfuscation/anti-analysis, 0-100), PE32/64, EXE/DLL, .NET, file entropy
 - **Section map:** the PE layout drawn to scale.
@@ -143,7 +144,7 @@ Results open in **Details**: tables with clickable *Location* cells, or a file r
 | **Find OEP** | Walks the unpacking stub with DiE's disassembler and ranks original-entry-point candidates: pushad/popad + far jmp, push/ret, `mov reg,imm; jmp reg`, `jmp [mem]`, jumps into virtual-only sections, UPX/NsPack/ASPack tails. Each comes with a confidence and the reason. |
 | **Decompress** | Unknown packers: tries NRV2B/D/E, LZMA, aPLib, zlib/deflate and LZNT1 on blobs the stub points at. Then either saves the raw data or **rebuilds a PE**: the data goes back into the image, spread over the following sections when needed, and the entry point is set to the best OEP. |
 | **Decrypt the code** | Reverses a simple decryption loop at the entry point (xor / add / sub / rol / ror), then removes the loader's section. |
-| **Strings** | Stack strings, XOR/ADD/ROL/rolling-XOR brute force, .NET user strings. **Readable copy** writes the decoded strings over their encoded bytes in a copy. |
+| **Strings** | Stack strings, XOR/ADD/ROL/rolling-XOR brute force, texts decrypted by the program's own routine (calculated, never run), .NET user strings. **Readable copy** writes the decoded strings over their encoded bytes in a copy. |
 | **API hashes** | ror13 / ror13+module / crc32 / djb2 / fnv1a / sdbm constants resolved against export names read from System32 DLLs. Also GetProcAddress/LoadLibrary call sites with their (stack-string) arguments. |
 | **.NET** | Obfuscated type/method names with readable aliases, obfuscator markers (ConfuserEx, Dotfuscator, SmartAssembly, Babel, Agile.NET, .NET Reactor, ...), encrypted/high-entropy method bodies, user strings. |
 | **.NET: extract / readable names / decrypt strings / decompile to C#** | *Extract carried files*: single-file bundle entries (compressed ones inflated), Costura.Fody files, resources (PE files to `assemblies\`). *Readable names*: a copy with every scrambled name replaced; the new metadata goes into a section of its own and the copy is read back before it is saved. *Decrypt strings*: a copy with the decrypted text in place of each call to the string decryptor. *Decompile to C#*: a C# project written by `ilspycmd` (install with `dotnet tool install -g ilspycmd`; found automatically or set in Options -> Helper). Tested: the decompiled C# of a renamed copy with interfaces, overrides, generics, properties and events compiles with no error. |
@@ -227,7 +228,7 @@ They are for scanning only.
 | Static unpack / PE surgery | `helperunpacker.*`, `helperpesurgery.*` |
 | UPX finishing for Decompress -> Rebuild (filter, relocations, imports, entry point, section table) | `helperupx.*` |
 | OEP finder / decompressor / PE rebuild | `helperoepfinder.*`, `helperdecompressor.*`, `helperrebuild.*` |
-| Strings / API hashes / .NET view | `helperstrings.*`, `helperapihash.*`, `helpernetinfo.*` |
+| Strings / calculator for the program's own decryption / API hashes / .NET view | `helperstrings.*`, `helperemulator.*`, `helperapihash.*`, `helpernetinfo.*` |
 | Library-function signatures (Sextant format, pack download) / Visual C++ runtime signatures from the local Visual Studio | `helperlibsigs.*` / `helpermsvcsigs.*` |
 | .NET metadata writer / extract, rename, decompile (adapted from vmpeel) | `helpernetmeta.*` / `helpernetclean.*` |
 | .NET string decryption (an IL interpreter, adapted from vmpeel) / PE image in memory for the writers | `helpercil.*` / `helperpeimage.*` |
