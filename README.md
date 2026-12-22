@@ -61,23 +61,12 @@ bar, the plan beside a details panel, and the evidence list (collapsible).
     compressed or encrypted, also when only part of it is; an XOR key of 1 to 16 bytes is found and named), high-entropy sections, EP in last / RWX / non-first section, virtual-only and empty sections,
     raw << virtual size, imports rebuilt at run time (LoadLibrary+GetProcAddress only), PUSHAD / `call $+5` stubs,
     unusual section names, high-entropy overlay
-  - **Obfuscation:** dynamic API resolution, **functions looked up by number** (with their names, also for unknown rotate formulas), very few strings, elevated code entropy, decryption APIs, programs hidden in encoded form, encrypted data in data sections and in .NET resources,
+  - **Obfuscation:** dynamic API resolution, functions looked up by number, very few strings, elevated code entropy, decryption APIs, programs hidden in encoded form, encrypted data in data sections and in .NET resources,
     **obfuscated .NET type/method names** (invisible / look-alike / 1-letter names, read from CLI metadata)
-  - **Anti-analysis:** checks **found in the code** at their address, each one confirmed twice: the question itself, and
-    either what the program does with the answer (it quits without a word, or mixes the answer into data) or a method that
-    has no ordinary use. Checks that are found but not confirmed are listed and never counted.
-    - *debugger*: IsDebuggerPresent, CheckRemoteDebuggerPresent, PEB.BeingDebugged / NtGlobalFlag / heap flags,
-      NtQueryInformationProcess, ThreadHideFromDebugger, the kernel debugger, debug registers, 0xCC scans, guard pages, the
-      trap flag, int 2Dh, ICEBP, invalid handles, the parent process, patched DbgUiRemoteBreakin, timing; also functions
-      looked up by name with GetProcAddress
-    - *virtual machine or sandbox*: CPUID, the VMware port, SIDT, VirtualBox / VMware / Sandboxie / Wine names
-    - *analysis tools*: process and window names (x64dbg, OllyDbg, WinDbg, Process Monitor, Wireshark...)
-    - the same in .NET code: Debugger.IsAttached, the Windows functions through P/Invoke, tool and VM names
-    - anti-debug APIs, injection APIs, window/process enumeration. **TLS callbacks** (code before EP) count only when their code checks for
-    a debugger or cannot be read; a compiler's own callbacks (MinGW, Rust, Visual C++) are only listed. Anti-debug
-    functions that are imported but never called are only listed
-  - **VirtualProtect & co.:** where the code calls it and with which protection; calls that make memory writable and
-    executable count a little, MinGW's start-up code (pseudo-relocations) is recognised and counts nothing
+  - **Anti-analysis:** debugger, virtual machine and analysis-tool checks in native and .NET code, at their address. They
+    count only when the program acts on the answer or the method has no normal use; others are listed as not confirmed.
+    Also anti-debug and injection APIs, and TLS callbacks that check for a debugger or cannot be read
+  - **VirtualProtect:** where the code calls it and with which protection
   - When the file is packed, facts that are just side effects of packing (few strings, GetProcAddress) are
     marked *expected while the file is packed* and do not count as obfuscation.
   - When the code is readable, dense data (pictures, compressed resources, the digital signature) and other weak
@@ -138,7 +127,7 @@ the TLS sample (callback neutralized), and clean/.NET files. Every unpacked resu
 sections and the same imports as the original program.
 
 ### Tools menus: static unpacking and deobfuscation (in the Packing tab)
-All analysis is static: no sample is ever run. Every tool reads the original and writes a new copy.
+Every tool reads the original and writes a new copy.
 The tools are grouped in four menus: **Unpack** (built-in unpack, Repair UPX, Decompress & rebuild, Decrypt the code, Find OEP, upx -d),
 **Decode** (Strings, API hashes, .NET view, library functions, readable copy, .NET extract / readable names / decrypt strings / decompile to C#, de4dot), **Repair PE** (PE edits on a copy) and **Export** (report, Ghidra / IDA scripts,
 signature, extraction, batch scan). Each entry says what it does; entries that do not apply to the file are greyed out.
@@ -218,10 +207,7 @@ Test samples: `_samples\build_samples.cmd` builds hello-world EXEs/DLLs (x86/x64
 sample, a program with debugger checks in its code (`antidebug_checks`, x86/x64), a .NET sample with obfuscated names, UPX-packed copies, renamed/scrambled UPX, a fake "unknown packer" and
 UPX on top of the LZMA blob packer (`make_blobpacker.py` makes the blob packers), a program with other programs hidden inside, and PyInstaller- and
 Electron-like programs (`make_wrapped_samples.py`), an AutoIt-like program (`make_autoit_sample.py`), and two Inno Setup
-installers when `ISCC` is set to Inno Setup's compiler (`ISCC.exe`). `_samples\build_anti_samples.cmd` builds the anti-analysis
-test programs (`src\anti`, each in a hostile and a harmless variant, with MSVC and optionally GCC and Clang; they are only
-scanned, never run), `_samples\build_anti_net_samples.cmd` the .NET ones; `anti_expected.json` and `anti_net_expected.json`
-say what must be found. `_samples\build_net_samples.cmd`
+installers when `ISCC` is set to Inno Setup's compiler (`ISCC.exe`). `_samples\build_anti_samples.cmd` and `build_anti_net_samples.cmd` build the anti-analysis test programs. `_samples\build_net_samples.cmd`
 (needs the .NET SDK) builds .NET single-file bundles, a Costura.Fody program, an assembly hidden in a resource and a
 program with scrambled names in interfaces, generics, properties and events.
 They are for scanning only.
@@ -245,7 +231,7 @@ They are for scanning only.
 | .NET metadata writer / extract, rename, decompile (adapted from vmpeel) | `helpernetmeta.*` / `helpernetclean.*` |
 | .NET string decryption (an IL interpreter, adapted from vmpeel) / PE image in memory for the writers | `helpercil.*` / `helperpeimage.*` |
 | Ghidra / IDA scripts | `helperannotate.*` |
-| Debugger, virtual machine and analysis-tool checks and VirtualProtect calls in the code, what a TLS callback's code reaches / the checks in .NET code / .NET method bodies | `helpercodechecks.*` / `helpernetchecks.*` / `helperil.*` |
+| Debugger, VM and tool checks: native / .NET / .NET method bodies | `helpercodechecks.*` / `helpernetchecks.*` / `helperil.*` |
 | Simple decryption loops at the entry point / YARA packer rules | `helperstubdecrypt.*` / `helperyara.*` |
 | Without a window (`--assist`) | `helperheadless.*` |
 | Programs hidden inside a file / PyInstaller, Electron, AutoIt, Inno Setup, NSIS / AutoIt script to text / shared file writing | `helperpayload.*` / `helperwrapper.*` / `helperautoit.*` / `helperfiles.*` |
