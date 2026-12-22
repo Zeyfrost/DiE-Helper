@@ -30,6 +30,11 @@ static const qint32 N_SCORE_ROLLING = 60;   // (rolling XOR has 256 keys per sta
 static const qint32 N_SCORE_ADVANTAGE = 15; // ... and beat the raw bytes read as text by this much
 static const qint32 N_SCORE_RAW_MAX = 30;   // raw bytes that already read like a string are plain data, not an encoded string
 static const qint32 N_STACK_BONUS = 20;     // a string built byte by byte on the stack is strong evidence by itself
+// short text ended by its own encoded NUL ("[-] wrong key\n" xor 0x5A ends with 0x5A): a lower score is enough when it reads
+// like words and its key ends at least two such strings in the file
+static const qint32 N_SCORE_TERMINATED = 20;
+static const qint32 N_MIN_TERMINATED_LENGTH = 8;
+static const qint32 N_MIN_KEY_USES = 2;
 static const qint32 N_STACK_MAP_MAX = 4096;
 static const quint32 N_SCN_CNT_CODE = 0x00000020;  // IMAGE_SCN_CNT_CODE
 
@@ -52,6 +57,33 @@ static bool _isTextByte(quint8 nByte)
 static bool _isPrintableByte(quint8 nByte)
 {
     return (nByte >= 0x20) && (nByte <= 0x7E);
+}
+
+// a pair of lower-case letters that is common in English / API names; decoded noise has few of them
+static bool _isCommonPair(char cFirst, char cSecond)
+{
+    static const QVector<bool> listBigrams = []() {
+        const char *pszList = "th he in er an re on at en nd ti es or te of ed is it al ar st to nt ng se ha as ou io le ve co me de hi ri ro ic ne ea ra ce li ch "
+                              "ll be ma si om ur ca el ta la ns di fo ho pe ec pr no ct us ac ot il tr ly nc et ut ss so rs un lo wa ge ie wh ee wi em ad ol rt po "
+                              "we na ul ni ts mo ow pa im mi ai sh ir su id os iv ia am fi ci vi pl ig tu ev ld ry mp fe bl ab ty op ex ke fr oo av ag ap gr od sp "
+                              "rd do uc ov rm ep tt oc ef cu rn sc da cr cl qu ff ls va um pp up lu ht ru lt pi rc eg ck pt ak dl xe";
+        QVector<bool> listResult(26 * 26, false);
+
+        for (const char *p = pszList; p[0] && p[1]; p++) {
+            if ((p[0] >= 'a') && (p[0] <= 'z') && (p[1] >= 'a') && (p[1] <= 'z')) {
+                listResult[(p[0] - 'a') * 26 + (p[1] - 'a')] = true;
+                p++;
+            }
+        }
+
+        return listResult;
+    }();
+
+    if ((cFirst < 'a') || (cFirst > 'z') || (cSecond < 'a') || (cSecond > 'z')) {
+        return false;
+    }
+
+    return listBigrams.at((cFirst - 'a') * 26 + (cSecond - 'a'));
 }
 
 // 0..100: how much a piece of text looks like a real string (path, URL, API/DLL name, sentence) rather than random bytes
@@ -187,23 +219,6 @@ static qint32 _scoreText(const QString &sText)
 
     // Letter pairs that are common in English / API names; decoded noise has few of them
     {
-        static const QVector<bool> listBigrams = []() {
-            const char *pszList = "th he in er an re on at en nd ti es or te of ed is it al ar st to nt ng se ha as ou io le ve co me de hi ri ro ic ne ea ra ce li ch "
-                                  "ll be ma si om ur ca el ta la ns di fo ho pe ec pr no ct us ac ot il tr ly nc et ut ss so rs un lo wa ge ie wh ee wi em ad ol rt po "
-                                  "we na ul ni ts mo ow pa im mi ai sh ir su id os iv ia am fi ci vi pl ig tu ev ld ry mp fe bl ab ty op ex ke fr oo av ag ap gr od sp "
-                                  "rd do uc ov rm ep tt oc ef cu rn sc da cr cl qu ff ls va um pp up lu ht ru lt pi rc eg ck pt ak dl xe";
-            QVector<bool> listResult(26 * 26, false);
-
-            for (const char *p = pszList; p[0] && p[1]; p++) {
-                if ((p[0] >= 'a') && (p[0] <= 'z') && (p[1] >= 'a') && (p[1] <= 'z')) {
-                    listResult[(p[0] - 'a') * 26 + (p[1] - 'a')] = true;
-                    p++;
-                }
-            }
-
-            return listResult;
-        }();
-
         qint32 nPairs = 0;
         qint32 nCommonPairs = 0;
 
@@ -216,7 +231,7 @@ static qint32 _scoreText(const QString &sText)
             if (bLetter1 && bLetter2) {
                 nPairs++;
 
-                if (listBigrams.at((nChar1 - 'a') * 26 + (nChar2 - 'a'))) {
+                if (_isCommonPair((char)nChar1, (char)nChar2)) {
                     nCommonPairs++;
                 }
             }
@@ -890,8 +905,153 @@ static bool _isDiverse(const QByteArray &baDecoded)
     return nDistinct * 3 >= qMin(nLength, 30);
 }
 
+// reads like words: ordinary characters only, not periodic (tables), two or more words of 3+ letters that each have a vowel,
+// not mostly upper case, and letter pairs that are common in English. For short strings that _scoreText cannot judge
+static bool _readsLikeWords(const QString &sText)
+{
+    static const QString sAllowed = " \t\r\n.,:;/\\-_%()'\"!?@=&+#*<>[]";
+    const qint32 nLength = sText.length();
+
+    if (nLength < N_MIN_TERMINATED_LENGTH) {
+        return false;
+    }
+
+    for (QChar c : sText) {
+        if (!((c.unicode() < 0x80) && c.isLetterOrNumber()) && !sAllowed.contains(c)) {
+            return false;
+        }
+    }
+
+    for (qint32 nPeriod = 3; nPeriod <= 8; nPeriod++) {
+        if (nLength <= 2 * nPeriod) {
+            continue;
+        }
+
+        qint32 nSame = 0;
+
+        for (qint32 i = 0; i + nPeriod < nLength; i++) {
+            nSame += (sText.at(i) == sText.at(i + nPeriod)) ? 1 : 0;
+        }
+
+        if (nSame * 2 >= nLength - nPeriod) {
+            return false;
+        }
+    }
+
+    static const QRegularExpression regExpWord("[A-Za-z]{3,}");
+    static const QRegularExpression regExpVowel("[aeiouyAEIOUY]");
+    static const QRegularExpression regExpLetters("[A-Za-z]+");
+    qint32 nWords = 0;
+
+    for (QRegularExpressionMatchIterator iter = regExpWord.globalMatch(sText); iter.hasNext();) {
+        if (!iter.next().captured(0).contains(regExpVowel)) {
+            return false;
+        }
+
+        nWords++;
+    }
+
+    qint32 nLower = 0;
+    qint32 nUpper = 0;
+
+    for (QChar c : sText) {
+        nLower += c.isLower() ? 1 : 0;
+        nUpper += c.isUpper() ? 1 : 0;
+    }
+
+    if ((nWords < 2) || (nUpper > nLower)) {
+        return false;
+    }
+
+    qint32 nPairs = 0;
+    qint32 nCommon = 0;
+
+    for (QRegularExpressionMatchIterator iter = regExpLetters.globalMatch(sText); iter.hasNext();) {
+        const QByteArray baWord = iter.next().captured(0).toLower().toLatin1();
+
+        for (qint32 i = 0; i + 1 < baWord.size(); i++) {
+            nPairs++;
+            nCommon += _isCommonPair(baWord.at(i), baWord.at(i + 1)) ? 1 : 0;
+        }
+    }
+
+    return (nPairs >= 5) && (nCommon * 100 >= nPairs * 55);
+}
+
+// file ranges of PE structures (data directories, x64 unwind information): never strings, but their small numbers decode
+// to letters with some keys (MinGW's .xdata xor 0x66 reads "gbdcbeg6..."). Merged: start -> end
+static QMap<qint64, qint64> _structureRanges(XPE *pPE, XBinary::_MEMORY_MAP *pMemoryMap)
+{
+    QList<QPair<qint64, qint64>> listRanges;
+    const quint32 nCount = qMin<quint32>(pPE->getOptionalHeader_NumberOfRvaAndSizes(), 16);
+
+    for (quint32 i = 0; i < nCount; i++) {
+        if (i == XPE_DEF::S_IMAGE_DIRECTORY_ENTRY_SECURITY) {
+            continue;  // a file offset, outside the image
+        }
+
+        const XPE_DEF::IMAGE_DATA_DIRECTORY directory = pPE->getOptionalHeader_DataDirectory(i);
+        const qint64 nOffset = directory.VirtualAddress ? XBinary::relAddressToOffset(pMemoryMap, directory.VirtualAddress) : -1;
+
+        if ((nOffset != -1) && directory.Size) {
+            listRanges.append({nOffset, nOffset + (qint64)directory.Size});
+        }
+    }
+
+    // UNWIND_INFO: a 4-byte header, the unwind codes (an even number of 2-byte slots), then a handler RVA (+ its data)
+    // or a chained RUNTIME_FUNCTION
+    if (pPE->is64()) {
+        const QList<XPE_DEF::S_IMAGE_RUNTIME_FUNCTION_ENTRY> listFunctions = pPE->getExceptionsList(pMemoryMap);
+
+        for (const XPE_DEF::S_IMAGE_RUNTIME_FUNCTION_ENTRY &entry : listFunctions) {
+            if (!entry.UnwindInfoAddress || (entry.UnwindInfoAddress & 1)) {
+                continue;
+            }
+
+            const qint64 nOffset = XBinary::relAddressToOffset(pMemoryMap, entry.UnwindInfoAddress);
+
+            if (nOffset == -1) {
+                continue;
+            }
+
+            const quint8 nFlags = pPE->read_uint8(nOffset) >> 3;
+            qint64 nSize = 4 + 2 * ((pPE->read_uint8(nOffset + 2) + 1) & ~1);
+            nSize += (nFlags & 4) ? 12 : ((nFlags & 3) ? 4 : 0);
+            listRanges.append({nOffset, nOffset + nSize});
+        }
+    }
+
+    std::sort(listRanges.begin(), listRanges.end());
+    QMap<qint64, qint64> mapResult;
+
+    for (const QPair<qint64, qint64> &range : listRanges) {
+        if (!mapResult.isEmpty() && (range.first <= std::prev(mapResult.end()).value())) {
+            std::prev(mapResult.end()).value() = qMax(std::prev(mapResult.end()).value(), range.second);
+        } else {
+            mapResult.insert(range.first, range.second);
+        }
+    }
+
+    return mapResult;
+}
+
+static bool _isInside(const QMap<qint64, qint64> &mapRanges, qint64 nOffset)
+{
+    QMap<qint64, qint64>::const_iterator iter = mapRanges.upperBound(nOffset);
+
+    if (iter == mapRanges.constBegin()) {
+        return false;
+    }
+
+    --iter;
+
+    return nOffset < iter.value();
+}
+
+// pMapTerminated: where short text that ended with its own encoded NUL goes (its key is confirmed after the scan); null
+// when the run did not end that way
 static void _considerCandidate(const quint8 *pRaw, const QByteArray &baDecoded, qint64 nOffset, const QString &sMethod, qint32 nMinScore,
-                               QHash<qint64, CANDIDATE> *pMapBest, XBinary::_MEMORY_MAP *pMemoryMap)
+                               QHash<qint64, CANDIDATE> *pMapBest, XBinary::_MEMORY_MAP *pMemoryMap, QHash<qint64, CANDIDATE> *pMapTerminated = nullptr)
 {
     if (!_isDiverse(baDecoded) || !_quickLooksLikeText(baDecoded)) {
         return;
@@ -918,14 +1078,16 @@ static void _considerCandidate(const quint8 *pRaw, const QByteArray &baDecoded, 
 
     QString sText = QString::fromLatin1(baDecoded);
     qint32 nScore = _scoreText(sText);
+    const bool bTerminated = pMapTerminated && (nScore < nMinScore) && (nScore >= N_SCORE_TERMINATED) && _readsLikeWords(sText);
 
-    if (nScore < nMinScore) {
+    if ((nScore < nMinScore) && !bTerminated) {
         return;
     }
 
-    QHash<qint64, CANDIDATE>::iterator iter = pMapBest->find(nOffset);
+    QHash<qint64, CANDIDATE> *pMap = bTerminated ? pMapTerminated : pMapBest;
+    QHash<qint64, CANDIDATE>::iterator iter = pMap->find(nOffset);
 
-    if ((iter != pMapBest->end()) && (iter.value().record.nScore >= nScore)) {
+    if ((iter != pMap->end()) && (iter.value().record.nScore >= nScore)) {
         return;
     }
 
@@ -952,11 +1114,12 @@ static void _considerCandidate(const quint8 *pRaw, const QByteArray &baDecoded, 
     candidate.record.sString = sText;
     candidate.record.nScore = nScore;
     candidate.nLength = nLength;
-    pMapBest->insert(nOffset, candidate);
+    pMap->insert(nOffset, candidate);
 }
 
+// pMapTerminated (XOR / ADD keys, whose NUL encodes to nZeroRaw): the short strings this key ends with its own NUL
 static void _bruteForceTable(const QByteArray &baData, qint64 nBaseOffset, const quint8 *pTable, quint8 nZeroRaw, const QString &sMethod, QHash<qint64, CANDIDATE> *pMapBest,
-                             XBinary::_MEMORY_MAP *pMemoryMap)
+                             XBinary::_MEMORY_MAP *pMemoryMap, QHash<qint64, CANDIDATE> *pMapTerminated = nullptr)
 {
     bool bText[256];
 
@@ -983,7 +1146,13 @@ static void _bruteForceTable(const QByteArray &baData, qint64 nBaseOffset, const
                     baDecoded[j] = (char)pTable[pData[nRunStart + j]];
                 }
 
-                _considerCandidate(pData + nRunStart, baDecoded, nBaseOffset + nRunStart, sMethod, N_SCORE_ENCODED, pMapBest, pMemoryMap);
+                // ended by the encoded NUL (not a raw 0) after a hard start, and that NUL is not inside plain text
+                // (in a regular expression, "\" = 0x5C is key 0x5C's NUL)
+                const bool bKeyEnd = pMapTerminated && !bSoftStart && (i < nSize) && nZeroRaw && (pData[i] == nZeroRaw) &&
+                                     ((i + 1 >= nSize) || (pData[i + 1] == 0) || (pData[i + 1] == nZeroRaw) || !_isPrintableByte(pData[i + 1]));
+
+                _considerCandidate(pData + nRunStart, baDecoded, nBaseOffset + nRunStart, sMethod, N_SCORE_ENCODED, pMapBest, pMemoryMap,
+                                   bKeyEnd ? pMapTerminated : nullptr);
             }
 
             nRunStart = i + 1;
@@ -1046,8 +1215,9 @@ static void _bruteForceRolling(const QByteArray &baData, qint64 nBaseOffset, QHa
     }
 }
 
+// pMapTerminated: per method ("xor 0x5A"), the short strings that method ends with its own encoded NUL
 static void _bruteForceRegion(const QByteArray &baData, qint64 nBaseOffset, QHash<qint64, CANDIDATE> *pMapBest, XBinary::_MEMORY_MAP *pMemoryMap,
-                              XBinary::PDSTRUCT *pPdStruct)
+                              QHash<QString, QHash<qint64, CANDIDATE>> *pMapTerminated, XBinary::PDSTRUCT *pPdStruct)
 {
     quint8 table[256];
 
@@ -1057,7 +1227,8 @@ static void _bruteForceRegion(const QByteArray &baData, qint64 nBaseOffset, QHas
             table[i] = (quint8)(i ^ nKey);
         }
 
-        _bruteForceTable(baData, nBaseOffset, table, (quint8)nKey, QString("xor %1").arg(_hex2(nKey)), pMapBest, pMemoryMap);
+        const QString sMethod = QString("xor %1").arg(_hex2(nKey));
+        _bruteForceTable(baData, nBaseOffset, table, (quint8)nKey, sMethod, pMapBest, pMemoryMap, &(*pMapTerminated)[sMethod]);
     }
 
     // ADD K (0x80 is the same as XOR 0x80)
@@ -1070,7 +1241,8 @@ static void _bruteForceRegion(const QByteArray &baData, qint64 nBaseOffset, QHas
             table[i] = (quint8)((i + nKey) & 0xFF);
         }
 
-        _bruteForceTable(baData, nBaseOffset, table, (quint8)((256 - nKey) & 0xFF), QString("add %1").arg(_hex2(nKey)), pMapBest, pMemoryMap);
+        const QString sMethod = QString("add %1").arg(_hex2(nKey));
+        _bruteForceTable(baData, nBaseOffset, table, (quint8)((256 - nKey) & 0xFF), sMethod, pMapBest, pMemoryMap, &(*pMapTerminated)[sMethod]);
     }
 
     // ROL N (ROR N == ROL 8-N)
@@ -1250,7 +1422,9 @@ HelperStrings::RESULT HelperStrings::recover(const QString &sFileName, XBinary::
 
             // packed/odd layouts: one RWX section holds everything
             const QList<REGION> &listRegions = listData.isEmpty() ? listAll : listData;
+            const QMap<qint64, qint64> mapStructures = _structureRanges(&pe, &memoryMap);
             QHash<qint64, CANDIDATE> mapBest;
+            QHash<QString, QHash<qint64, CANDIDATE>> mapTerminated;
             qint64 nBudget = N_BRUTE_SCAN_MAX;
 
             for (qint32 i = 0; (i < listRegions.count()) && (nBudget > 0) && XBinary::isPdStructNotCanceled(pPdStruct); i++) {
@@ -1261,8 +1435,42 @@ HelperStrings::RESULT HelperStrings::recover(const QString &sFileName, XBinary::
                     continue;
                 }
 
-                _bruteForceRegion(baData, listRegions.at(i).nOffset, &mapBest, &memoryMap, pPdStruct);
+                _bruteForceRegion(baData, listRegions.at(i).nOffset, &mapBest, &memoryMap, &mapTerminated, pPdStruct);
                 nBudget -= baData.size();
+            }
+
+            // short strings ended by their own encoded NUL count when their key ends two or more of them; where two keys
+            // decode the same bytes (the encoded "\n" ends a string for another key too), the key that ends the most wins
+            {
+                QList<QString> listKeys = mapTerminated.keys();
+
+                std::sort(listKeys.begin(), listKeys.end(), [&](const QString &sKey1, const QString &sKey2) {
+                    const qint32 nCount1 = mapTerminated.value(sKey1).count();
+                    const qint32 nCount2 = mapTerminated.value(sKey2).count();
+                    return (nCount1 != nCount2) ? (nCount1 > nCount2) : (sKey1 < sKey2);
+                });
+
+                QSet<qint64> stTaken;
+
+                for (const QString &sKey : listKeys) {
+                    const QHash<qint64, CANDIDATE> &mapKey = mapTerminated[sKey];
+
+                    if (mapKey.count() < N_MIN_KEY_USES) {
+                        continue;
+                    }
+
+                    for (QHash<qint64, CANDIDATE>::const_iterator iter = mapKey.constBegin(); iter != mapKey.constEnd(); ++iter) {
+                        if (stTaken.contains(iter.key())) {
+                            continue;
+                        }
+
+                        stTaken.insert(iter.key());
+
+                        if (!mapBest.contains(iter.key()) || (mapBest.value(iter.key()).record.nScore < iter.value().record.nScore)) {
+                            mapBest.insert(iter.key(), iter.value());
+                        }
+                    }
+                }
             }
 
             // overlapping decodes of the same bytes (another key on a tail of the string): keep the best one
@@ -1280,6 +1488,11 @@ HelperStrings::RESULT HelperStrings::recover(const QString &sFileName, XBinary::
 
             for (qint32 i = 0; i < listCandidates.count(); i++) {
                 const CANDIDATE &candidate = listCandidates.at(i);
+
+                if (_isInside(mapStructures, candidate.record.nOffset)) {
+                    continue;  // PE structures are never strings
+                }
+
                 qint64 nStart = candidate.record.nOffset;
                 qint64 nEnd = nStart + candidate.nLength;
                 bool bOverlap = false;

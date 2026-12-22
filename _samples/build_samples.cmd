@@ -14,6 +14,7 @@ call "%VCB%\vcvars32.bat" >nul || exit /b 1
 cl /nologo /O1 /MT src\hello.c /Fo:hello32.obj /Fe:hello32.exe || exit /b 1
 cl /nologo /O1 /MT /LD src\hello_dll.c /Fo:hello_dll32.obj /Fe:hello_dll32.dll || exit /b 1
 cl /nologo /O1 /MT src\strings_hash.c /Fo:strings_hash32.obj /Fe:strings_hash32.exe || exit /b 1
+cl /nologo /O1 /MT src\antidebug_checks.c /Fo:antidebug_checks32.obj /Fe:antidebug_checks32.exe || exit /b 1
 rc /nologo /fo hello_res32.res src\hello_res.rc || exit /b 1
 cl /nologo /O1 /MT src\hello.c hello_res32.res /Fo:hello_res32.obj /Fe:hello_res32.exe || exit /b 1
 endlocal
@@ -23,6 +24,7 @@ cl /nologo /O1 /MT src\hello.c /Fo:hello64.obj /Fe:hello64.exe || exit /b 1
 cl /nologo /O1 /MT /LD src\hello_dll.c /Fo:hello_dll64.obj /Fe:hello_dll64.dll || exit /b 1
 cl /nologo /O1 /MT src\obfusc_native.c /Fo:obfusc_native64.obj /Fe:obfusc_native64.exe || exit /b 1
 cl /nologo /O1 /MT src\strings_hash.c /Fo:strings_hash64.obj /Fe:strings_hash64.exe || exit /b 1
+cl /nologo /O1 /MT src\antidebug_checks.c /Fo:antidebug_checks64.obj /Fe:antidebug_checks64.exe || exit /b 1
 rc /nologo /fo hello_res64.res src\hello_res.rc || exit /b 1
 cl /nologo /O1 /MT src\hello.c hello_res64.res /Fo:hello_res64.obj /Fe:hello_res64.exe || exit /b 1
 rem a program that carries other programs (the hello builds), and script programs in a wrapper

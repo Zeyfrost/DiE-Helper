@@ -167,9 +167,11 @@ int HelperHeadless::run(const QStringList &listArguments)
                              .arg(payload.nOffset, 0, 16));
     }
 
-    // why: the signs behind the verdict, strongest first (neutral facts are left out)
+    // why: the signs behind the verdict, strongest first (neutral facts are left out, except the code test and the checks
+    // found but not confirmed)
     for (const HelperEvidence::INDICATOR &indicator : assistant.getOriginalState().verdict.listIndicators) {
-        if ((indicator.nWeight > 0 && (indicator.category != HelperEvidence::CATEGORY_INFO)) || (indicator.sId == QString("code_test"))) {
+        if ((indicator.nWeight > 0 && (indicator.category != HelperEvidence::CATEGORY_INFO)) || (indicator.sId == QString("code_test")) ||
+            indicator.sId.endsWith(QString("_questions"))) {
             listLines.append(QString("Sign: %1 | %2 | %3 | %4 | %5")
                                  .arg(HelperEvidence::categoryToString(indicator.category))
                                  .arg(indicator.nWeight)

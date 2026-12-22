@@ -40,6 +40,8 @@ set(HELPER_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/helperpeimage.h
     ${CMAKE_CURRENT_LIST_DIR}/helpercil.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helpercil.h
+    ${CMAKE_CURRENT_LIST_DIR}/helpercodechecks.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helpercodechecks.h
     ${CMAKE_CURRENT_LIST_DIR}/helperfiles.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperfiles.h
     ${CMAKE_CURRENT_LIST_DIR}/helperpayload.cpp

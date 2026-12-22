@@ -1,0 +1,78 @@
+{
+  "about": "What DiE-Helper must report for the programs built by build_anti_samples.cmd (anti\\<family>_<h|b>_<compiler>.exe/.dll). Hostile builds (_h): every check below confirmed (the name appears in a confirmed anti-analysis sign). Benign builds (_b): no debugger check confirmed; the checks may be listed as debug helpers. not_on: builds where the compiler cannot express the check.",
+  "compilers": ["msvc32", "msvc64", "gcc32", "gcc64", "clang32", "clang64"],
+  "families": {
+    "anti_flags": {
+      "ext": "exe",
+      "confirmed": [
+        {"name": "IsDebuggerPresent"},
+        {"name": "CheckRemoteDebuggerPresent"},
+        {"name": "PEB.BeingDebugged"},
+        {"name": "heap flags"},
+        {"name": "ProcessDebugPort"},
+        {"name": "SystemKernelDebuggerInformation"},
+        {"name": "ThreadHideFromDebugger"},
+        {"name": "PEB.NtGlobalFlag"},
+        {"name": "ProcessDebugObjectHandle"},
+        {"name": "ProcessDebugFlags"},
+        {"name": "KdDebuggerEnabled"}
+      ]
+    },
+    "anti_objects": {
+      "ext": "exe",
+      "confirmed": [
+        {"name": "OutputDebugString"},
+        {"name": "invalid handle", "not_on": ["gcc32", "gcc64", "clang32", "clang64"]},
+        {"name": "DBG_CONTROL_C", "not_on": ["gcc32", "gcc64", "clang32", "clang64"]},
+        {"name": "BlockInput"},
+        {"name": "NtYieldExecution"},
+        {"name": "parent process"},
+        {"name": "DebugObject"},
+        {"name": "DbgUiRemoteBreakin"}
+      ]
+    },
+    "anti_hw": {
+      "ext": "exe",
+      "confirmed": [
+        {"name": "debug registers"},
+        {"name": "0xCC scan"},
+        {"name": "PAGE_GUARD"},
+        {"name": "trap flag"},
+        {"name": "int 2Dh", "not_on": ["msvc64"]},
+        {"name": "ICEBP", "not_on": ["msvc64"]}
+      ]
+    },
+    "anti_timing": {
+      "ext": "exe",
+      "confirmed": [
+        {"name": "rdtsc"},
+        {"name": "QueryPerformanceCounter"},
+        {"name": "GetTickCount"}
+      ]
+    },
+    "anti_vm": {
+      "ext": "exe",
+      "confirmed": [
+        {"name": "hypervisor bit"},
+        {"name": "hypervisor vendor"},
+        {"name": "SIDT"},
+        {"name": "VMware backdoor", "not_on": ["msvc64"]},
+        {"name": "VirtualBox"},
+        {"name": "VMware"},
+        {"name": "SbieDll"},
+        {"name": "wine_get_unix_file_name"},
+        {"name": "x64dbg"},
+        {"name": "OLLYDBG"}
+      ]
+    },
+    "anti_dll": {
+      "ext": "dll",
+      "confirmed": [
+        {"name": "CheckRemoteDebuggerPresent -> quits"},
+        {"name": "runs when the DLL is loaded"},
+        {"name": "before the entry point"},
+        {"name": "PEB.BeingDebugged"}
+      ]
+    }
+  }
+}

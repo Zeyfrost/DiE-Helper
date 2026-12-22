@@ -13,6 +13,7 @@
 static const qint32 N_ENTRY_BYTES = 16;      // bytes at the entry point the scripts compare before changing anything
 static const qint32 N_MAX_COMMENT = 240;     // characters of one recovered string kept in a comment
 static const qint32 N_MAX_LABEL = 200;
+static const qint64 N_CODE_CHECKS_MAX = 32 * 1024 * 1024;  // code read for the debugger checks
 
 bool HelperAnnotate::readHeader(const QString &sFileName, INPUT *pInput, QString *psError)
 {
@@ -57,6 +58,8 @@ bool HelperAnnotate::readHeader(const QString &sFileName, INPUT *pInput, QString
             }
         }
     }
+
+    pInput->listCodeChecks = HelperCodeChecks::find(HelperCodeChecks::read(&pe, N_CODE_CHECKS_MAX));
 
     file.close();
 
@@ -267,6 +270,45 @@ QList<HelperAnnotate::ANNOTATION> HelperAnnotate::build(const INPUT &input, qint
         addComment(&at(nRVA), tr("API hash 0x%1 (%2) = %3").arg(hit.nHash, 8, 16, QChar('0')).arg(hit.sAlgorithm, sApi));
     }
 
+    for (const HelperCodeChecks::SITE &site : input.listCodeChecks) {
+        quint32 nRVA = 0;
+
+        if (!toRva(site.nAddress, &nRVA)) {
+            continue;
+        }
+
+        QString sComment;
+
+        if (site.kind == HelperCodeChecks::KIND_DEBUGGER_API) {
+            sComment = tr("debugger check: %1").arg(site.sWhat);
+        } else if (site.kind == HelperCodeChecks::KIND_PEB_FLAG) {
+            sComment = tr("debugger check: reads %1").arg(site.sWhat);
+        } else if (site.kind == HelperCodeChecks::KIND_TIMING) {
+            sComment = tr("time measured: %1 (a debugger makes the code slow)").arg(site.sWhat);
+        } else if (site.kind == HelperCodeChecks::KIND_DEBUGGER_TRICK) {
+            sComment = tr("debugger check: %1").arg(site.sWhat);
+        } else if (site.kind == HelperCodeChecks::KIND_VM) {
+            sComment = tr("virtual machine check: %1").arg(site.sWhat);
+        } else if (site.kind == HelperCodeChecks::KIND_TOOL) {
+            sComment = tr("looks for analysis tools: %1").arg(site.sWhat);
+        }
+
+        if ((site.kind != HelperCodeChecks::KIND_PROTECT) && (site.reaction != HelperCodeChecks::REACTION_NONE)) {
+            sComment += tr(" -> %1 at 0x%2").arg(site.sReaction).arg(site.nReaction, 0, 16);
+        }
+
+        if (site.kind == HelperCodeChecks::KIND_PROTECT) {
+            const QString sProtect = HelperCodeChecks::protectToString(site.nProtect);
+            sComment = QString("%1(%2)").arg(site.sWhat, sProtect.isEmpty() ? QString("...") : sProtect);
+
+            if (site.bRuntime) {
+                sComment += tr(" - MinGW runtime start-up (pseudo-relocations)");
+            }
+        }
+
+        addComment(&at(nRVA), sComment);
+    }
+
     for (const HelperApiHash::CALLSITE &callSite : input.listCallSites) {
         quint32 nRVA = 0;
 
@@ -367,7 +409,8 @@ static QString _header(const HelperAnnotate::INPUT &input, const QList<HelperAnn
     QString sResult;
     sResult += QString("# DiE-Helper annotations for %1, made %2 (UTC).\n").arg(_asciiOnly(QFileInfo(input.sFileName).fileName()), QDateTime::currentDateTimeUtc().toString("yyyy-MM-dd HH:mm"));
     sResult += QString("# %1 name(s) and %2 comment(s) for %3: library functions, recovered strings, API hashes,\n").arg(nLabels).arg(nComments).arg(sTool);
-    sResult += "# GetProcAddress / LoadLibrary arguments, the entry point and TLS callbacks, all found statically by DiE-Helper.\n";
+    sResult += "# GetProcAddress / LoadLibrary arguments, debugger checks, VirtualProtect calls, the entry point and TLS callbacks,\n";
+    sResult += "# all found statically by DiE-Helper.\n";
     sResult += "# The script only adds names and comments to the database; it never changes bytes. It keeps names that are\n";
     sResult += "# already there (yours, or the tool's own library names) and adds the Helper's name as a comment instead.\n";
     sResult += "# Addresses are relative to the image base, so it fits any copy with the same layout (for example the\n";
@@ -381,9 +424,10 @@ QString HelperAnnotate::ghidraScript(const INPUT &input, const QList<ANNOTATION>
 {
     QString sResult =
         _header(input, listAnnotations, "Ghidra",
-                "# How to run: open the file in Ghidra, let the auto-analysis finish, then Window -> Script Manager ->\n"
-                "# \"Manage Script Directories\" (add this folder) and run it, or use \"Run Script\" on this file.\n"
-                "# Works with Jython (Ghidra's default Python) and PyGhidra. With PyGhidra only, add a line \"# @runtime PyGhidra\".\n"
+                "# How to run: open the file in Ghidra and let the auto-analysis finish. Put this script into your ghidra_scripts\n"
+                "# folder (or add its folder in Window -> Script Manager -> Manage Script Directories, ticked), click Refresh\n"
+                "# Script List, select it (category DiE-Helper) and click Run.\n"
+                "# Python in Ghidra 12 needs PyGhidra: start Ghidra with support\\pyghidraRun.bat. Older Ghidra runs it with Jython.\n"
                 "# @category DiE-Helper\n");
 
     sResult += "\nfrom ghidra.program.model.symbol import SourceType\n\n";

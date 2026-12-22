@@ -58,6 +58,19 @@ static bool _hasRwxSection(const HelperEvidence::RESULT &evidence)
     return false;
 }
 
+// the TLS callbacks are worth a step: their code checks for a debugger or could not be read. A compiler's own callbacks
+// (MinGW, Rust, Visual C++ thread_local: the evidence calls them a neutral fact) are part of the program and stay
+static bool _tlsCallbacksMatter(const HelperEvidence::RESULT &evidence)
+{
+    for (const HelperEvidence::INDICATOR &indicator : evidence.listIndicators) {
+        if (indicator.sId == QString("tls_callbacks")) {
+            return indicator.severity != HelperEvidence::SEVERITY_INFO;
+        }
+    }
+
+    return false;
+}
+
 static bool _hasAntiAnalysis(const HelperEvidence::RESULT &evidence, QStringList *pListTitles)
 {
     for (const HelperEvidence::INDICATOR &indicator : evidence.listIndicators) {
@@ -378,7 +391,7 @@ QList<HelperAssistant::STEP> HelperAssistant::_planCleanup(const STATE &state, b
 {
     QList<STEP> listResult;
     const HelperEvidence::RESULT &evidence = state.evidence;
-    bool bHasTls = !evidence.listTLSCallbacks.isEmpty();
+    bool bHasTls = _tlsCallbacksMatter(evidence);
 
     if (bAfterUnpack && !evidence.bIsNET) {
         // whether they apply is only known once the file is unpacked: "only if needed"
@@ -1793,6 +1806,12 @@ void HelperAssistant::_runCleanup(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
             return;
         }
 
+        if (!_tlsCallbacksMatter(state.evidence)) {
+            pStep->status = STEP_SKIPPED;
+            pStep->sResult = tr("Not needed: the %1 TLS callback(s) are the compiler's own; their code checks for no debugger.").arg(state.evidence.listTLSCallbacks.count());
+            return;
+        }
+
         if (m_options.tlsMode == TLS_LEAVE) {
             pStep->status = STEP_SKIPPED;
             pStep->sResult = tr("Left as is (your choice): %1 TLS callback(s) still run before the entry point.").arg(state.evidence.listTLSCallbacks.count());
@@ -2482,8 +2501,12 @@ void HelperAssistant::_addRemainingClues()
 
         QString sAdvice;
 
-        if (indicator.sId == QString("antidebug_imports")) {
+        if ((indicator.sId == QString("antidebug_imports")) || (indicator.sId == QString("antidebug_code"))) {
             sAdvice = tr("The program can still detect a debugger; the checks are in its code. When debugging it (in a VM), ScyllaHide hides the debugger.");
+        } else if (indicator.sId == QString("antivm_code")) {
+            sAdvice = tr("The program can still tell that it runs in a virtual machine; in one it may behave differently or do nothing.");
+        } else if (indicator.sId == QString("analysis_tools")) {
+            sAdvice = tr("The program still looks for analysis tools by name; renamed copies of the tools are not found.");
         } else if (indicator.sId == QString("timing_checks")) {
             sAdvice = tr("Timing checks can still notice single-stepping; prefer breakpoints over stepping through them.");
         } else if (indicator.sId == QString("dynamic_api_resolution")) {
@@ -2753,7 +2776,7 @@ QStringList HelperAssistant::_buildManualGuide(const STATE &state) const
 
         QStringList listAnti;
 
-        if (_hasAntiAnalysis(evidence, &listAnti) || !evidence.listTLSCallbacks.isEmpty()) {
+        if (_hasAntiAnalysis(evidence, &listAnti) || _tlsCallbacksMatter(evidence)) {
             listResult.append(tr("The file has anti-analysis tricks%1. Install ScyllaHide and enable it (Plugins -> ScyllaHide -> Options) before running, so the program "
                                  "cannot see the debugger.")
                                   .arg(listAnti.isEmpty() ? QString() : QString(" (%1)").arg(listAnti.mid(0, 3).join(", "))));

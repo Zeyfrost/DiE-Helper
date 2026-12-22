@@ -98,7 +98,8 @@ static qint32 _heuristicWeight(const QString &sReasons, qint32 nFull)
 // DiE rules that also match ordinary files: VMProtect's "DS" only counts bit instructions near the entry point, the
 // Warbird rule for drivers takes PAGEVRFY (the Driver Verifier's code) for a sign, and .NET Reactor "2.X-3.X" is only the
 // entry point every Delphi program starts with (Inno Setup's own setups among them). Doubtful when the code is readable
-// and the protector's own sections (or .NET code) are missing
+// and the protector's own sections (or .NET code) are missing. UPX is also claimed for sections that are only named UPX0 /
+// UPX1: the real one unpacks into a section that is writable and executable, and its code is not readable before
 static bool _isDoubtful(const XScanEngine::SCANSTRUCT &record, const HelperEvidence::RESULT &evidence)
 {
     if (!evidence.bCodeReadable || record.bIsHeuristic || record.bIsAHeuristic) {
@@ -108,11 +109,13 @@ static bool _isDoubtful(const XScanEngine::SCANSTRUCT &record, const HelperEvide
     static const QRegularExpression regExpWarbird("^(\\?g_Encry.*|PROTDATA|PAGEwx[1-6])$");
     bool bUnusual = false;
     bool bWarbird = false;
+    bool bUnpacksInto = false;
 
     for (const HelperEvidence::SECTION &section : evidence.listSections) {
         if (section.nIndex >= 0) {
             bUnusual = bUnusual || section.bIsUnusualName;
             bWarbird = bWarbird || regExpWarbird.match(section.sName).hasMatch();
+            bUnpacksInto = bUnpacksInto || (section.bWrite && section.bExecute);
         }
     }
 
@@ -126,6 +129,10 @@ static bool _isDoubtful(const XScanEngine::SCANSTRUCT &record, const HelperEvide
 
     if (record.sName.contains(".NET Reactor", Qt::CaseInsensitive)) {
         return !evidence.bIsNET && (record.sVersion == QString("2.X-3.X"));
+    }
+
+    if (record.sName.compare("UPX", Qt::CaseInsensitive) == 0) {
+        return !bUnpacksInto;
     }
 
     return false;
@@ -235,30 +242,42 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     }
 
     bool bWarbirdDoubtful = false;
+    bool bUpxDoubtful = false;
 
     for (const XScanEngine::SCANSTRUCT &record : listRecords) {
         if (!_isDoubtful(record, evidence)) {
             continue;
         }
 
+        const bool bUpx = (record.sName.compare("UPX", Qt::CaseInsensitive) == 0);
         bWarbirdDoubtful = bWarbirdDoubtful || record.sName.contains("Warbird", Qt::CaseInsensitive);
+        bUpxDoubtful = bUpxDoubtful || bUpx;
 
         for (HelperEvidence::INDICATOR &indicator : listDetections) {
             if (indicator.sTitle == QString("DiE: %1").arg(getRecordTitle(record))) {
                 indicator.severity = HelperEvidence::SEVERITY_LOW;
                 indicator.nWeight = N_WEIGHT_HEURISTIC_MINOR;
-                indicator.sDetails += tr(" (doubtful: the code is readable and the protector's own sections are missing)");
+                indicator.sDetails += bUpx ? tr(" (not UPX, only named like it)")
+                                           : tr(" (doubtful: the code is readable)");
             }
         }
     }
 
-    if (bWarbirdDoubtful) {
+    // DiE's heuristic repeats the same mistake from the section names
+    const QStringList listMistaken = (bWarbirdDoubtful ? QStringList({"Sections like Warbird"}) : QStringList()) +
+                                     (bUpxDoubtful ? QStringList({"Sections like UPX", "Sections collision (\"UPX\")"}) : QStringList());
+
+    if (!listMistaken.isEmpty()) {
         for (HelperEvidence::INDICATOR &indicator : listDetections) {
             const QStringList listReasons = indicator.sDetails.section(QString(" - signature "), 0, 0).split(QString(" + "), Qt::SkipEmptyParts);
 
-            if ((indicator.nWeight == N_WEIGHT_DETECTION_HEURISTIC) && listReasons.contains(QString("Sections like Warbird"))) {
-                QStringList listOther = listReasons;
-                listOther.removeAll(QString("Sections like Warbird"));
+            QStringList listOther = listReasons;
+
+            for (const QString &sMistaken : listMistaken) {
+                listOther.removeAll(sMistaken);
+            }
+
+            if ((indicator.nWeight == N_WEIGHT_DETECTION_HEURISTIC) && (listOther.count() < listReasons.count())) {
                 indicator.nWeight = qMin(N_WEIGHT_DETECTION_HEURISTIC,
                                          N_WEIGHT_HEURISTIC_MINOR + (listOther.isEmpty() ? 0 : _heuristicWeight(listOther.join(QString(" + ")), N_WEIGHT_DETECTION_HEURISTIC)));
                 indicator.severity = (indicator.nWeight < 15) ? HelperEvidence::SEVERITY_LOW : HelperEvidence::SEVERITY_MEDIUM;

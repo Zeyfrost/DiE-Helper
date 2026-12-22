@@ -1,8 +1,9 @@
 // DiE Helper (fork addition): annotation scripts for Ghidra and IDA. What the Helper found statically (library
 // functions, recovered strings, API-hash constants, GetProcAddress / LoadLibrary arguments, entry point, TLS
-// callbacks) is written as a Python script that puts names and comments into the user's own Ghidra or IDA
-// database. Addresses are RVAs, so the scripts fit any copy with the same layout (the work file and its .clean copy).
-// The scripts only label and comment; they never patch bytes. Nothing is executed here; no GUI code.
+// callbacks, debugger checks, VirtualProtect calls) is written as a Python script that puts names and comments
+// into the user's own Ghidra or IDA database. Addresses are RVAs, so the scripts fit any copy with the same layout
+// (the work file and its .clean copy). The scripts only label and comment; they never patch bytes. Nothing is
+// executed here; no GUI code.
 #ifndef HELPERANNOTATE_H
 #define HELPERANNOTATE_H
 
@@ -11,6 +12,7 @@
 #include <QStringList>
 
 #include "helperapihash.h"
+#include "helpercodechecks.h"
 #include "helperlibsigs.h"
 #include "helperstrings.h"
 
@@ -32,6 +34,7 @@ public:
         QList<HelperStrings::RECORD> listStrings;
         QList<HelperApiHash::HIT> listHashes;
         QList<HelperApiHash::CALLSITE> listCallSites;
+        QList<HelperCodeChecks::SITE> listCodeChecks;  // debugger checks and VirtualProtect calls (from the file itself)
     };
 
     struct ANNOTATION {
@@ -52,7 +55,7 @@ public:
         QStringList listLog;
     };
 
-    // Header facts (image base, size, entry point and its bytes, TLS callbacks); false if not a PE
+    // Header facts (image base, size, entry point and its bytes, TLS callbacks) and the code checks; false if not a PE
     static bool readHeader(const QString &sFileName, INPUT *pInput, QString *psError);
     // readHeader + strings, API hashes, library functions (for the Tools menu; the Assistant reuses its own results)
     static INPUT collect(const QString &sFileName, QStringList *pListLog, XBinary::PDSTRUCT *pPdStruct = nullptr);

@@ -723,6 +723,39 @@ QString HelperPackingView::_getIndicatorHtml(const HelperEvidence::INDICATOR &in
     } else if (indicator.sId == QString("installer")) {
         sMeaning = tr("A setup program: the EXE's own code is the installer's and says nothing about the program it installs. That program is among the files the "
                       "setup carries: Export -> Extract the program's files gets them, without installing anything.");
+    } else if (indicator.sId == QString("antidebug_questions")) {
+        sMeaning = tr("The code asks whether a debugger is attached, but nothing shows that it acts against one. Debug helpers ask, then break into "
+                      "the debugger or report it; Windows' own DLLs read the BeingDebugged field for the same reason. Listed for completeness, not "
+                      "counted as anti-debug.");
+    } else if (indicator.sId == QString("antidebug_code")) {
+        sMeaning = tr("The program checks for a debugger and acts against it. Each place found was confirmed by a second, independent fact: what the "
+                      "code does with the answer (it quits without a word, or mixes the answer into data so that a result quietly goes wrong), or a "
+                      "method that has no ordinary use (the NtGlobalFlag heap bits, ProcessDebugObjectHandle / ProcessDebugFlags, hiding a thread from "
+                      "the debugger, hardware-breakpoint and guard-page tests, int 2Dh, patching DbgUiRemoteBreakin...). Under a debugger the program "
+                      "may behave differently: hide the debugger (ScyllaHide) or read the code statically.");
+    } else if (indicator.sId == QString("antivm_questions")) {
+        sMeaning = tr("The code asks whether it runs in a virtual machine or a sandbox, but nothing shows that it acts on the answer. Installers, "
+                      "drivers and licence checks ask too. Listed for completeness, not counted.");
+    } else if (indicator.sId == QString("antivm_code")) {
+        sMeaning = tr("The program checks whether it runs in a virtual machine or a sandbox (CPUID, the VMware port, descriptor tables, VirtualBox "
+                      "or VMware files, keys and drivers, Sandboxie, Wine) and acts on the answer: it quits without a word, or the method has no "
+                      "other use. Malware does this to stay quiet in an analyst's VM: in a VM it may do nothing at all.");
+    } else if (indicator.sId == QString("analysis_tools_questions")) {
+        sMeaning = tr("The code looks for the name of an analysis tool (a debugger's window, a monitor's process), but nothing shows that it acts on "
+                      "the answer. Listed for completeness, not counted.");
+    } else if (indicator.sId == QString("analysis_tools")) {
+        sMeaning = tr("The program looks for analysis tools by process or window name (x64dbg, OllyDbg, WinDbg, Process Monitor, Wireshark...) and "
+                      "acts on what it finds: it quits without a word. Renamed tools (or a hiding plug-in) get past such checks.");
+    } else if ((indicator.sId == QString("tls_callbacks")) && (indicator.severity == HelperEvidence::SEVERITY_INFO)) {
+        sMeaning = tr("TLS callbacks run before the entry point. These ones do nothing suspicious: the code they reach makes no confirmed debugger "
+                      "check and their own code changes no memory protection. Compilers add such callbacks themselves (MinGW, Rust, Delphi, "
+                      "Visual C++ thread_local), so they are left as they are.");
+    } else if (indicator.sId == QString("tls_callbacks")) {
+        sMeaning = tr("TLS callbacks run before the entry point, before a debugger usually stops. Protections put debugger checks or unpacking code there. "
+                      "Set the debugger to stop on TLS callbacks (x64dbg: Options -> Preferences -> Events).");
+    } else if (indicator.sId == QString("memory_protect")) {
+        sMeaning = tr("VirtualProtect changes what a memory page allows (read, write, execute). Making memory writable and executable lets a program change its own "
+                      "code or run code it decrypted; hooks and JIT compilers do it too. MinGW programs call it at start-up to fix addresses, which means nothing.");
     } else if (indicator.sId == QString("script_wrapper")) {
         sMeaning = tr("The real program is a script; this EXE only starts it. Reading the EXE's own code shows nothing about what the program does: Export -> Extract the "
                       "program's files gets the scripts.");

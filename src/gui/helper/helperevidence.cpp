@@ -12,6 +12,7 @@
 #include <numeric>
 
 #include "helpercil.h"
+#include "helpercodechecks.h"
 #include "helperlibsigs.h"
 #include "helpernetclean.h"
 #include "helpernetinfo.h"
@@ -34,6 +35,9 @@ static const quint32 N_NET_MAX_METHODS = 0x40000;
 // the decryptor-call scan and the Costura probe read the whole assembly again: only up to this size when a file is opened
 static const qint64 N_NET_MAX_DEEP_SCAN = 64 * 1024 * 1024;
 static const quint32 N_SCN_CNT_CODE = 0x00000020;  // IMAGE_SCN_CNT_CODE
+static const qint32 N_TLS_DEPTH = 2;               // a TLS callback's code: its own, and the functions it calls, two levels deep
+static const qint32 N_ENTRY_DEPTH = 3;             // the entry point's code down to DllMain (CRT start-up -> dispatcher -> DllMain)
+static const qint64 N_CHECK_GROUP = 0x400;         // debugger checks this close together belong to one place (a function or two)
 
 static QString _hex(quint64 nValue)
 {
@@ -1565,6 +1569,51 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         }
     }
 
+    // debugger checks and VirtualProtect calls in the code, and what each TLS callback's code reaches
+    QList<HelperCodeChecks::SITE> listCodeSites;
+    QList<QStringList> listTlsChecks;  // per callback: the checks its code reaches
+    bool bTlsJudged = false;           // every callback is code that could be followed
+    QSet<XADDR> setEntryReach;         // code the entry point reaches (for a DLL: DllMain, run when it is loaded)
+
+    if (bTestCode) {
+        const HelperCodeChecks::INPUT codeInput = HelperCodeChecks::read(&pe, N_ENTROPY_SAMPLE_MAX);
+        listCodeSites = HelperCodeChecks::find(codeInput);
+        bTlsJudged = !result.listTLSCallbacks.isEmpty();
+
+        if (bHasEntryPoint && result.bIsDll && !listCodeSites.isEmpty()) {
+            setEntryReach = HelperCodeChecks::reach(codeInput, result.nEntryPointAddress, N_ENTRY_DEPTH);
+        }
+
+        // a callback counts when the checks its code reaches (its own and the functions it calls) are confirmed anti-debug, or
+        // when its own code changes memory protection (an unpacking stub). A debug helper or an unconfirmed question deep in
+        // ordinary helpers (logging, CHECK failures) means nothing
+        for (XADDR nCallback : result.listTLSCallbacks) {
+            const QSet<XADDR> setOwn = HelperCodeChecks::reach(codeInput, nCallback, 0);
+            const QSet<XADDR> setDeep = HelperCodeChecks::reach(codeInput, nCallback, N_TLS_DEPTH);
+            QList<HelperCodeChecks::SITE> listReached;
+            QStringList listChecks;
+
+            for (const HelperCodeChecks::SITE &site : listCodeSites) {
+                if (site.kind == HelperCodeChecks::KIND_PROTECT) {
+                    if (!site.bRuntime && setOwn.contains(site.nAddress)) {
+                        listChecks.append(site.sWhat);
+                    }
+                } else if (setDeep.contains(site.nAddress)) {
+                    listReached.append(site);
+                }
+            }
+
+            const HelperCodeChecks::CONFIRMATION confirmation = HelperCodeChecks::confirm(listReached);
+
+            if (confirmation.level == HelperCodeChecks::LEVEL_CONFIRMED) {
+                listChecks = confirmation.listConfirmed + listChecks;
+            }
+
+            bTlsJudged = bTlsJudged && !setOwn.isEmpty();
+            listTlsChecks.append(listChecks);
+        }
+    }
+
     file.close();
 
     // ======== indicators
@@ -2176,6 +2225,172 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         }
     }
 
+    // ---- ANTIANALYSIS: debugger, virtual machine and analysis-tool checks in the code, place by place (see
+    // HelperCodeChecks::confirm). Counted only when a second fact confirms the question: the code quits silently or mixes the
+    // answer into data, or the method has no ordinary use. Otherwise a debug helper (asks, then breaks into the debugger or
+    // reports it) or an unconfirmed question: listed, never counted (Windows' own DLLs read PEB.BeingDebugged to break into
+    // a debugger; installers ask whether they run in a virtual machine)
+    bool bCodeChecks = false;
+    {
+        // three families, each said on its own: a debugger, a virtual machine or sandbox, analysis tools
+        struct FAMILY {
+            QList<HelperCodeChecks::KIND> listKinds;
+            QString sId;
+            QString sTitle;
+            qint32 nWeight;
+            QString sQuestionsId;
+            QString sQuestionsTitle;
+        };
+
+        const QList<FAMILY> listFamilies = {
+            {{HelperCodeChecks::KIND_DEBUGGER_API, HelperCodeChecks::KIND_PEB_FLAG, HelperCodeChecks::KIND_TIMING, HelperCodeChecks::KIND_DEBUGGER_TRICK},
+             "antidebug_code", "Debugger checks in the code", 10, "antidebug_questions", "Debugger questions (not anti-debug)"},
+            {{HelperCodeChecks::KIND_VM}, "antivm_code", "Virtual machine checks in the code", 8, "antivm_questions", "Virtual machine questions (not anti-VM)"},
+            {{HelperCodeChecks::KIND_TOOL}, "analysis_tools", "Looks for analysis tools", 8, "analysis_tools_questions", "Analysis tool names (not confirmed)"},
+        };
+
+        for (const FAMILY &family : listFamilies) {
+            QList<HelperCodeChecks::SITE> listFamilySites;
+
+            for (const HelperCodeChecks::SITE &site : listCodeSites) {
+                if (family.listKinds.contains(site.kind)) {
+                    listFamilySites.append(site);
+                }
+            }
+
+            QStringList listConfirmed;
+            QStringList listHelpers;
+            QStringList listUnconfirmed;
+            HelperCodeChecks::SITE firstConfirmed = {};
+            HelperCodeChecks::SITE firstOther = {};
+
+            for (const QList<HelperCodeChecks::SITE> &listPlace : HelperCodeChecks::places(listFamilySites, N_CHECK_GROUP)) {
+                const HelperCodeChecks::CONFIRMATION confirmation = HelperCodeChecks::confirm(listPlace);
+
+                if (confirmation.level == HelperCodeChecks::LEVEL_NONE) {
+                    continue;
+                }
+
+                QStringList listWhat;
+
+                for (const HelperCodeChecks::SITE &site : listPlace) {
+                    if (!listWhat.contains(site.sWhat)) {
+                        listWhat.append(site.sWhat);
+                    }
+                }
+
+                const QString sAddress = _hex(listPlace.first().nAddress);
+
+                if (confirmation.level == HelperCodeChecks::LEVEL_CONFIRMED) {
+                    bool bOnLoad = false;
+
+                    for (const HelperCodeChecks::SITE &site : listPlace) {
+                        bOnLoad = bOnLoad || setEntryReach.contains(site.nAddress);
+                    }
+
+                    // a program's main always runs from the entry point; for a DLL it says the check runs on LoadLibrary
+                    firstConfirmed = listConfirmed.isEmpty() ? listPlace.first() : firstConfirmed;
+                    listConfirmed.append(QString("%1: %2%3").arg(sAddress, confirmation.listConfirmed.join(", "),
+                                                                  (bOnLoad && result.bIsDll) ? QString(" (runs when the DLL is loaded)") : QString()));
+                } else {
+                    firstOther = (listHelpers.isEmpty() && listUnconfirmed.isEmpty()) ? listPlace.first() : firstOther;
+
+                    if (confirmation.level == HelperCodeChecks::LEVEL_HELPER) {
+                        listHelpers.append(QString("%1: %2").arg(sAddress, confirmation.sHelper));
+                    } else {
+                        listUnconfirmed.append(QString("%1: %2").arg(sAddress, listWhat.join(", ")));
+                    }
+                }
+            }
+
+            auto places = [](const QStringList &listPlaces) {
+                return listPlaces.mid(0, 4).join("; ") + ((listPlaces.count() > 4) ? QString("; ... (%1 places)").arg(listPlaces.count()) : QString());
+            };
+
+            // the import-based anti-debug guess is left out once the code itself has been judged
+            if (family.sId == QString("antidebug_code")) {
+                bCodeChecks = !listConfirmed.isEmpty() || !listHelpers.isEmpty() || !listUnconfirmed.isEmpty();
+            }
+
+            if (!listConfirmed.isEmpty()) {
+                _addIndicator(&result, family.sId, CATEGORY_ANTIANALYSIS, SEVERITY_MEDIUM, family.nWeight, family.sTitle, places(listConfirmed), LOCATION_DISASM,
+                              firstConfirmed.nOffset, 0, firstConfirmed.nAddress);
+            }
+
+            if (!listHelpers.isEmpty() || !listUnconfirmed.isEmpty()) {
+                QStringList listParts;
+
+                if (!listHelpers.isEmpty()) {
+                    listParts.append(QString("debug helpers: %1").arg(places(listHelpers)));
+                }
+
+                if (!listUnconfirmed.isEmpty()) {
+                    listParts.append(QString("not confirmed: %1").arg(places(listUnconfirmed)));
+                }
+
+                _addIndicator(&result, family.sQuestionsId, CATEGORY_INFO, SEVERITY_INFO, 0, family.sQuestionsTitle, listParts.join(" | "), LOCATION_DISASM,
+                              firstOther.nOffset, 0, firstOther.nAddress);
+            }
+        }
+    }
+
+    // ---- memory protection changed by the code (VirtualProtect & co.): who calls it, and with what
+    {
+        const QStringList listProtect = _presentFunctions(setFunctions, {"VirtualProtect", "VirtualProtectEx", "NtProtectVirtualMemory", "ZwProtectVirtualMemory"});
+
+        if (!listProtect.isEmpty() && bTestCode && result.bCodeReadable) {
+            QStringList listCalls;
+            QStringList listExecutableWritable;  // the calls that make memory writable and executable
+            qint32 nRuntime = 0;
+            const HelperCodeChecks::SITE *pFirst = nullptr;
+            const HelperCodeChecks::SITE *pFirstWritable = nullptr;
+
+            for (const HelperCodeChecks::SITE &site : listCodeSites) {
+                if (site.kind != HelperCodeChecks::KIND_PROTECT) {
+                    continue;
+                }
+
+                if (site.bRuntime) {
+                    nRuntime++;
+                    continue;
+                }
+
+                const QString sProtect = HelperCodeChecks::protectToString(site.nProtect);
+                const QString sCall = QString("%1: %2(%3)").arg(_hex(site.nAddress), site.sWhat, sProtect.isEmpty() ? QString("...") : sProtect);
+                listCalls.append(sCall);
+                pFirst = pFirst ? pFirst : &site;
+
+                if ((site.nProtect == 0x40) || (site.nProtect == 0x80)) {
+                    listExecutableWritable.append(sCall);
+                    pFirstWritable = pFirstWritable ? pFirstWritable : &site;
+                }
+            }
+
+            const QString sNames = listProtect.join(", ");
+            const qint32 nOther = listCalls.count() - listExecutableWritable.count();
+
+            if (pFirstWritable) {
+                _addIndicator(&result, "memory_protect", CATEGORY_OBFUSCATION, SEVERITY_LOW, 3, "Makes memory writable and executable",
+                              QString("%1%2 (self-modifying code, code decrypted at run time, hooks or a JIT)")
+                                  .arg(listExecutableWritable.mid(0, 4).join("; ") +
+                                           ((listExecutableWritable.count() > 4) ? QString("; ... (%1 calls)").arg(listExecutableWritable.count()) : QString()),
+                                       (nOther > 0) ? QString("; %1 other call(s)").arg(nOther) : QString()),
+                              LOCATION_DISASM, pFirstWritable->nOffset, 0, pFirstWritable->nAddress);
+            } else if (pFirst) {
+                _addIndicator(&result, "memory_protect", CATEGORY_INFO, SEVERITY_INFO, 0, "Changes memory protection",
+                              listCalls.mid(0, 4).join("; ") + ((listCalls.count() > 4) ? QString("; ... (%1 calls)").arg(listCalls.count()) : QString()),
+                              LOCATION_DISASM, pFirst->nOffset, 0, pFirst->nAddress);
+            } else if (nRuntime > 0) {
+                _addIndicator(&result, "memory_protect", CATEGORY_INFO, SEVERITY_INFO, 0, QString("%1: MinGW runtime only").arg(sNames),
+                              QString("Called only by the MinGW runtime's start-up code, which makes the image writable for a moment to fix addresses "
+                                      "(pseudo-relocations); every MinGW program has it. The program's own code does not call it"));
+            } else {
+                _addIndicator(&result, "memory_protect", CATEGORY_INFO, SEVERITY_INFO, 0, QString("%1: not called").arg(sNames),
+                              QString("Imports %1, but no instruction of the code calls it").arg(sNames));
+            }
+        }
+    }
+
     // ---- ANTIANALYSIS: imports
     {
         QStringList listStrong = _presentFunctions(setFunctions, _antiDebugStrong());
@@ -2206,7 +2421,9 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         // the Nt functions have many ordinary uses (a third of the Windows files with them check nothing)
         const bool bClear = listStrong.contains("CheckRemoteDebuggerPresent");
 
-        if (!listStrong.isEmpty() && !bClear) {
+        if (bCodeChecks) {
+            // the code shows the checks themselves (antidebug_code): the imports add nothing
+        } else if (!listStrong.isEmpty() && !bClear) {
             _addIndicator(&result, "antidebug_imports", CATEGORY_ANTIANALYSIS, SEVERITY_LOW, 4, "Debugger check possible",
                           QString("Imports %1 (can ask for a debugger; many programs use them for other things)").arg((listStrong + listWeak).join(", ")));
         } else if (!listStrong.isEmpty()) {
@@ -2262,17 +2479,36 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
             nCallbackOffset = -1;
         }
 
-        // MinGW, Rust, Delphi and MSVC (thread_local) programs have them as a matter of course: alone, in a program with
-        // readable code, they mean nothing. With a real debugger check or unreadable code they do
-        bool bSuspicious = result.bCodeUnreadable || (pPartlyUnreadable != nullptr) || (nCallbackOffset == -1);
+        const LOCATION callbackLocation = (nCallbackOffset != -1) ? LOCATION_DISASM : LOCATION_NONE;
 
-        for (const INDICATOR &indicator : result.listIndicators) {
-            bSuspicious = bSuspicious || ((indicator.category == CATEGORY_ANTIANALYSIS) && (indicator.severity >= SEVERITY_MEDIUM));
+        // what the callbacks' code does (their own code and the functions they call): MinGW, Rust, Delphi and MSVC
+        // (thread_local) programs have callbacks as a matter of course, and theirs check nothing
+        QStringList listChecking;
+
+        for (qint32 i = 0; i < listTlsChecks.count(); i++) {
+            if (!listTlsChecks.at(i).isEmpty()) {
+                listChecking.append(QString("%1: %2").arg(_hex(result.listTLSCallbacks.at(i)), listTlsChecks.at(i).join(", ")));
+            }
         }
 
-        _addIndicator(&result, "tls_callbacks", CATEGORY_ANTIANALYSIS, bSuspicious ? SEVERITY_MEDIUM : SEVERITY_LOW, bSuspicious ? 8 : 3, "TLS callbacks",
-                      QString("%1 callback(s), code runs before the EP: %2").arg(result.listTLSCallbacks.count()).arg(listAddresses.join(", ")),
-                      (nCallbackOffset != -1) ? LOCATION_DISASM : LOCATION_NONE, nCallbackOffset, 0, nFirstCallback);
+        if (!listChecking.isEmpty()) {
+            _addIndicator(&result, "tls_callbacks", CATEGORY_ANTIANALYSIS, SEVERITY_MEDIUM, 10, "TLS callback checks for a debugger",
+                          QString("Code that runs before the entry point: %1").arg(listChecking.join("; ")), callbackLocation, nCallbackOffset, 0, nFirstCallback);
+        } else if (bTlsJudged && result.bCodeReadable && (nCallbackOffset != -1)) {
+            _addIndicator(&result, "tls_callbacks", CATEGORY_INFO, SEVERITY_INFO, 0, "TLS callbacks",
+                          QString("%1 callback(s) at %2; the code they reach makes no confirmed debugger check and changes no memory protection "
+                                  "(compilers add such callbacks: MinGW, Rust, Delphi, Visual C++ thread_local)")
+                              .arg(result.listTLSCallbacks.count())
+                              .arg(listAddresses.join(", ")),
+                          callbackLocation, nCallbackOffset, 0, nFirstCallback);
+        } else {
+            // the callbacks' code cannot be read (packed, encrypted, outside the file): they may do anything before the EP
+            const bool bSuspicious = result.bCodeUnreadable || (pPartlyUnreadable != nullptr) || (nCallbackOffset == -1);
+
+            _addIndicator(&result, "tls_callbacks", CATEGORY_ANTIANALYSIS, bSuspicious ? SEVERITY_MEDIUM : SEVERITY_LOW, bSuspicious ? 8 : 3, "TLS callbacks",
+                          QString("%1 callback(s), code runs before the EP: %2").arg(result.listTLSCallbacks.count()).arg(listAddresses.join(", ")), callbackLocation,
+                          nCallbackOffset, 0, nFirstCallback);
+        }
     }
 
     // ---- INFO
