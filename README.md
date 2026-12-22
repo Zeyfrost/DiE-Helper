@@ -38,7 +38,7 @@ bar, the plan beside a details panel, and the evidence list (collapsible).
 
 ### What the Packing tab shows
 - **Tab title = verdict.** It's coloured so you can read it without opening the tab:
-  - red: `Packing: UPX 5.30` or `Packing: likely packed`
+  - red: `Packing: UPX 5.30`, `Packing: likely packed` or `Obfuscated: ConfuserEx`
   - orange: `Anti-analysis` or `Likely obfuscated`
   - green: `Protection: none`
 - **Verdict line:**

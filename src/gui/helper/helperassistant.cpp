@@ -1710,7 +1710,7 @@ void HelperAssistant::_runCheck(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
     if (!_isPacked(result)) {
         step.status = STEP_DONE;
         step.sResult = (result.verdict.nPackingScore < 25)
-                           ? tr("Clean: %1 (packing score %2/100).").arg(result.verdict.sShort).arg(result.verdict.nPackingScore)
+                           ? tr("No packer left: %1 (packing score %2/100).").arg(result.verdict.sShort).arg(result.verdict.nPackingScore)
                            : tr("Unpacked: no packer is left, only weak signs (packing score %1/100), usually leftovers of the packer's own sections.")
                                  .arg(result.verdict.nPackingScore);
         return;
