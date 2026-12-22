@@ -68,6 +68,7 @@ public:
         QString sReaction;    // "quits (ExitProcess)", "mixes the answer into data", "breaks into the debugger (DebugBreak)"
         qint64 nProtect;      // KIND_PROTECT: the new protection when the code sets it as a constant, -1 otherwise
         bool bRuntime;        // KIND_PROTECT: in MinGW's pseudo-relocation code (the compiler's runtime), not in the program's own code
+        XADDR nGroup;         // .NET: the method it is in (0 in machine code)
     };
 
     struct CONFIRMATION {
@@ -110,6 +111,8 @@ public:
 
     // the executable sections and imports of a PE, read once (at most nMaxCode bytes of code)
     static INPUT read(XPE *pPE, qint64 nMaxCode);
+    // the known names in a text (virtual machines, tools...), each once
+    static QList<STRING> namesIn(const QString &sText);
     // every check with what the code does with its answer
     static QList<SITE> find(const INPUT &input);
     // the instructions reachable from nAddress: its own branches, then the functions it calls directly (nDepth levels)

@@ -34,6 +34,10 @@ set(HELPER_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/helperannotate.h
     ${CMAKE_CURRENT_LIST_DIR}/helperapihash.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperapihash.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperil.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperil.h
+    ${CMAKE_CURRENT_LIST_DIR}/helpernetchecks.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helpernetchecks.h
     ${CMAKE_CURRENT_LIST_DIR}/helpernetinfo.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helpernetinfo.h
     ${CMAKE_CURRENT_LIST_DIR}/helperpeimage.cpp

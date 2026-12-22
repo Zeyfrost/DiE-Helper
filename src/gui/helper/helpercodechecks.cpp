@@ -36,6 +36,7 @@ static const qint32 N_LOOKUP_STEPS = 16;       // instructions from a function's
 static const QString ICEBP_NAME = "ICEBP (int1)";  // the two weak ones: see confirm()
 static const QString YIELD_NAME = "NtYieldExecution";
 static const qint64 N_REACHED_MAX = 0x1000;     // bytes from a function's start to an instruction it is followed to
+static const qint64 N_RUNS_INTO = 0x200;        // bytes from a branch to its target checked for falling into it
 static const qint32 N_COMPARE_BODY = 40;       // instructions of a function searched for the compare of two texts
 static const qint32 N_SEED_BACK = 0x100;        // bytes before a check read for constants its function already set
 static const qint32 N_UNROLLED = 4;            // compares with 0xCC close together: an unrolled scan loop
@@ -756,11 +757,41 @@ private:
         // hostile: the debugger side quits without a word first, and the other side never quits
         if (present.reaction == HelperCodeChecks::REACTION_HELPER) {
             result = present;
-        } else if ((present.reaction == HelperCodeChecks::REACTION_HOSTILE) && !absent.bQuits) {
+        } else if ((present.reaction == HelperCodeChecks::REACTION_HOSTILE) && !absent.bQuits &&
+                   !((nPresent > 0) && (nTakenBuffer == nBuffer) && _runsInto(nBuffer, nPos + jump.nSize, nTaken))) {
             result = present;
         }
 
         return result;
+    }
+
+    // the code after a branch has no other way than into the branch's target: both sides end the same way (an error routine
+    // that only asks whether to show a dialog first, then always quits)
+    bool _runsInto(qint32 nBuffer, qint64 nFrom, qint64 nTo)
+    {
+        if ((nFrom >= nTo) || (nTo - nFrom > N_RUNS_INTO)) {
+            return false;
+        }
+
+        for (qint64 nPos = nFrom; nPos < nTo;) {
+            const XDisasmAbstract::DISASM_RESULT insn = m_pDecoder->at(nBuffer, nPos);
+
+            if (!insn.bIsValid || insn.bIsRet || (insn.nOpcode == X86_INS_INT3)) {
+                return false;
+            }
+
+            if (insn.bIsJmp || insn.bIsCondJmp || (insn.relType == XDisasmAbstract::RELTYPE_JMP_COND)) {
+                const qint64 nTarget = nPos + (qint64)(insn.nXrefToRelative - _address(nBuffer, nPos));
+
+                if ((insn.relType == XDisasmAbstract::RELTYPE_NONE) || (nTarget < nFrom) || (nTarget > nTo)) {
+                    return false;  // another way out
+                }
+            }
+
+            nPos += insn.nSize;
+        }
+
+        return true;
     }
 
     static bool _isStackBase(qint32 nFamily)
@@ -1795,7 +1826,7 @@ static const QList<NEEDLE> &_needles()
         // analysis tools by process or window name; short or common ones ("ID", "Qt5QWindowIcon", "dbghelp.dll") are left out
         for (const char *psz : {"x64dbg", "x32dbg", "x96dbg", "ollydbg", "ida64", "idaq", "windbg", "WinDbgFrameClass", "ImmunityDebugger", "procmon",
                                 "procexp", "wireshark", "ProcessHacker", "fiddler", "HTTPDebugger", "cheatengine", "ObsidianGUI", "Zeta Debugger",
-                                "Rock Debugger", "dumpcap", "tcpview", "autoruns", "regmon", "filemon", "ImportREC", "LordPE", "dnSpy", "de4dot"}) {
+                                "Rock Debugger", "dumpcap", "tcpview", "autoruns", "regmon", "filemon", "ImportREC", "LordPE", "dnSpy", "ILSpy", "de4dot"}) {
             add(psz, HelperCodeChecks::TEXT_TOOL, false);
         }
 
@@ -1893,6 +1924,23 @@ static void _collectStrings(const QByteArray &baData, XADDR nAddress, QHash<XADD
             }
         }
     }
+}
+
+QList<HelperCodeChecks::STRING> HelperCodeChecks::namesIn(const QString &sText)
+{
+    QList<STRING> listResult;
+    const QByteArray baLower = sText.toLower().toLatin1();
+
+    for (const NEEDLE &needle : _needles()) {
+        const qint32 nIndex = needle.bWhole ? ((baLower == needle.baAnsi) ? 0 : -1) : (qint32)baLower.indexOf(needle.baAnsi);
+        const bool bPart = std::any_of(listResult.constBegin(), listResult.constEnd(), [&](const STRING &string) { return string.sText.toLower().toLatin1().contains(needle.baAnsi); });
+
+        if ((nIndex >= 0) && !bPart) {
+            listResult.append({sText.mid(nIndex, needle.baAnsi.size()), needle.text, false});
+        }
+    }
+
+    return listResult;
 }
 
 HelperCodeChecks::INPUT HelperCodeChecks::read(XPE *pPE, qint64 nMaxCode)
@@ -3159,7 +3207,7 @@ HelperCodeChecks::CONFIRMATION HelperCodeChecks::confirm(const QList<SITE> &list
     } else {
         // a question worth listing: more than a lone IsDebuggerPresent (every Visual C++ runtime has one) or a time measurement
         for (const SITE *pSite : listChecks) {
-            if ((pSite->way == WAY_PEB) || (pSite->way == WAY_PORT) || ((pSite->way == WAY_API) && (pSite->sWhat != QString("IsDebuggerPresent"))) ||
+            if ((pSite->way == WAY_PEB) || (pSite->way == WAY_PORT) || ((pSite->way == WAY_API) && (pSite->sWhat != QString("IsDebuggerPresent")) && (pSite->sWhat != QString("Debugger.IsAttached"))) ||
                 ((pSite->kind == KIND_DEBUGGER_API) && (pSite->way == WAY_NONE)) || (pSite->kind == KIND_DEBUGGER_TRICK) || (pSite->kind == KIND_VM) ||
                 (pSite->kind == KIND_TOOL)) {
                 result.level = LEVEL_UNCONFIRMED;
@@ -3179,7 +3227,7 @@ QList<QList<HelperCodeChecks::SITE>> HelperCodeChecks::places(const QList<SITE> 
             continue;
         }
 
-        if (listResult.isEmpty() || ((qint64)(site.nAddress - listResult.last().last().nAddress) > nGap)) {
+        if (listResult.isEmpty() || (site.nGroup != listResult.last().last().nGroup) || ((qint64)(site.nAddress - listResult.last().last().nAddress) > nGap)) {
             listResult.append(QList<SITE>());
         }
 

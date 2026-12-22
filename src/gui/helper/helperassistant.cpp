@@ -2503,6 +2503,8 @@ void HelperAssistant::_addRemainingClues()
 
         if ((indicator.sId == QString("antidebug_imports")) || (indicator.sId == QString("antidebug_code"))) {
             sAdvice = tr("The program can still detect a debugger; the checks are in its code. When debugging it (in a VM), ScyllaHide hides the debugger.");
+        } else if (indicator.sId == QString("hidden_functions")) {
+            sAdvice = tr("The API hashes table and the Ghidra script show the names that were found.");
         } else if (indicator.sId == QString("antivm_code")) {
             sAdvice = tr("The program can still tell that it runs in a virtual machine; in one it may behave differently or do nothing.");
         } else if (indicator.sId == QString("analysis_tools")) {

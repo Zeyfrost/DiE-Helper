@@ -61,7 +61,7 @@ bar, the plan beside a details panel, and the evidence list (collapsible).
     compressed or encrypted, also when only part of it is; an XOR key of 1 to 16 bytes is found and named), high-entropy sections, EP in last / RWX / non-first section, virtual-only and empty sections,
     raw << virtual size, imports rebuilt at run time (LoadLibrary+GetProcAddress only), PUSHAD / `call $+5` stubs,
     unusual section names, high-entropy overlay
-  - **Obfuscation:** dynamic API resolution, very few strings, elevated code entropy, decryption APIs, programs hidden in encoded form, encrypted data in data sections and in .NET resources,
+  - **Obfuscation:** dynamic API resolution, **functions looked up by number** (with their names, also for unknown rotate formulas), very few strings, elevated code entropy, decryption APIs, programs hidden in encoded form, encrypted data in data sections and in .NET resources,
     **obfuscated .NET type/method names** (invisible / look-alike / 1-letter names, read from CLI metadata)
   - **Anti-analysis:** checks **found in the code** at their address, each one confirmed twice: the question itself, and
     either what the program does with the answer (it quits without a word, or mixes the answer into data) or a method that
@@ -72,6 +72,7 @@ bar, the plan beside a details panel, and the evidence list (collapsible).
       looked up by name with GetProcAddress
     - *virtual machine or sandbox*: CPUID, the VMware port, SIDT, VirtualBox / VMware / Sandboxie / Wine names
     - *analysis tools*: process and window names (x64dbg, OllyDbg, WinDbg, Process Monitor, Wireshark...)
+    - the same in .NET code: Debugger.IsAttached, the Windows functions through P/Invoke, tool and VM names
     - anti-debug APIs, injection APIs, window/process enumeration. **TLS callbacks** (code before EP) count only when their code checks for
     a debugger or cannot be read; a compiler's own callbacks (MinGW, Rust, Visual C++) are only listed. Anti-debug
     functions that are imported but never called are only listed
@@ -219,7 +220,8 @@ UPX on top of the LZMA blob packer (`make_blobpacker.py` makes the blob packers)
 Electron-like programs (`make_wrapped_samples.py`), an AutoIt-like program (`make_autoit_sample.py`), and two Inno Setup
 installers when `ISCC` is set to Inno Setup's compiler (`ISCC.exe`). `_samples\build_anti_samples.cmd` builds the anti-analysis
 test programs (`src\anti`, each in a hostile and a harmless variant, with MSVC and optionally GCC and Clang; they are only
-scanned, never run); `anti_expected.json` says what must be found. `_samples\build_net_samples.cmd`
+scanned, never run), `_samples\build_anti_net_samples.cmd` the .NET ones; `anti_expected.json` and `anti_net_expected.json`
+say what must be found. `_samples\build_net_samples.cmd`
 (needs the .NET SDK) builds .NET single-file bundles, a Costura.Fody program, an assembly hidden in a resource and a
 program with scrambled names in interfaces, generics, properties and events.
 They are for scanning only.
@@ -243,7 +245,7 @@ They are for scanning only.
 | .NET metadata writer / extract, rename, decompile (adapted from vmpeel) | `helpernetmeta.*` / `helpernetclean.*` |
 | .NET string decryption (an IL interpreter, adapted from vmpeel) / PE image in memory for the writers | `helpercil.*` / `helperpeimage.*` |
 | Ghidra / IDA scripts | `helperannotate.*` |
-| Debugger, virtual machine and analysis-tool checks and VirtualProtect calls in the code, what a TLS callback's code reaches | `helpercodechecks.*` |
+| Debugger, virtual machine and analysis-tool checks and VirtualProtect calls in the code, what a TLS callback's code reaches / the checks in .NET code / .NET method bodies | `helpercodechecks.*` / `helpernetchecks.*` / `helperil.*` |
 | Simple decryption loops at the entry point / YARA packer rules | `helperstubdecrypt.*` / `helperyara.*` |
 | Without a window (`--assist`) | `helperheadless.*` |
 | Programs hidden inside a file / PyInstaller, Electron, AutoIt, Inno Setup, NSIS / AutoIt script to text / shared file writing | `helperpayload.*` / `helperwrapper.*` / `helperautoit.*` / `helperfiles.*` |

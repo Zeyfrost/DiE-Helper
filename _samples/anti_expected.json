@@ -18,6 +18,13 @@
         {"name": "KdDebuggerEnabled"}
       ]
     },
+    "anti_hash": {
+      "ext": "exe",
+      "confirmed": [
+        {"name": "VirtualAlloc"},
+        {"name": "WriteProcessMemory"}
+      ]
+    },
     "anti_objects": {
       "ext": "exe",
       "confirmed": [

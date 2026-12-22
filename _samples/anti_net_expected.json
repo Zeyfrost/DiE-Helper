@@ -1,0 +1,38 @@
+{
+  "about": "What DiE-Helper must report for the programs built by build_anti_net_samples.cmd (anti_net\\<family>_<h|b>_<fw|core>, .exe for fw, .dll for core). Hostile builds (_h): every check below confirmed (the name appears in a confirmed anti-analysis sign). Harmless builds (_b): no check confirmed; the checks may be listed as debug helpers or not confirmed. not_on: builds where the compiler cannot express the check.",
+  "compilers": ["fw", "core"],
+  "families": {
+    "net_flags": {
+      "ext": "exe",
+      "confirmed": [
+        {"name": "Debugger.IsAttached"},
+        {"name": "Debugger.IsLogging"},
+        {"name": "IsDebuggerPresent"},
+        {"name": "CheckRemoteDebuggerPresent"},
+        {"name": "ProcessDebugPort"}
+      ]
+    },
+    "net_init": {
+      "ext": "exe",
+      "confirmed": [
+        {"name": "Debugger.IsAttached"},
+        {"name": "runs first", "not_on": ["fw"]}
+      ]
+    },
+    "net_tools": {
+      "ext": "exe",
+      "confirmed": [
+        {"name": "x64dbg"},
+        {"name": "windbg"},
+        {"name": "VBoxMouse"},
+        {"name": "vmhgfs"}
+      ]
+    },
+    "net_mix": {
+      "ext": "exe",
+      "confirmed": [
+        {"name": "Debugger.IsAttached -> mixes"}
+      ]
+    }
+  }
+}

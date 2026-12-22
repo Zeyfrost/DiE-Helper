@@ -733,6 +733,10 @@ QString HelperPackingView::_getIndicatorHtml(const HelperEvidence::INDICATOR &in
                       "method that has no ordinary use (the NtGlobalFlag heap bits, ProcessDebugObjectHandle / ProcessDebugFlags, hiding a thread from "
                       "the debugger, hardware-breakpoint and guard-page tests, int 2Dh, patching DbgUiRemoteBreakin...). Under a debugger the program "
                       "may behave differently: hide the debugger (ScyllaHide) or read the code statically.");
+    } else if (indicator.sId == QString("hidden_functions")) {
+        sMeaning = tr("The program finds Windows functions by a number instead of their name, so they are missing from its imports.");
+    } else if (indicator.sId == QString("exception_handler")) {
+        sMeaning = tr("The code is encrypted and the program handles its own crashes. It may crash on purpose and decrypt itself in the handler.");
     } else if (indicator.sId == QString("antivm_questions")) {
         sMeaning = tr("The code asks whether it runs in a virtual machine or a sandbox, but nothing shows that it acts on the answer. Installers, "
                       "drivers and licence checks ask too. Listed for completeness, not counted.");

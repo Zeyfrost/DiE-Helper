@@ -171,7 +171,7 @@ int HelperHeadless::run(const QStringList &listArguments)
     // found but not confirmed)
     for (const HelperEvidence::INDICATOR &indicator : assistant.getOriginalState().verdict.listIndicators) {
         if ((indicator.nWeight > 0 && (indicator.category != HelperEvidence::CATEGORY_INFO)) || (indicator.sId == QString("code_test")) ||
-            indicator.sId.endsWith(QString("_questions"))) {
+            indicator.sId.endsWith(QString("_questions")) || (indicator.sId == QString("exception_handler"))) {
             listLines.append(QString("Sign: %1 | %2 | %3 | %4 | %5")
                                  .arg(HelperEvidence::categoryToString(indicator.category))
                                  .arg(indicator.nWeight)

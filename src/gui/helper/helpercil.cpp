@@ -17,6 +17,7 @@
 #include <functional>
 #include <limits>
 
+#include "helperil.h"
 #include "helpernetmeta.h"
 
 namespace {
@@ -635,224 +636,13 @@ QByteArray _encode(const QString &sEncoding, const QString &sText)
 // ---------------------------------------------------------------------------------------------------------------
 // IL
 
-struct INS {
-    qint32 nOffset;
-    quint32 nOp;      // two-byte opcodes as 0xFExx
-    qint64 nArg;
-    double dArg;
-    QVector<qint32> listSwitch;  // switch: the targets
-    qint32 nLength;
-};
-
-struct CLAUSE {
-    quint32 nFlags;
-    quint32 nTryOffset;
-    quint32 nTryLength;
-    quint32 nHandlerOffset;
-    quint32 nHandlerLength;
-    quint32 nToken;
-};
-
-struct METHOD {
-    bool bValid = false;
-    quint32 nCodeRva = 0;
-    QVector<INS> listIns;
-    QHash<qint32, qint32> mapAt;  // IL offset -> instruction index
-    QSet<qint32> stTargets;       // branch targets
-    QList<CLAUSE> listClauses;
-};
-
-// operand kinds: 0 none, 1 int8, 2 int16, 4 int32 / token, 5 float32, 8 int64, 9 float64, 10 switch
-qint32 _operandKind(quint32 nOp)
-{
-    if (nOp >= 0xFE00) {
-        switch (nOp & 0xFF) {
-            case 0x06:
-            case 0x07:
-            case 0x15:
-            case 0x16:
-            case 0x1C: return 4;
-            case 0x09:
-            case 0x0A:
-            case 0x0B:
-            case 0x0C:
-            case 0x0D:
-            case 0x0E: return 2;
-            case 0x12:
-            case 0x19: return 1;
-            default: return 0;
-        }
-    }
-
-    if ((nOp >= 0x2B) && (nOp <= 0x37)) {
-        return 1;
-    }
-
-    if ((nOp >= 0x38) && (nOp <= 0x44)) {
-        return 4;
-    }
-
-    switch (nOp) {
-        case 0x0E:
-        case 0x0F:
-        case 0x10:
-        case 0x11:
-        case 0x12:
-        case 0x13:
-        case 0x1F:
-        case 0xDE: return 1;
-        case 0x20:
-        case 0x27:
-        case 0x28:
-        case 0x29:
-        case 0x6F:
-        case 0x70:
-        case 0x71:
-        case 0x72:
-        case 0x73:
-        case 0x74:
-        case 0x75:
-        case 0x79:
-        case 0x7B:
-        case 0x7C:
-        case 0x7D:
-        case 0x7E:
-        case 0x7F:
-        case 0x80:
-        case 0x81:
-        case 0x8C:
-        case 0x8D:
-        case 0x8F:
-        case 0xA3:
-        case 0xA4:
-        case 0xA5:
-        case 0xC2:
-        case 0xC6:
-        case 0xD0:
-        case 0xDD: return 4;
-        case 0x21: return 8;
-        case 0x22: return 5;
-        case 0x23: return 9;
-        case 0x45: return 10;
-        default: return 0;
-    }
-}
+typedef HelperIl::INS INS;
+typedef HelperIl::CLAUSE CLAUSE;
+typedef HelperIl::METHOD METHOD;
 
 quint32 _le32(const QByteArray &baData, qint64 nOffset)
 {
-    quint32 nResult = 0;
-
-    for (qint32 i = 0; i < 4; i++) {
-        nResult |= (quint32)(quint8)baData.at(nOffset + i) << (8 * i);
-    }
-
-    return nResult;
-}
-
-bool _decodeIl(const QByteArray &baCode, METHOD *pMethod)
-{
-    qint32 nPc = 0;
-    qint32 nSize = baCode.size();
-
-    while (nPc < nSize) {
-        INS ins = {};
-        ins.nOffset = nPc;
-        quint32 nOp = (quint8)baCode.at(nPc);
-
-        if (nOp == 0xFE) {
-            if (nPc + 1 >= nSize) {
-                return false;
-            }
-
-            nOp = 0xFE00 | (quint8)baCode.at(nPc + 1);
-            nPc += 2;
-        } else {
-            nPc += 1;
-        }
-
-        ins.nOp = nOp;
-        qint32 nKind = _operandKind(nOp);
-
-        if (nKind == 10) {
-            if (nPc + 4 > nSize) {
-                return false;
-            }
-
-            quint32 nCount = _le32(baCode, nPc);
-
-            if ((nCount > 0x10000) || (nPc + 4 + 4 * (qint64)nCount > nSize)) {
-                return false;
-            }
-
-            qint32 nBase = nPc + 4 + 4 * (qint32)nCount;
-
-            for (quint32 i = 0; i < nCount; i++) {
-                qint32 nTarget = nBase + (qint32)_le32(baCode, nPc + 4 + 4 * i);
-                ins.listSwitch.append(nTarget);
-                pMethod->stTargets.insert(nTarget);
-            }
-
-            nPc = nBase;
-        } else if (nKind == 1) {
-            if (nPc + 1 > nSize) {
-                return false;
-            }
-
-            quint8 nByte = (quint8)baCode.at(nPc);
-            bool bUnsigned = ((nOp >= 0x0E) && (nOp <= 0x13)) || (nOp == 0xFE12) || (nOp == 0xFE19);
-            ins.nArg = bUnsigned ? nByte : (qint8)nByte;
-            nPc += 1;
-        } else if (nKind == 2) {
-            if (nPc + 2 > nSize) {
-                return false;
-            }
-
-            ins.nArg = (quint8)baCode.at(nPc) | ((quint8)baCode.at(nPc + 1) << 8);
-            nPc += 2;
-        } else if ((nKind == 4) || (nKind == 5)) {
-            if (nPc + 4 > nSize) {
-                return false;
-            }
-
-            quint32 nValue = _le32(baCode, nPc);
-
-            if (nKind == 5) {
-                float f = 0;
-                memcpy(&f, &nValue, 4);
-                ins.dArg = f;
-            } else {
-                ins.nArg = (qint32)nValue;
-            }
-
-            nPc += 4;
-        } else if ((nKind == 8) || (nKind == 9)) {
-            if (nPc + 8 > nSize) {
-                return false;
-            }
-
-            quint64 nValue = (quint64)_le32(baCode, nPc) | ((quint64)_le32(baCode, nPc + 4) << 32);
-
-            if (nKind == 9) {
-                double d = 0;
-                memcpy(&d, &nValue, 8);
-                ins.dArg = d;
-            } else {
-                ins.nArg = (qint64)nValue;
-            }
-
-            nPc += 8;
-        }
-
-        if (((nOp >= 0x2B) && (nOp <= 0x44)) || (nOp == 0xDD) || (nOp == 0xDE)) {
-            pMethod->stTargets.insert(nPc + (qint32)ins.nArg);
-        }
-
-        ins.nLength = nPc - ins.nOffset;
-        pMethod->mapAt.insert(ins.nOffset, pMethod->listIns.size());
-        pMethod->listIns.append(ins);
-    }
-
-    return true;
+    return HelperIl::le32(baData, nOffset);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1186,50 +976,12 @@ public:
         QSharedPointer<METHOD> pMethod = QSharedPointer<METHOD>::create();
         m_mapMethods.insert(nRva, pMethod);
 
-        const QByteArray &baData = m_pAssembly->data();
-        qint64 nOffset = nRva ? m_pAssembly->rvaToOffset(nRva) : -1;
+        quint32 nClausesRva = 0;
+        HelperIl::read(*m_pAssembly, nRva, pMethod.data(), &nClausesRva);
 
-        if ((nOffset < 0) || (nOffset >= baData.size())) {
-            return pMethod;
+        if (nClausesRva && pMethod->bValid) {
+            pMethod->listClauses = _clauses(nClausesRva);
         }
-
-        quint8 nFirst = (quint8)baData.at(nOffset);
-        qint64 nHeaderSize = 0;
-        qint64 nCodeSize = 0;
-        bool bMore = false;
-
-        if ((nFirst & 3) == 2) {  // tiny header
-            nHeaderSize = 1;
-            nCodeSize = nFirst >> 2;
-        } else if ((nFirst & 3) == 3) {  // fat header
-            if (nOffset + 12 > baData.size()) {
-                return pMethod;
-            }
-
-            quint16 nFlags = (quint8)baData.at(nOffset) | ((quint8)baData.at(nOffset + 1) << 8);
-            nHeaderSize = (nFlags >> 12) * 4;
-            nCodeSize = _le32(baData, nOffset + 4);
-            bMore = (nFlags & 0x8);
-        } else {
-            return pMethod;
-        }
-
-        if ((nHeaderSize <= 0) || (nOffset + nHeaderSize + nCodeSize > baData.size()) || (nCodeSize > 0x1000000)) {
-            return pMethod;
-        }
-
-        pMethod->nCodeRva = nRva + (quint32)nHeaderSize;
-
-        if (!_decodeIl(baData.mid(nOffset + nHeaderSize, nCodeSize), pMethod.data())) {
-            pMethod->listIns.clear();
-            return pMethod;
-        }
-
-        if (bMore) {
-            pMethod->listClauses = _clauses(nRva + (quint32)nHeaderSize + (quint32)nCodeSize);
-        }
-
-        pMethod->bValid = !pMethod->listIns.isEmpty();
 
         return pMethod;
     }

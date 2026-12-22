@@ -106,6 +106,7 @@ public:
         qint32 nNetTypes;              // TypeDef rows (or names seen), 0 if unknown
         qint32 nNetObfuscatedNames;    // type/method/field names that are non-printable, very short random, or invisible-unicode
         qint32 nNetCostura;            // Costura.Fody embedded libraries (their compression explains high entropy)
+        bool bNetOrdinaryStreams;  // only the standard metadata streams: no virtualiser's own data
         QStringList listNetSampleNames;// a few examples of the suspicious names (escaped)
         // programs inside the file (native files up to 64 MB) and script programs in a native wrapper
         QList<HelperPayload::PAYLOAD> listPayloads;

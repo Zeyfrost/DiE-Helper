@@ -25,6 +25,11 @@ static const qint32 N_DATA_CLUSTER = 64;      // a data hash needs a second one 
 static const qint32 N_MAX_PUSHES = 16;
 static const qint32 N_MAX_ARGUMENT = 260;
 static const quint32 N_SCN_CNT_CODE = 0x00000020;
+static const qint32 N_RESOLVER_MAX = 0x300;   // bytes of a function that looks names up
+static const qint32 N_RESOLVER_NEAR = 0x40;   // from reading e_lfanew to reading the export directory's RVA
+static const qint32 N_ARGUMENT_BYTES = 24;    // before a call: where its number is loaded
+static const qint32 N_NUMBERS_MIN = 3;        // fewer numbers can fit a formula by chance
+static const qint32 N_CALLERS_READ = 2000;
 
 static const qint32 N_REG_SP = 4;
 static const qint32 N_REG_BP = 5;
@@ -846,6 +851,292 @@ static QString _describeArgument(const ARGSOURCE &source, ARGKIND argKind, const
     return sResult;
 }
 
+namespace {
+
+// one rotate formula: h = rotl(h op c, n) or h = rotl(h, n) op c, over the name as it is / upper case / lower case
+struct FORMULA {
+    qint32 nCase;
+    bool bXor;
+    bool bRotateFirst;
+    qint32 nRotate;
+};
+
+quint32 _formulaHash(const FORMULA &formula, const QByteArray &baName)
+{
+    quint32 nHash = 0;
+
+    for (char c : baName) {
+        if (formula.bRotateFirst) {
+            nHash = _ror32(nHash, 32 - formula.nRotate);
+        }
+
+        nHash = formula.bXor ? (nHash ^ (quint8)c) : (nHash + (quint8)c);
+
+        if (!formula.bRotateFirst) {
+            nHash = _ror32(nHash, 32 - formula.nRotate);
+        }
+    }
+
+    return nHash;
+}
+
+}  // namespace
+
+HelperApiHash::BYNUMBER HelperApiHash::lookedUpByNumber(const HelperCodeChecks::INPUT &input)
+{
+    BYNUMBER result = {};
+    XDisasmCore disasm;
+    disasm.setMode(input.bIs64 ? XBinary::DM_X86_64 : XBinary::DM_X86_32);
+    XDisasmAbstract::DISASM_OPTIONS options = {};
+    options.bIsUppercase = false;
+    options.bNoStrings = true;
+
+    struct NUMBER {
+        qint64 nOffset;
+        XADDR nAddress;
+    };
+
+    QHash<quint32, NUMBER> mapNumbers;
+    XADDR nImageEnd = input.nImageBase;  // the code and what usually follows it: addresses, not numbers
+
+    for (const HelperCodeChecks::CODE &code : input.listCode) {
+        nImageEnd = qMax(nImageEnd, code.nAddress + (XADDR)code.baData.size() * 2);
+    }
+
+    for (const HelperCodeChecks::CODE &code : input.listCode) {
+        const quint8 *pData = (const quint8 *)code.baData.constData();
+        const qint64 nSize = code.baData.size() - N_DISASM_TAIL;  // read() pads its buffers
+
+        auto at = [&](qint64 nPos) {
+            return disasm.disAsm((char *)pData + nPos, (qint32)qMin<qint64>(N_DISASM_TAIL, nSize - nPos), code.nAddress + nPos, options);
+        };
+
+        // ---- code that reads e_lfanew ([reg + 0x3C]) and soon the export directory (0x78, 64-bit 0x88): rare
+        QList<qint64> listPlaces;
+
+        for (qint64 n = 0; n + 3 < nSize; n++) {
+            const quint8 nOp = pData[n];
+
+            if (((nOp != 0x8B) && (nOp != 0x03) && (nOp != 0x63)) || (pData[n + 2] != 0x3C) || ((pData[n + 1] & 0xC0) != 0x40) || ((pData[n + 1] & 0x07) == 4)) {
+                continue;
+            }
+
+            for (qint64 j = n + 3; j < qMin(n + N_RESOLVER_NEAR, nSize - 4); j++) {
+                if (input.bIs64 ? ((pData[j] == 0x88) && (pData[j + 1] == 0) && (pData[j + 2] == 0) && (pData[j + 3] == 0)) : (pData[j] == 0x78)) {
+                    listPlaces.append(n);
+                    break;
+                }
+            }
+        }
+
+        if (listPlaces.isEmpty()) {
+            continue;
+        }
+
+        QMultiHash<qint64, qint64> mapCallers;  // function -> its calls
+        QList<qint64> listEntries;
+
+        for (qint64 n = 0; n + 5 <= nSize; n++) {
+            if (pData[n] == 0xE8) {
+                const qint64 nTarget = n + 5 + (qint32)_readLE(pData + n + 1, 4);
+
+                if ((nTarget >= 0) && (nTarget < nSize)) {
+                    mapCallers.insert(nTarget, n);
+                }
+            }
+        }
+
+        listEntries = mapCallers.uniqueKeys();
+        std::sort(listEntries.begin(), listEntries.end());
+        QSet<qint64> setDone;
+
+        for (qint64 nPlace : listPlaces) {
+            QList<qint64>::const_iterator iter = std::upper_bound(listEntries.constBegin(), listEntries.constEnd(), nPlace);
+
+            if (iter == listEntries.constBegin()) {
+                continue;
+            }
+
+            const qint64 nLimit = (iter == listEntries.constEnd()) ? nSize : *iter;
+            const qint64 nEntry = *(iter - 1);
+
+            if ((nPlace - nEntry > N_RESOLVER_MAX) || setDone.contains(nEntry)) {
+                continue;
+            }
+
+            setDone.insert(nEntry);
+
+            // ---- the whole shape: headers, export directory, its names, and a loop that rotates, shifts or multiplies
+            bool bHeaders = false;
+            bool bDirectory = false;
+            bool bNames = false;
+            bool bHashes = false;
+            bool bLoop = false;
+
+            for (qint64 nPos = nEntry; nPos < qMin(nLimit, nEntry + N_RESOLVER_MAX);) {
+                const XDisasmAbstract::DISASM_RESULT insn = at(nPos);
+
+                if (!insn.bIsValid || (insn.nSize <= 0) || (insn.nOpcode == X86_INS_INT3)) {
+                    break;
+                }
+
+                const bool bMemory = insn.sOperands.contains(QChar('[')) && !insn.sOperands.contains(QString("sp"));
+                const qint64 nDisp = (bMemory && insn.nDispSize) ? (qint64)_readLE(pData + nPos + insn.nDispOffset, insn.nDispSize) : -1;
+                const qint64 nImm = ((insn.nImmSize > 0) && (insn.nImmSize <= 4)) ? (qint64)_readLE(pData + nPos + insn.nImmOffset, insn.nImmSize) : -1;
+                const qint64 nDirectory = input.bIs64 ? 0x88 : 0x78;
+                bHeaders = bHeaders || (nDisp == 0x3C);
+                bDirectory = bDirectory || (bHeaders && ((nDisp == nDirectory) || ((insn.nOpcode == X86_INS_ADD) && (nImm == nDirectory))));
+                bNames = bNames || (bDirectory && ((nDisp == 0x20) || ((insn.nOpcode == X86_INS_ADD) && (nImm == 0x20))));
+                bHashes = bHashes || (insn.nOpcode == X86_INS_ROL) || (insn.nOpcode == X86_INS_ROR) || (insn.nOpcode == X86_INS_IMUL) || (insn.nOpcode == X86_INS_SHL) ||
+                          (insn.nOpcode == X86_INS_CRC32);
+                bLoop = bLoop || ((insn.bIsJmp || insn.bIsCondJmp) && (insn.relType != XDisasmAbstract::RELTYPE_NONE) && (insn.nXrefToRelative <= code.nAddress + nPos) &&
+                                  (insn.nXrefToRelative >= code.nAddress + nEntry));
+                nPos += insn.nSize;
+            }
+
+            if (!bNames || !bHashes || !bLoop) {
+                continue;
+            }
+
+            // ---- the number at each call: the last constant loaded for it
+            QList<qint64> listCalls = mapCallers.values(nEntry);
+            std::sort(listCalls.begin(), listCalls.end());
+
+            for (qint32 i = 0; i < qMin<qint32>(listCalls.count(), N_CALLERS_READ); i++) {
+                const qint64 nCall = listCalls.at(i);
+                qint64 nNumber = -1;
+                QHash<qint64, qint32> mapVotes;  // decoding backwards can start inside an instruction: the most common reading
+
+                for (qint64 nStart = qMax<qint64>(0, nCall - N_ARGUMENT_BYTES); nStart < nCall; nStart++) {
+                    qint64 nPos = nStart;
+                    qint64 nLast = -1;
+
+                    while (nPos < nCall) {
+                        const XDisasmAbstract::DISASM_RESULT insn = at(nPos);
+
+                        if (!insn.bIsValid || (insn.nSize <= 0)) {
+                            break;
+                        }
+
+                        if (insn.bIsCall) {
+                            nLast = -1;
+                        } else if (((insn.nOpcode == X86_INS_PUSH) || (insn.nOpcode == X86_INS_MOV)) && (insn.nImmSize == 4)) {
+                            const quint32 nValue = (quint32)_readLE(pData + nPos + insn.nImmOffset, 4);
+                            const bool bImage = ((XADDR)nValue >= input.nImageBase) && ((XADDR)nValue < nImageEnd);
+                            nLast = ((nValue >= 0x10000) && (nValue < 0xFFFF0000) && !bImage) ? (qint64)nValue : nLast;
+                        }
+
+                        nPos += insn.nSize;
+                    }
+
+                    if ((nPos == nCall) && (nLast != -1) && (++mapVotes[nLast] > mapVotes.value(nNumber))) {
+                        nNumber = nLast;
+                    }
+                }
+
+                if ((nNumber != -1) && !mapNumbers.contains((quint32)nNumber)) {
+                    mapNumbers.insert((quint32)nNumber, {code.nOffset + nCall, code.nAddress + nCall});
+                    result.nResolver = result.nResolver ? result.nResolver : code.nAddress + nEntry;
+                }
+            }
+        }
+    }
+
+    result.nNumbers = mapNumbers.count();
+
+    if (result.nNumbers < N_NUMBERS_MIN) {
+        return result;
+    }
+
+    // ---- which formula: the known ones first, then the rotate family. It has to explain nearly all numbers
+    const APIDB &db = _getDb();
+    const qint32 nNeeded = qMax(N_NUMBERS_MIN, (result.nNumbers * 4 + 4) / 5);
+
+    auto addNamed = [&](quint32 nNumber, qint32 nName) {
+        HIT hit = {};
+        hit.nOffset = mapNumbers.value(nNumber).nOffset;
+        hit.nAddress = mapNumbers.value(nNumber).nAddress;
+        hit.nHash = nNumber;
+        hit.sAlgorithm = result.sFormula;
+        hit.sLibrary = QString::fromLatin1(g_pszLibraries[db.listNameLibrary.at(nName)]);
+        hit.sFunction = db.listNames.at(nName);
+        result.listNamed.append(hit);
+    };
+
+    for (qint32 nAlgorithm = ALGORITHM_ROR13; nAlgorithm <= ALGORITHM_SDBM; nAlgorithm++) {
+        QHash<quint32, qint32> mapFound;
+
+        for (QHash<quint32, NUMBER>::const_iterator iter = mapNumbers.constBegin(); iter != mapNumbers.constEnd(); ++iter) {
+            for (const DBENTRY &entry : _lookup(db, iter.key())) {
+                if ((entry.nAlgorithm == nAlgorithm) && !mapFound.contains(iter.key())) {
+                    mapFound.insert(iter.key(), (qint32)entry.nName);
+                }
+            }
+        }
+
+        if (mapFound.count() >= nNeeded) {
+            result.sFormula = QString::fromLatin1(g_pszAlgorithms[nAlgorithm]);
+
+            for (QHash<quint32, qint32>::const_iterator iter = mapFound.constBegin(); iter != mapFound.constEnd(); ++iter) {
+                addNamed(iter.key(), iter.value());
+            }
+
+            return result;
+        }
+    }
+
+    QList<QByteArray> listNames[3];
+
+    for (const QString &sName : db.listNames) {
+        const QByteArray baName = sName.toLatin1();
+        listNames[0].append(baName);
+        listNames[1].append(baName.toUpper());
+        listNames[2].append(baName.toLower());
+    }
+
+    static const char *apszCases[] = {"", "upper ", "lower "};
+    qint32 nBest = 0;
+    qint32 nSecond = 0;
+    QHash<quint32, qint32> mapBest;
+
+    for (qint32 nCase = 0; nCase < 3; nCase++) {
+        for (qint32 nKind = 0; nKind < 4; nKind++) {
+            for (qint32 nRotate = 1; nRotate < 32; nRotate++) {
+                const FORMULA formula = {nCase, (nKind & 1) != 0, (nKind & 2) != 0, nRotate};
+                QHash<quint32, qint32> mapFound;
+
+                for (qint32 i = 0; i < listNames[nCase].count(); i++) {
+                    const quint32 nHash = _formulaHash(formula, listNames[nCase].at(i));
+
+                    if (mapNumbers.contains(nHash) && !mapFound.contains(nHash)) {
+                        mapFound.insert(nHash, i);
+                    }
+                }
+
+                if (mapFound.count() > nBest) {
+                    nSecond = nBest;
+                    nBest = mapFound.count();
+                    mapBest = mapFound;
+                    result.sFormula = QString("%1%2 rol%3%4").arg(apszCases[nCase], formula.bXor ? "xor" : "add").arg(nRotate).arg(formula.bRotateFirst ? " first" : "");
+                } else {
+                    nSecond = qMax(nSecond, (qint32)mapFound.count());
+                }
+            }
+        }
+    }
+
+    if ((nBest < nNeeded) || (nSecond * 2 > nBest)) {
+        result.sFormula.clear();
+        return result;
+    }
+
+    for (QHash<quint32, qint32>::const_iterator iter = mapBest.constBegin(); iter != mapBest.constEnd(); ++iter) {
+        addNamed(iter.key(), iter.value());
+    }
+
+    return result;
+}
+
 HelperApiHash::RESULT HelperApiHash::scan(const QString &sFileName, XBinary::PDSTRUCT *pPdStruct)
 {
     RESULT result = {};
@@ -1227,6 +1518,16 @@ HelperApiHash::RESULT HelperApiHash::scan(const QString &sFileName, XBinary::PDS
             }
 
             nBudget -= nSize;
+        }
+    }
+
+    result.byNumber = lookedUpByNumber(HelperCodeChecks::read(&pe, N_CODE_SCAN_MAX));
+
+    for (const HIT &named : result.byNumber.listNamed) {
+        const bool bThere = std::any_of(listHits.constBegin(), listHits.constEnd(), [&](const HIT &hit) { return (hit.nHash == named.nHash) && (hit.sFunction == named.sFunction); });
+
+        if (!bThere) {
+            listHits.append(named);
         }
     }
 

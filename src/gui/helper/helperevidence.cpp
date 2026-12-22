@@ -11,9 +11,11 @@
 #include <cstring>
 #include <numeric>
 
+#include "helperapihash.h"
 #include "helpercil.h"
 #include "helpercodechecks.h"
 #include "helperlibsigs.h"
+#include "helpernetchecks.h"
 #include "helpernetclean.h"
 #include "helpernetinfo.h"
 #include "helperyara.h"
@@ -1571,13 +1573,22 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
 
     // debugger checks and VirtualProtect calls in the code, and what each TLS callback's code reaches
     QList<HelperCodeChecks::SITE> listCodeSites;
+    HelperApiHash::BYNUMBER byNumber = {};  // functions looked up by number
     QList<QStringList> listTlsChecks;  // per callback: the checks its code reaches
     bool bTlsJudged = false;           // every callback is code that could be followed
     QSet<XADDR> setEntryReach;         // code the entry point reaches (for a DLL: DllMain, run when it is loaded)
 
+    if (result.bIsNET && (result.nFileSize <= N_NET_MAX_DEEP_SCAN)) {
+        const HelperNetChecks::RESULT checks = HelperNetChecks::find(sFileName, result.nImageBase);
+        listCodeSites = checks.listSites;
+        setEntryReach = checks.setFirst;
+        result.bNetOrdinaryStreams = checks.bOrdinaryStreams;
+    }
+
     if (bTestCode) {
         const HelperCodeChecks::INPUT codeInput = HelperCodeChecks::read(&pe, N_ENTROPY_SAMPLE_MAX);
         listCodeSites = HelperCodeChecks::find(codeInput);
+        byNumber = HelperApiHash::lookedUpByNumber(codeInput);
         bTlsJudged = !result.listTLSCallbacks.isEmpty();
 
         if (bHasEntryPoint && result.bIsDll && !listCodeSites.isEmpty()) {
@@ -2291,7 +2302,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                     // a program's main always runs from the entry point; for a DLL it says the check runs on LoadLibrary
                     firstConfirmed = listConfirmed.isEmpty() ? listPlace.first() : firstConfirmed;
                     listConfirmed.append(QString("%1: %2%3").arg(sAddress, confirmation.listConfirmed.join(", "),
-                                                                  (bOnLoad && result.bIsDll) ? QString(" (runs when the DLL is loaded)") : QString()));
+                                                                  !bOnLoad ? QString() : result.bIsNET ? QString(" (runs first)") : result.bIsDll ? QString(" (runs when the DLL is loaded)") : QString()));
                 } else {
                     firstOther = (listHelpers.isEmpty() && listUnconfirmed.isEmpty()) ? listPlace.first() : firstOther;
 
@@ -2331,6 +2342,36 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                 _addIndicator(&result, family.sQuestionsId, CATEGORY_INFO, SEVERITY_INFO, 0, family.sQuestionsTitle, listParts.join(" | "), LOCATION_DISASM,
                               firstOther.nOffset, 0, firstOther.nAddress);
             }
+        }
+    }
+
+    // ---- OBFUSCATION: functions looked up by a number instead of their name (nothing in the imports, no name in the file)
+    if (byNumber.nNumbers >= 3) {
+        QStringList listNames;
+
+        for (const HelperApiHash::HIT &hit : byNumber.listNamed) {
+            listNames.append(hit.sFunction);
+        }
+
+        listNames.sort();
+        const QString sNames = listNames.isEmpty() ? QString("names not found") : listNames.mid(0, 4).join(", ") + ((listNames.count() > 4) ? QString(", ...") : QString());
+        _addIndicator(&result, "hidden_functions", CATEGORY_OBFUSCATION, SEVERITY_MEDIUM, 12, "Functions looked up by number", QString("%1: %2").arg(byNumber.nNumbers).arg(sNames),
+                      LOCATION_DISASM, -1, 0, byNumber.nResolver);
+    }
+
+    // ---- encrypted code and an exception handler: some programs decrypt themselves in the handler. Worth a look, no more
+    // (readable programs are left out: every C++ runtime has handlers)
+    if (!result.bCodeReadable && !result.bIsNET) {
+        bool bDense = result.bCodeUnreadable;
+
+        for (const SECTION &section : result.listSections) {
+            bDense = bDense || ((section.nIndex >= 0) && section.bExecute && (section.dEntropy >= D_ENTROPY_HIGH));
+        }
+
+        const QStringList listHandlers = _presentFunctions(setFunctions, {"AddVectoredExceptionHandler", "SetUnhandledExceptionFilter"});
+
+        if (bDense && !listHandlers.isEmpty()) {
+            _addIndicator(&result, "exception_handler", CATEGORY_INFO, SEVERITY_INFO, 0, "Exception handler and encrypted code", listHandlers.join(", "));
         }
     }
 

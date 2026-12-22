@@ -1,0 +1,19 @@
+<!-- DiE-Helper anti-analysis test programs, .NET SDK build: -p:Family=net_flags -p:Variant=h|b
+     Only ever scanned, never run. Built by _samples\build_anti_net_samples.cmd. -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>$(Family)_$(Variant)_core</AssemblyName>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <Optimize>true</Optimize>
+    <DebugType>none</DebugType>
+    <UseAppHost>false</UseAppHost>
+    <DefineConstants Condition="'$(Variant)' == 'h'">$(DefineConstants);HOSTILE</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(Family).cs;react.cs" />
+  </ItemGroup>
+</Project>

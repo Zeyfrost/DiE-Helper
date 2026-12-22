@@ -102,7 +102,16 @@ static qint32 _heuristicWeight(const QString &sReasons, qint32 nFull)
 // UPX1: the real one unpacks into a section that is writable and executable, and its code is not readable before
 static bool _isDoubtful(const XScanEngine::SCANSTRUCT &record, const HelperEvidence::RESULT &evidence)
 {
-    if (!evidence.bCodeReadable || record.bIsHeuristic || record.bIsAHeuristic) {
+    if (record.bIsHeuristic || record.bIsAHeuristic) {
+        return false;
+    }
+
+    // DiE only looks for the word "KoiVM"; the real one keeps its byte code in a metadata stream of its own
+    if (record.sName.contains("KoiVM", Qt::CaseInsensitive)) {
+        return evidence.bIsNET && evidence.bNetOrdinaryStreams;
+    }
+
+    if (!evidence.bCodeReadable) {
         return false;
     }
 
@@ -250,6 +259,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         }
 
         const bool bUpx = (record.sName.compare("UPX", Qt::CaseInsensitive) == 0);
+        const bool bNameOnly = bUpx || record.sName.contains("KoiVM", Qt::CaseInsensitive);
         bWarbirdDoubtful = bWarbirdDoubtful || record.sName.contains("Warbird", Qt::CaseInsensitive);
         bUpxDoubtful = bUpxDoubtful || bUpx;
 
@@ -257,7 +267,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
             if (indicator.sTitle == QString("DiE: %1").arg(getRecordTitle(record))) {
                 indicator.severity = HelperEvidence::SEVERITY_LOW;
                 indicator.nWeight = N_WEIGHT_HEURISTIC_MINOR;
-                indicator.sDetails += bUpx ? tr(" (not UPX, only named like it)")
+                indicator.sDetails += bNameOnly ? tr(" (not %1, only named like it)").arg(record.sName)
                                            : tr(" (doubtful: the code is readable)");
             }
         }

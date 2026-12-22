@@ -9,7 +9,7 @@ if not exist anti mkdir anti
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -property installationPath`) do set "VSDIR=%%i"
 set "VCB=%VSDIR%\VC\Auxiliary\Build"
-set "FAMILIES=anti_flags anti_objects anti_hw anti_timing anti_vm"
+set "FAMILIES=anti_flags anti_objects anti_hw anti_timing anti_vm anti_hash"
 set "LIBS=-lntdll -ladvapi32 -luser32"
 
 for %%A in (32 64) do (
