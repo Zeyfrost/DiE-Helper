@@ -1102,6 +1102,8 @@ static bool _isInside(const QMap<qint64, qint64> &mapRanges, qint64 nOffset)
 // Returns how many bytes belong to it. nBefore: how many bytes there are in front of pRaw
 static qint32 _neighbourLength(const quint8 *pRaw, const QByteArray &baDecoded, bool bIsAdd, qint32 nBefore)
 {
+    static const QRegularExpression regExpUrlEnd("(https?|ftp)://[A-Za-z0-9_.:/?=&%-]{4,}$");  // the text before that one may still be in front
+
     for (qint32 i = baDecoded.size() - N_MIN_ENCODED_LENGTH; i > 0; i--) {
         const quint8 nZero = pRaw[i - 1];
         QByteArray baBefore;
@@ -1120,7 +1122,7 @@ static qint32 _neighbourLength(const quint8 *pRaw, const QByteArray &baDecoded, 
             const QString sBefore = QString::fromLatin1(baBefore);
             const qint32 nScore = _scoreText(sBefore);
 
-            if ((nScore >= N_SCORE_NEIGHBOUR) && _readsLikeWords(sBefore) &&
+            if ((nScore >= N_SCORE_NEIGHBOUR) && (_readsLikeWords(sBefore) || sBefore.contains(regExpUrlEnd)) &&
                 (nScore >= _scoreText(QString::fromLatin1(baDecoded.left(i - 1).right(baBefore.size()))) + N_SCORE_ADVANTAGE)) {
                 return i;
             }

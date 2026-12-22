@@ -77,7 +77,7 @@ static qint32 _heuristicWeight(const QString &sReasons, qint32 nFull)
 {
     static const QRegularExpression regExpMinor(
         "^(Custom DOS|No IAT|Empty IAT|Empty EAT|No EAT|Phantom EAT|Strange exports|No-SEH|Section names repeating|Text section is not first|Only one section|"
-        "Anti-debug|High entropy VA without ASLR|ASLR with stripped relocs|Sections like Nullsoft|Sections like a protector|Recurring import names|Embedded PE|Base of code mismatch|SFX|"
+        "Anti-debug|High entropy VA without ASLR|ASLR with stripped relocs|Sections like Nullsoft|Sections like WiX|EXE in imports|Too many sections|Sections like a protector|Recurring import names|Embedded PE|Base of code mismatch|SFX|"
         "EXE as DLL|Short names|Watermark|Modified build info|Modified managed EP|CLR constructor|Virtualization|Anti-ILDASM|Strange EP position|"
         ".* has wrong (offset|size)|.* zero padding)",
         QRegularExpression::CaseInsensitiveOption);
@@ -109,6 +109,11 @@ bool HelperVerdict::isDoubtful(const XScanEngine::SCANSTRUCT &record, const Help
     // DiE only looks for the word "KoiVM"; the real one keeps its byte code in a metadata stream of its own
     if (record.sName.contains("KoiVM", Qt::CaseInsensitive)) {
         return evidence.bIsNET && evidence.bNetOrdinaryStreams;
+    }
+
+    // "elf walk" is five fixed bytes, anywhere in the code
+    if (record.sName.contains("obfusheader", Qt::CaseInsensitive)) {
+        return record.sInfo == QString("elf walk");
     }
 
     if (!evidence.bCodeReadable) {
@@ -275,7 +280,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
                 indicator.severity = HelperEvidence::SEVERITY_LOW;
                 indicator.nWeight = N_WEIGHT_HEURISTIC_MINOR;
                 indicator.sDetails += bNameOnly ? tr(" (not %1, only named like it)").arg(record.sName)
-                                           : tr(" (doubtful: the code is readable)");
+                                                : (evidence.bCodeReadable ? tr(" (doubtful: the code is readable)") : tr(" (doubtful: a very short match)"));
             }
         }
     }
@@ -302,7 +307,51 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         }
     }
 
-    if (evidence.bCodeReadable || evidence.bNoCode || (evidence.bIsNET && !evidence.listDenseNotRandom.isEmpty())) {
+    // "No IAT" is the missing import table once more
+    const bool bNoImports = std::any_of(evidence.listIndicators.cbegin(), evidence.listIndicators.cend(), [](const HelperEvidence::INDICATOR &indicator) { return indicator.sId == "no_imports"; });
+
+    for (HelperEvidence::INDICATOR &indicator : listDetections) {
+        const QString sReasons = indicator.sDetails.section(QString(" - signature "), 0, 0).trimmed();
+
+        if (bNoImports && (indicator.severity != HelperEvidence::SEVERITY_HIGH) && ((sReasons == QString("No IAT")) || (sReasons == QString("Empty IAT")))) {
+            indicator.category = HelperEvidence::CATEGORY_INFO;
+            indicator.severity = HelperEvidence::SEVERITY_INFO;
+            indicator.nWeight = 0;
+        }
+    }
+
+    // DiE's heuristic also reads the programs inside the file: a section this file does not have says nothing about it
+    {
+        static const QRegularExpression regExpSection("^(?:EP-)?section #\\d+ \\(\"([A-Za-z0-9._]+)\"\\)", QRegularExpression::CaseInsensitiveOption);
+        QSet<QString> stNames;
+
+        for (const HelperEvidence::SECTION &section : evidence.listSections) {
+            stNames.insert(section.sName);
+        }
+
+        for (HelperEvidence::INDICATOR &indicator : listDetections) {
+            if ((indicator.severity == HelperEvidence::SEVERITY_HIGH) || (indicator.category != HelperEvidence::CATEGORY_PACKING) || evidence.listSections.isEmpty()) {
+                continue;
+            }
+
+            const QStringList listReasons = indicator.sDetails.section(QString(" - signature "), 0, 0).split(QString(" + "), Qt::SkipEmptyParts);
+            bool bElsewhere = !listReasons.isEmpty();
+
+            for (const QString &sReason : listReasons) {
+                const QRegularExpressionMatch match = regExpSection.match(sReason.trimmed());
+                bElsewhere = bElsewhere && match.hasMatch() && !match.captured(1).isEmpty() && !stNames.contains(match.captured(1));
+            }
+
+            if (bElsewhere) {
+                indicator.category = HelperEvidence::CATEGORY_INFO;
+                indicator.severity = HelperEvidence::SEVERITY_INFO;
+                indicator.nWeight = 0;
+                indicator.sDetails += tr(" (a program inside the file)");
+            }
+        }
+    }
+
+    {
         QSet<QString> stData;
 
         for (const QString &sName : evidence.listDenseNotRandom) {
@@ -315,17 +364,19 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
             }
         }
 
+        const bool bWixSetup = evidence.bCodeReadable && std::any_of(evidence.listSections.cbegin(), evidence.listSections.cend(), [](const HelperEvidence::SECTION &section) { return section.sName == ".wixburn"; });
+
         for (HelperEvidence::INDICATOR &indicator : listDetections) {
             if ((indicator.nWeight == N_WEIGHT_DETECTION_HEURISTIC) && (indicator.category == HelperEvidence::CATEGORY_PACKING)) {
                 static const QRegularExpression regExpCompressed("^Section #\\d+ \\(\"(.*)\"\\) compressed$");
-                static const QRegularExpression regExpInit("^Section #\\d+ \\(\"INIT\"\\) has RWX$");
+                static const QRegularExpression regExpInit("^Section #\\d+ \\(\"(INIT|\\.textbss)\"\\) has RWX$");
                 QStringList listOther;
                 qint32 nRepeated = 0;
 
                 for (const QString &sReason : indicator.sDetails.section(QString(" - signature "), 0, 0).split(QString(" + "), Qt::SkipEmptyParts)) {
                     const QRegularExpressionMatch match = regExpCompressed.match(sReason);
 
-                    if ((match.hasMatch() && stData.contains(match.captured(1))) || regExpInit.match(sReason).hasMatch()) {
+                    if ((match.hasMatch() && stData.contains(match.captured(1))) || regExpInit.match(sReason).hasMatch() || (bWixSetup && (sReason == QString("Overlay high entropy")))) {
                         nRepeated++;
                     } else {
                         listOther.append(sReason);
