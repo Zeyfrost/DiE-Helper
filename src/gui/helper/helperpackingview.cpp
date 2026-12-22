@@ -25,6 +25,7 @@
 #include "dialoghexview.h"
 #include "dialogmultidisasm.h"
 #include "helperassistantpanel.h"
+#include "helpercolors.h"
 #include "helperdetailsview.h"
 #include "helperlibsigs.h"
 #include "helperprogress.h"
@@ -144,6 +145,7 @@ HelperPackingView::HelperPackingView(QWidget *pParent) : QWidget(pParent)
     m_pTreeIndicators->setHeaderLabels({tr("Severity"), tr("Category"), tr("Indicator"), tr("Details"), tr("Location")});
     m_pTreeIndicators->setRootIsDecorated(false);
     m_pTreeIndicators->setAlternatingRowColors(true);
+    HelperColors::setCalmRows(m_pTreeIndicators);
     m_pTreeIndicators->setUniformRowHeights(true);
     m_pTreeIndicators->setSelectionMode(QAbstractItemView::SingleSelection);
     m_pTreeIndicators->header()->setStretchLastSection(false);
@@ -955,9 +957,8 @@ QString HelperPackingView::_textToHtml(const QString &sText)
 QColor HelperPackingView::_severityColor(HelperEvidence::SEVERITY severity)
 {
     switch (severity) {
-        case HelperEvidence::SEVERITY_HIGH: return QColor(220, 60, 60);
-        case HelperEvidence::SEVERITY_MEDIUM: return QColor(230, 150, 30);
-        case HelperEvidence::SEVERITY_LOW: return QColor(200, 190, 60);
+        case HelperEvidence::SEVERITY_HIGH: return QColor(230, 150, 30);
+        case HelperEvidence::SEVERITY_MEDIUM: return QColor(200, 190, 60);
         default: return QColor(130, 130, 130);
     }
 }

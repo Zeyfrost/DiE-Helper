@@ -2,6 +2,8 @@
 // table row, exportable as CSV. The work runs off the GUI thread; nothing is ever executed.
 #include "helperbatch.h"
 
+#include "helpercolors.h"
+
 #include <QCheckBox>
 #include <QDir>
 #include <QDirIterator>
@@ -63,6 +65,7 @@ HelperBatchDialog::HelperBatchDialog(QWidget *pParent, XOptions *pOptions) : QDi
     m_pTableWidget->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_pTableWidget->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_pTableWidget->setAlternatingRowColors(true);
+    HelperColors::setCalmRows(m_pTableWidget);
     m_pTableWidget->setWordWrap(false);
     m_pTableWidget->verticalHeader()->setVisible(false);
     m_pTableWidget->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);

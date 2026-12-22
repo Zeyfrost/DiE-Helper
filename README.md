@@ -38,9 +38,12 @@ bar, the plan beside a details panel, and the evidence list (collapsible).
 
 ### What the Packing tab shows
 - **Tab title = verdict.** It's coloured so you can read it without opening the tab:
-  - red: `Packing: UPX 5.30`, `Packing: likely packed` or `Obfuscated: ConfuserEx`
-  - orange: `Anti-analysis` or `Likely obfuscated`
-  - green: `Protection: none`
+  - red: a protector that can't be undone statically, like `Packing: VMProtect`
+  - orange: any other packer, `Packing: likely packed` or `Obfuscated: ConfuserEx`
+  - yellow: `Anti-analysis`
+  - green: a packer the Helper unpacks, like `Packing: UPX 5.30`
+  - blue: an installer or a script in a wrapper
+  - grey: `Protection: none`
 - **Verdict line:**
   - *PACKED / PROTECTED: \<name\>* when DiE has a signature for the packer
   - *LIKELY PACKED - unknown packer* when it does not but the file evidence says so
@@ -50,7 +53,7 @@ bar, the plan beside a details panel, and the evidence list (collapsible).
   - *NO PROTECTION FOUND* when there is nothing of all this
   - scores (packing, obfuscation/anti-analysis, 0-100), PE32/64, EXE/DLL, .NET, file entropy
 - **Section map:** the PE layout drawn to scale.
-  - Each section is coloured by entropy: blue data, green code, orange suspicious, red packed/encrypted.
+  - Each section is coloured by entropy: blue data, green code, yellow suspicious, orange packed/encrypted.
   - Virtual-only sections (e.g. `UPX0`, the unpacking target) are hatched.
   - R/W/X flags are shown, with RWX marked `!`.
   - The overlay is included, and an **EP** marker points at the entry point.

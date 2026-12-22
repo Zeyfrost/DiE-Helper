@@ -15,14 +15,14 @@ class HelperVerdict {
 
 public:
     enum LEVEL {
-        LEVEL_CLEAN = 0,     // green
-        LEVEL_SUSPICIOUS,    // orange: possibly packed / obfuscation or anti-analysis signs
-        LEVEL_PACKED         // red: named packer/protector/obfuscator or likely packed
+        LEVEL_CLEAN = 0,     // nothing found
+        LEVEL_SUSPICIOUS,    // possibly packed / obfuscation or anti-analysis signs
+        LEVEL_PACKED         // named packer/protector/obfuscator or likely packed
     };
 
     struct RESULT {
         LEVEL level;
-        QColor color;
+        QColor color;            // what was found (helpercolors.h)
         QString sHeadlineHtml;   // "PACKED / PROTECTED: UPX 5.30<br>..." (HTML)
         QString sShort;          // plain one-liner for tables/CSV: "Packed: UPX 5.30 + anti-analysis"
         QString sTabTitle;       // "Packing: UPX 5.30"

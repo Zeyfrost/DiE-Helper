@@ -2,6 +2,8 @@
 // the packing / obfuscation scores and a verdict. Shared by the Packing tab and the batch scan.
 #include "helperverdict.h"
 
+#include "helpercolors.h"
+
 #include <QDir>
 #include <QRegularExpression>
 #include <QSet>
@@ -590,9 +592,32 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     nObfuscationScore = qMin(100, nObfuscationScore);
 
     // --- verdict
-    const QColor colorRed(220, 60, 60);
-    const QColor colorOrange(230, 150, 30);
-    const QColor colorGreen(70, 170, 90);
+    // one protector is enough for red; green only when every packer named is one the Helper unpacks
+    bool bProtector = !evidence.sProtector.isEmpty();
+    bool bSimplePacker = !result.listNamedPackers.isEmpty();
+
+    for (const XScanEngine::SCANSTRUCT &record : listRecords) {
+        const bool bNamed = !record.sName.isEmpty() && !record.bIsHeuristic && !record.bIsAHeuristic && !isDoubtful(record, evidence, listRecords);
+        bProtector = bProtector || (bNamed && !isObfuscatorType(record.sType, record.sName) &&
+                                    (record.sType.contains("protect", Qt::CaseInsensitive) || record.sType.contains("virtualiz", Qt::CaseInsensitive)));
+    }
+
+    for (const QString &sName : result.listNamedPackers) {
+        static const QStringList listSimple = {"UPX", "ASPack", "FSG", "MEW", "NsPack", "Petite", "yoda's Crypter", "yC"};
+        bSimplePacker = bSimplePacker && std::any_of(listSimple.cbegin(), listSimple.cend(), [&sName](const QString &sSimple) {
+                            return (sName.compare(sSimple, Qt::CaseInsensitive) == 0) || sName.startsWith(sSimple + QString(" "), Qt::CaseInsensitive);
+                        });
+    }
+
+    const QColor colorPacked = bProtector ? HelperColors::protector() : ((bSimplePacker && !evidence.bIsElf) ? HelperColors::simplePacker() : HelperColors::packing());
+    QColor colorKind;  // of the main finding, the first line of the headline
+
+    // one line of the headline in the colour of what it names
+    auto headlinePart = [&colorKind](const QColor &color, const QString &sHtml) {
+        colorKind = colorKind.isValid() ? colorKind : color;
+
+        return QString("<span style='color:%1'>%2</span>").arg(color.name(), sHtml);
+    };
 
     QString sHeadline;
     QString sShort;
@@ -658,22 +683,30 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         result.level = LEVEL_CLEAN;
     }
 
+    if (!bNotPacked) {
+        listHeadline.append(headlinePart(colorPacked, sHeadline.toHtmlEscaped()));  // a version can be text out of the file
+    }
+
     if (evidence.wrapper.isValid() && !isPacked(result, evidence) && (nPackingScore < N_PACKED_SCORE)) {
         // what matters about such a file: the EXE is only the starter, or only the setup
         if (evidence.wrapper.bUninstaller) {
-            listHeadline.append(tr("UNINSTALLER (%1)").arg(evidence.wrapper.sName.toHtmlEscaped()));
+            listHeadline.append(headlinePart(HelperColors::wrapper(), tr("UNINSTALLER (%1)").arg(evidence.wrapper.sName.toHtmlEscaped())));
             addFound(evidence.wrapper.sName, tr(": %1").arg(evidence.wrapper.sName));
         } else if (evidence.wrapper.bInstaller) {
-            listHeadline.append(tr("INSTALLER (%1): the files it installs are inside").arg(evidence.wrapper.sName.toHtmlEscaped()));
+            listHeadline.append(headlinePart(HelperColors::wrapper(), tr("INSTALLER (%1): the files it installs are inside").arg(evidence.wrapper.sName.toHtmlEscaped())));
             addFound(tr("%1 installer").arg(evidence.wrapper.sName), tr(": %1 installer").arg(evidence.wrapper.sName));
         } else {
-            listHeadline.append(tr("%1 PROGRAM in a wrapper (%2): the EXE only starts it").arg(evidence.wrapper.sLanguage.toUpper().toHtmlEscaped(), evidence.wrapper.sName));
+            listHeadline.append(headlinePart(HelperColors::wrapper(), tr("%1 PROGRAM in a wrapper (%2): the EXE only starts it").arg(evidence.wrapper.sLanguage.toUpper().toHtmlEscaped(), evidence.wrapper.sName.toHtmlEscaped())));
             addFound(tr("%1 program (%2)").arg(evidence.wrapper.sLanguage, evidence.wrapper.sName), tr(": %1 program (%2)").arg(evidence.wrapper.sLanguage, evidence.wrapper.sName));
         }
     }
 
+    if (bNotPacked && !listFound.isEmpty()) {
+        sTabTitle = listFound.first();  // "NSIS installer", "AutoIt program (...)"; a protection below comes first
+    }
+
     if (!result.listNamedObfuscators.isEmpty()) {
-        listHeadline.append(tr("OBFUSCATED: %1").arg(result.listNamedObfuscators.join(", ")).toHtmlEscaped());
+        listHeadline.append(headlinePart(HelperColors::obfuscation(), tr("OBFUSCATED: %1").arg(result.listNamedObfuscators.join(", ")).toHtmlEscaped()));
         addFound(tr("Obfuscated: %1").arg(result.listNamedObfuscators.join(", ")), tr(" + obfuscated (%1)").arg(result.listNamedObfuscators.join(", ")));
         sTabTitle = bNotPacked ? tr("Obfuscated: %1").arg(result.listNamedObfuscators.first()) : sTabTitle + tr(" + obfuscated");
         result.level = LEVEL_PACKED;
@@ -699,15 +732,15 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         QStringList listParts;
 
         if (!listObfuscation.isEmpty()) {
-            listParts.append(tr("OBFUSCATION: %1").arg(QStringList(listObfuscation.mid(0, 3)).join(", ")));
+            listParts.append(headlinePart(HelperColors::obfuscation(), tr("OBFUSCATION: %1").arg(QStringList(listObfuscation.mid(0, 3)).join(", ")).toHtmlEscaped()));
         }
 
         if (!listAnti.isEmpty()) {
-            listParts.append(tr("ANTI-ANALYSIS: %1").arg(QStringList(listAnti.mid(0, 3)).join(", ")));
+            listParts.append(headlinePart(HelperColors::antiAnalysis(), tr("ANTI-ANALYSIS: %1").arg(QStringList(listAnti.mid(0, 3)).join(", ")).toHtmlEscaped()));
         }
 
         if (!listParts.isEmpty()) {
-            listHeadline.append(QString("<span style='color:%1'>%2</span>").arg(colorOrange.name(), listParts.join(QString(" | ")).toHtmlEscaped()));
+            listHeadline.append(listParts.join(QString(" | ")));
 
             if (!listObfuscation.isEmpty()) {
                 addFound(tr("Likely obfuscated"), tr(" + obfuscation"));
@@ -728,7 +761,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
 
     if (bNotPacked) {
         if (listFound.isEmpty()) {
-            listHeadline.append(tr("NO PROTECTION FOUND"));
+            listHeadline.append(headlinePart(HelperColors::nothing(), tr("NO PROTECTION FOUND")));
             listFound.append(tr("No protection found"));
         }
 
@@ -741,11 +774,10 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
 
         sTabTitle = sTabTitle.isEmpty() ? tr("Protection: none") : sTabTitle;
     } else {
-        listHeadline.prepend(sHeadline.toHtmlEscaped());  // a version can be text out of the file
         sShort += listFound.join(QString());
     }
 
-    result.color = (result.level == LEVEL_PACKED) ? colorRed : ((result.level == LEVEL_SUSPICIOUS) ? colorOrange : colorGreen);
+    result.color = colorKind;
     result.sHeadlineHtml = listHeadline.join(QString("<br>"));
     result.sShort = sShort;
     result.sTabTitle = sTabTitle;

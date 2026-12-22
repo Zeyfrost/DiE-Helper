@@ -10,7 +10,7 @@
 #include <QtMath>
 
 static const qint32 N_BAR_HEIGHT = 52;
-static const qint32 N_MARKER_HEIGHT = 16;
+static const qint32 N_MARKER_HEIGHT = 24;
 static const qint32 N_MIN_BLOCK = 46;
 static const qint32 N_GAP = 2;
 
@@ -62,10 +62,10 @@ QColor HelperSectionMap::entropyToColor(double dEntropy)
     } else if (dEntropy < 6.5) {
         return QColor(46, 139, 87);  // normal code
     } else if (dEntropy < 7.2) {
-        return QColor(214, 137, 16);  // suspicious: encrypted / obfuscated / compressed resources
+        return QColor(160, 142, 30);  // yellow, suspicious: encrypted / obfuscated / compressed resources
     }
 
-    return QColor(200, 40, 40);  // compressed or encrypted
+    return QColor(214, 137, 16);  // orange, compressed or encrypted
 }
 
 void HelperSectionMap::_layout()
@@ -208,7 +208,14 @@ void HelperSectionMap::paintEvent(QPaintEvent *pEvent)
             QString sFlags = QString("%1%2%3").arg(section.bRead ? "R" : "-", section.bWrite ? "W" : "-", section.bExecute ? "X" : "-");
             QRect rectLine3 = rectLine2.adjusted(0, fmSmall.height(), 0, 0);
             bool bRWX = section.bWrite && section.bExecute;
-            painter.setPen(bRWX ? QColor(255, 230, 120) : QColor(235, 235, 235));
+            painter.setPen(bRWX ? QColor(Qt::white) : QColor(235, 235, 235));
+
+            if (bRWX) {
+                QFont fontFlags = fontSmall;
+                fontFlags.setBold(true);
+                painter.setFont(fontFlags);
+            }
+
             painter.drawText(rectLine3, Qt::AlignLeft | Qt::AlignTop, sFlags + (bRWX ? QString(" !") : QString()));
         }
     }
@@ -226,7 +233,7 @@ void HelperSectionMap::paintEvent(QPaintEvent *pEvent)
 
         painter.setPen(QColor(255, 220, 0));
         painter.setFont(fontName);
-        painter.drawText(QRect(nCenter - 30, rectMarker.top() + 6, 60, N_MARKER_HEIGHT - 4), Qt::AlignHCenter | Qt::AlignTop, QString("EP"));
+        painter.drawText(QRect(nCenter - 30, rectMarker.top() + 7, 60, N_MARKER_HEIGHT - 7), Qt::AlignHCenter | Qt::AlignTop, QString("EP"));
     }
 }
 

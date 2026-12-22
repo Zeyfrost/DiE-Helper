@@ -1,6 +1,8 @@
 // DiE Helper (fork addition): the details panel of the Packing tab (selected item, tool results, history, log).
 #include "helperdetailsview.h"
 
+#include "helpercolors.h"
+
 #include <QComboBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -27,6 +29,7 @@ HelperDetailsView::HelperDetailsView(QWidget *pParent) : QWidget(pParent)
     m_pTreeTable = new QTreeWidget(this);
     m_pTreeTable->setRootIsDecorated(false);
     m_pTreeTable->setAlternatingRowColors(true);
+    HelperColors::setCalmRows(m_pTreeTable);
     m_pTreeTable->setUniformRowHeights(true);
 
     m_pStackedWidget = new QStackedWidget(this);

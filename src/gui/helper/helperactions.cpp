@@ -196,9 +196,8 @@ HelperActions::HelperActions(QWidget *pParent) : QObject(pParent)
 
 QAction *HelperActions::_addAction(QMenu *pMenu, const QString &sName, const QString &sDescription, const char *pszSlot)
 {
-    // "Name <tab> description": Qt draws the part after the tab right-aligned, like a shortcut, so every
-    // entry says what it does without opening anything
-    QAction *pAction = pMenu->addAction(QString("%1\t%2").arg(sName, sDescription));
+    // the description is a tooltip: as a second column (after a tab) Qt makes the menu twice as wide as its text
+    QAction *pAction = pMenu->addAction(sName);
     pAction->setToolTip(sDescription);
 
     if (pszSlot) {
@@ -221,12 +220,17 @@ QWidget *HelperActions::createToolBar(QWidget *pParent)
 
     auto addMenuButton = [&](const QString &sText, const QString &sToolTip) {
         QToolButton *pButton = new QToolButton(pBar);
-        pButton->setText(sText + QString("  ▾"));
+        pButton->setText(sText + QString("    "));  // room for the arrow the style draws
+        pButton->setAccessibleName(sText);
         pButton->setToolTip(sToolTip);
         pButton->setToolButtonStyle(Qt::ToolButtonTextOnly);
         pButton->setPopupMode(QToolButton::InstantPopup);
         QMenu *pMenu = new QMenu(pButton);
         pMenu->setToolTipsVisible(true);
+        // no light shadow behind greyed out entries: on a dark theme it makes them look blurred
+        QPalette palette = pMenu->palette();
+        palette.setColor(QPalette::Disabled, QPalette::Light, palette.color(QPalette::Window));
+        pMenu->setPalette(palette);
         pButton->setMenu(pMenu);
         pLayout->addWidget(pButton);
         m_listMenuButtons.append(pButton);
@@ -249,8 +253,8 @@ QWidget *HelperActions::createToolBar(QWidget *pParent)
     m_pActionReadable = _addAction(m_pMenuDecode, tr("Readable copy"), tr("a copy with the decoded strings in place, for reading"), SLOT(onReadableCopy()));
     m_pMenuDecode->addSeparator();
     m_pActionNetUnwrap = _addAction(m_pMenuDecode, tr(".NET: extract carried files"), tr("single-file bundle, Costura, assemblies in resources"), SLOT(onNetUnwrap()));
-    m_pActionNetRename = _addAction(m_pMenuDecode, tr(".NET: readable names"), tr("a copy with the scrambled names replaced (may break)"), SLOT(onNetRename()));
-    m_pActionNetStrings = _addAction(m_pMenuDecode, tr(".NET: decrypt strings"), tr("a copy with the decrypted text in place of the decryptor calls (may break)"), SLOT(onNetStrings()));
+    m_pActionNetRename = _addAction(m_pMenuDecode, tr(".NET: readable names (may break)"), tr("a copy with the scrambled names replaced"), SLOT(onNetRename()));
+    m_pActionNetStrings = _addAction(m_pMenuDecode, tr(".NET: decrypt strings (may break)"), tr("a copy with the decrypted text in place of the decryptor calls"), SLOT(onNetStrings()));
     m_pActionNetDecompile = _addAction(m_pMenuDecode, tr(".NET: decompile to C#"), tr("a C# project, written by ILSpy's ilspycmd"), SLOT(onNetDecompile()));
 
     // entries greyed out when they cannot apply to the open file (checked in _updateButtons)
@@ -277,10 +281,10 @@ QWidget *HelperActions::createToolBar(QWidget *pParent)
          isNative);
     gate(_addAction(m_pMenuRepair, tr("Restore section flags"), tr("no more writable + executable sections"), SLOT(onRestoreFlags())), hasRwx);
     gate(_addAction(m_pMenuRepair, tr("Rename section..."), tr("give a section a new name"), SLOT(onRenameSection())), isPE);
-    gate(_addAction(m_pMenuRepair, tr("Stop TLS callbacks"), tr("code that runs before the entry point: neutralize or remove (may break)"), SLOT(onRemoveTls())),
+    gate(_addAction(m_pMenuRepair, tr("Stop TLS callbacks (may break)"), tr("code that runs before the entry point: neutralize or remove"), SLOT(onRemoveTls())),
          [this]() { return m_bHasEvidence && !m_evidence.listTLSCallbacks.isEmpty(); });
     m_pMenuRepair->addSeparator();
-    gate(_addAction(m_pMenuRepair, tr("Strip overlay"), tr("remove data appended after the image (may break)"), SLOT(onStripOverlay())),
+    gate(_addAction(m_pMenuRepair, tr("Strip overlay (may break)"), tr("remove data appended after the image"), SLOT(onStripOverlay())),
          [hasOverlay, isPE]() { return isPE() && hasOverlay(); });
     gate(_addAction(m_pMenuRepair, tr("Fix checksum"), tr("recompute the PE checksum"), SLOT(onFixChecksum())), isPE);
 
@@ -362,10 +366,10 @@ void HelperActions::_updateButtons()
     // entries that do not apply stay visible but greyed out, so every tool can be discovered
     m_pActionUnpack->setEnabled(bPE && m_bUnpackerAvailable);
     bool bUpx = m_sUnpacker.startsWith("UPX");
-    m_pActionUnpack->setText(QString("%1\t%2").arg(m_bUnpackerAvailable ? tr("Unpack %1").arg(m_sUnpacker) : tr("Unpack (built-in)"),
-                                                   !m_bUnpackerAvailable ? tr("no built-in unpacker recognises this file")
-                                                   : bUpx                ? tr("the Helper's UPX decoder (all versions), DiE's as a fallback")
-                                                                         : tr("DiE's own unpacker for this file")));
+    m_pActionUnpack->setText(m_bUnpackerAvailable ? tr("Unpack %1").arg(m_sUnpacker) : tr("Unpack (built-in)"));
+    m_pActionUnpack->setToolTip(!m_bUnpackerAvailable ? tr("no built-in unpacker recognises this file")
+                                : bUpx                ? tr("the Helper's UPX decoder (all versions), DiE's as a fallback")
+                                                      : tr("DiE's own unpacker for this file"));
     m_pActionRepairUpx->setEnabled(bPE && m_bBrokenUpx);
     m_pActionOep->setEnabled(bPE && !m_evidence.bIsNET);
     m_pActionDecompress->setEnabled(bPE && !m_evidence.bIsNET);
