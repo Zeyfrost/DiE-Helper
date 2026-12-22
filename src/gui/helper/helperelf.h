@@ -54,6 +54,8 @@ public:
         XADDR nEntry;                // 0: none
         XADDR nMain;                 // main(), as the start code passes it on; 0: not found
         qint64 nEnd;                 // where the headers say the file ends
+        qint64 nDynamic;             // file offset of the dynamic segment, -1: none
+        qint64 nDynamicSize;         // its size in the file
         QList<SEGMENT> listSegments;
         QList<SECTION> listSections;
         QStringList listLibraries;
@@ -70,6 +72,9 @@ public:
     static RESULT parse(const QByteArray &baFile);
     // the file offset of a loaded address, -1 if it is not in the file
     static qint64 toOffset(const RESULT &elf, XADDR nAddress);
+    // address -> value for the relative relocations of a program at the addresses its file gives: tables of addresses are
+    // zeros in the file. Only RELA; the values of REL and RELR are already in place
+    static QHash<XADDR, quint64> relocations(const QByteArray &baFile, const RESULT &elf);
 };
 
 #endif  // HELPERELF_H

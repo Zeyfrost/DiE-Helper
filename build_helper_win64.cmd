@@ -18,6 +18,9 @@ call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 if not exist "%BLD%\build.ninja" (
     cmake -S "%SRC%" -B "%BLD%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_PEID=OFF -DCMAKE_PREFIX_PATH="%QT_PREFIX_PATH%" || exit /b 1
 )
+rem ninja reads the compiler's list of headers as UTF-8; in another code page a localized compiler's list is not understood,
+rem and files are not compiled again after a header changed
+chcp 65001 >nul
 cmake --build "%BLD%" || exit /b 1
 
 rem Signature database. DiE's "Update database" button empties db\ and writes the newest official database,

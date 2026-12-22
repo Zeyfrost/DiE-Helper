@@ -30,6 +30,8 @@ set(HELPER_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/helpermsvcsigs.h
     ${CMAKE_CURRENT_LIST_DIR}/helperstrings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperstrings.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperemulator.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperemulator.h
     ${CMAKE_CURRENT_LIST_DIR}/helperannotate.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperannotate.h
     ${CMAKE_CURRENT_LIST_DIR}/helperapihash.cpp

@@ -1,6 +1,6 @@
 """Encrypted and obfuscated test programs for Windows and Linux, and normal programs that look similar (never run; only
 scanned). Needs ZIG (zig.exe) and pefile; upx on the PATH is optional. Writes crypt/<h|b>_<case>_<build>.<exe|elf>:
-h = encrypted or obfuscated, b = normal. Everything is made from fixed seeds."""
+h = encrypted or obfuscated, b = normal. Everything is made from fixed seeds. [case...]: builds only these cases, into the folder as it is."""
 import os, random, struct, subprocess, sys, zlib, shutil
 from concurrent.futures import ThreadPoolExecutor
 import pefile
@@ -66,6 +66,14 @@ def stream(data, seed):
     return bytes(out)
 
 
+def rc4(data, key):
+    s = list(range(256)); j = i = 0; out = bytearray()
+    for i in range(256): j = (j + s[i] + key[i % len(key)]) & 255; s[i], s[j] = s[j], s[i]
+    i = j = 0
+    for c in data: i = (i + 1) & 255; j = (j + s[i]) & 255; s[i], s[j] = s[j], s[i]; out.append(c ^ s[(s[i] + s[j]) & 255])
+    return bytes(out)
+
+
 STREAM_C = """NOINLINE static void unstream(unsigned char *p, const unsigned char *q, int n, unsigned x)
 { for (int i = 0; i < n; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; p[i] = q[i] ^ (unsigned char)x; } }
 """
@@ -128,6 +136,21 @@ def case(name):
         d = STREAM_C; m = ""
         for i, t in enumerate(TEXTS): d += c_bytes(f"t{i}", stream(t.encode() + b"\0", 0x1234567 + i)); m += f"{{ unsigned char t[80]; unstream(t, t{i}, sizeof(t{i}), {0x1234567 + i}u); puts((char *)t); }}"
         return d, m
+    if name == "strings_rc4":  # decrypted and printed inside one function
+        d = """NOINLINE static void show(const unsigned char *q, int n, const char *key) { unsigned char s[256], t[80], x; int i, j = 0, k = 0;
+for (i = 0; i < 256; i++) s[i] = (unsigned char)i; for (i = 0; i < 256; i++) { j = (j + s[i] + key[i % 11]) & 255; x = s[i]; s[i] = s[j]; s[j] = x; }
+for (i = j = 0; k < n; k++) { i = (i + 1) & 255; j = (j + s[i]) & 255; x = s[i]; s[i] = s[j]; s[j] = x; t[k] = q[k] ^ s[(s[i] + s[j]) & 255]; } puts((char *)t); }\n"""; m = ""
+        for i, t in enumerate(TEXTS): d += c_bytes(f"t{i}", rc4(t.encode() + b"\0", b"Zq7#kP2!xW%d" % i)); m += f"show(t{i}, sizeof(t{i}), \"Zq7#kP2!xW{i}\");"
+        return d, m
+    if name == "strings_key":  # a key of 13 bytes, the loop is part of main()
+        k = rnd(13); d = c_bytes("g_key", k); m = ""
+        for i, t in enumerate(TEXTS): d += c_bytes(f"t{i}", bytes(c ^ k[j % 13] for j, c in enumerate(t.encode() + b"\0"))); m += f"{{ char t[80]; for (unsigned i = 0; i < sizeof(t{i}); i++) t[i] = (char)(t{i}[i] ^ g_key[i % 13]); puts(t); }}"
+        return d, m
+    if name == "strings_table":  # asked for by number, through a second function
+        d = STREAM_C; m = ""
+        for i, t in enumerate(TEXTS): d += c_bytes(f"t{i}", stream(t.encode() + b"\0", 0x7654321 + i)); m += f"puts(text({i}));"
+        d += "static const struct { const unsigned char *p; int n; unsigned x; } g_list[] = {" + ",".join(f"{{t{i}, sizeof(t{i}), {0x7654321 + i}u}}" for i in range(len(TEXTS))) + "};\n"
+        return d + "static char g_text[80];\nNOINLINE static const char *text(int i) { unstream((unsigned char *)g_text, g_list[i].p, g_list[i].n, g_list[i].x); return g_text; }\n", m
     if name in ("data_64k", "data_8k"):
         n = 65536 if name == "data_64k" else 8192
         return STREAM_C + c_bytes("g_enc", stream(text[:n], 0xBADCAFE)) + f"static unsigned char g_dec[{n}];\n", f"unstream(g_dec, g_enc, {n}, 0xBADCAFEu); r += g_dec[argc]; puts((char *)g_dec);"
@@ -183,7 +206,7 @@ def case(name):
     raise KeyError(name)
 
 
-CASES = {"h": ["flat", "flat_one", "strings_xor", "strings_stack", "strings_stream", "data_64k", "data_8k", "vm", "antidebug", "antidebug_hidden", "everything"],
+CASES = {"h": ["flat", "flat_one", "strings_xor", "strings_stack", "strings_stream", "strings_rc4", "strings_key", "strings_table", "data_64k", "data_8k", "vm", "antidebug", "antidebug_hidden", "everything"],
          "b": ["plain", "plain_O0", "plain_O3", "aes", "picture", "zlib_text", "tables", "base64", "commands", "machine", "magics", "script", "debughelp"]}
 
 STUB = """.intel_syntax noprefix
@@ -335,15 +358,35 @@ def crypt_elf(src, dst, st, how, key, share, strip=False, check=False):
     open(dst, "wb").write(d)
 
 
+def msvc(jobs):
+    """the same programs built by Visual Studio's compiler (cl), for the cases where the compiler matters"""
+    vs = subprocess.run([os.path.join(os.environ["ProgramFiles(x86)"], "Microsoft Visual Studio", "Installer", "vswhere.exe"), "-latest", "-products", "*", "-property", "installationPath"], capture_output=True, text=True).stdout.strip()
+    for arch, name in (("vcvars64", "msvc64"), ("vcvarsamd64_x86", "msvc32")):
+        env = subprocess.run(f'"{vs}\\VC\\Auxiliary\\Build\\{arch}.bat" >nul 2>nul && set', shell=True, capture_output=True, text=True, errors="replace").stdout
+        env = dict(x.split("=", 1) for x in env.splitlines() if "=" in x); cl = shutil.which("cl", path=env.get("Path") or env.get("PATH"))
+        for case_name, src in jobs:
+            for opt, tail in (("/O2", ""), ("/Od", "d")):
+                o = os.path.join(TMP, f"{case_name}{name}{tail}.obj"); dst = os.path.join(OUT, f"h_{case_name}_{name}{tail}.exe")
+                r = subprocess.run([cl, "/nologo", opt, "/MT", "/w", "/TC", "/D_CRT_SECURE_NO_WARNINGS", src, "/Fo" + o, "/Fe" + dst, "/link", "/INCREMENTAL:NO"], capture_output=True, text=True, errors="replace", env=env, cwd=TMP)
+                if r.returncode: sys.exit("cl failed: " + case_name + "\n" + r.stdout[:1500])
+
+
 def main():
-    shutil.rmtree(OUT, ignore_errors=True); os.makedirs(TMP); rng = random.Random(1); jobs = []
-    head = '#include <stdio.h>\n#include <string.h>\n#define NOINLINE __attribute__((noinline))\n' + ordinary(rng)
+    only = sys.argv[1:]
+    if not only: shutil.rmtree(OUT, ignore_errors=True)
+    os.makedirs(TMP); rng = random.Random(1); jobs = []
+    head = '#include <stdio.h>\n#include <string.h>\n#ifdef _MSC_VER\n#define NOINLINE __declspec(noinline)\n#else\n#define NOINLINE __attribute__((noinline))\n#endif\n' + ordinary(rng)
     for kind, names in CASES.items():
         for name in names:
+            if only and name not in only: continue
             opt = {"plain_O0": "-O0", "plain_O3": "-O3"}.get(name, "-O2"); d, m = case(name.split("_O")[0]); src = os.path.join(TMP, name + ".c")
             open(src, "w").write(head + d + "int main(int argc, char **argv)\n{\n    unsigned r = ordinary(argc);\n    " + m + "\n    printf(\"%u\\n\", r);\n    return 0;\n}\n")
             for b, (t, extra, ext) in BUILDS.items(): jobs.append(("cc", "-target", t, opt, "-s", "-fno-sanitize=undefined", *extra, src, "-o", os.path.join(OUT, f"{kind}_{name}_{b}.{ext}")))
+    decoded = [n for n in CASES["h"] if n.startswith("strings_") and n not in ("strings_xor", "strings_stack") and (not only or n in only)]
+    if os.name == "nt": msvc([(n, os.path.join(TMP, n + ".c")) for n in decoded])
+    if only and not shutil.which(ZIG): jobs = []; print("no zig: only the Visual Studio builds")
     with ThreadPoolExecutor(8) as ex: list(ex.map(lambda a: zig(*a), jobs))
+    if only: shutil.rmtree(TMP); print(len(jobs) + 4 * len(decoded), "programs"); return
     st = stubs(); r = random.Random(2); key = lambda n: bytes(r.randrange(1, 256) for _ in range(n))
     methods = {"xor1": ("xor", key(1), 1), "sub1": ("sub", key(1), 1), "xor4": ("xor", key(4), 1), "xor16": ("xor", key(16), 1), "xor64": ("xor", key(64), 1), "stream": ("stream", 0x51F15E5, 1), "half": ("stream", 0x7777123, 0.5), "pieces": ("pieces", 0x1111, 1), "letters": ("letters", 0x2222, 1)}
     for b, (_, _, ext) in BUILDS.items():

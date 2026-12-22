@@ -71,21 +71,34 @@ static bool _onlyAboutOverlay(const QString &sDetails)
     return !listReasons.isEmpty();
 }
 
-// DiE's generic heuristic gives its reasons ("a + b + c"). Some are signs of packing; others are only unusual and common
-// in ordinary programs (measured on 900 installed ones). Those count a little each, so that only several of them matter
-static qint32 _heuristicWeight(const QString &sReasons, qint32 nFull)
+// A DiE heuristic reason that is only unusual, not proof by itself. Some are common in ordinary native programs
+// (measured on 900 installed ones); the .NET ones are things ordinary compilers and the framework's own libraries
+// produce too: SuppressIldasmAttribute ("Anti-ILDASM"), two folded constants with an operator ("Math mutations"),
+// references to the reflection-emit APIs ("Calls encrypt", "Virtualization"), a System.Reflection.ObfuscationAttribute
+// ("Watermark"), an assembly name unlike the module name ("Modified build info"), odd-looking names ("Bad namings").
+// The distinctive .NET techniques (control flow, calli/ldftn tricks, invalid opcodes, a named protector runtime) are
+// not listed here, so they keep the full weight.
+static bool _isMinorReason(const QString &sReason)
 {
     static const QRegularExpression regExpMinor(
         "^(Custom DOS|No IAT|Empty IAT|Empty EAT|No EAT|Phantom EAT|Strange exports|No-SEH|Section names repeating|Text section is not first|Only one section|"
         "Anti-debug|High entropy VA without ASLR|ASLR with stripped relocs|Sections like Nullsoft|Sections like WiX|EXE in imports|Too many sections|Sections like a protector|Recurring import names|Embedded PE|Base of code mismatch|SFX|"
-        "EXE as DLL|Short names|Watermark|Modified build info|Modified managed EP|CLR constructor|Virtualization|Anti-ILDASM|Strange EP position|"
+        "EXE as DLL|Short names|Watermark|Modified build info|Modified managed EP|CLR constructor|Virtualization|Anti-ILDASM|Math mutations|Calls encrypt|Bad namings|Strange EP position|"
         ".* has wrong (offset|size)|.* zero padding)",
         QRegularExpression::CaseInsensitiveOption);
+
+    return regExpMinor.match(sReason.trimmed()).hasMatch();
+}
+
+// DiE's generic heuristic gives its reasons ("a + b + c"). Some are signs of packing; others are only unusual (see
+// _isMinorReason). Those count a little each, so that only several of them matter
+static qint32 _heuristicWeight(const QString &sReasons, qint32 nFull)
+{
     const QStringList listReasons = sReasons.split(QString(" + "), Qt::SkipEmptyParts);
     qint32 nResult = 0;
 
     for (const QString &sReason : listReasons) {
-        if (!regExpMinor.match(sReason.trimmed()).hasMatch()) {
+        if (!_isMinorReason(sReason)) {
             return nFull;  // a real sign among them
         }
 
@@ -93,6 +106,20 @@ static qint32 _heuristicWeight(const QString &sReasons, qint32 nFull)
     }
 
     return listReasons.isEmpty() ? nFull : qMin(nResult, nFull);
+}
+
+// every reason the heuristic gives is one of the unreliable ones (no distinctive sign among them)
+static bool _onlyMinorReasons(const QString &sReasons)
+{
+    const QStringList listReasons = sReasons.split(QString(" + "), Qt::SkipEmptyParts);
+
+    for (const QString &sReason : listReasons) {
+        if (!_isMinorReason(sReason)) {
+            return false;
+        }
+    }
+
+    return !listReasons.isEmpty();
 }
 
 // DiE rules that also match ordinary files: VMProtect's "DS" only counts bit instructions near the entry point, the
@@ -152,7 +179,7 @@ bool HelperVerdict::isDoubtful(const XScanEngine::SCANSTRUCT &record, const Help
     return false;
 }
 
-QList<HelperEvidence::INDICATOR> HelperVerdict::getDetectionIndicators(const QList<XScanEngine::SCANSTRUCT> &listRecords)
+QList<HelperEvidence::INDICATOR> HelperVerdict::getDetectionIndicators(const QList<XScanEngine::SCANSTRUCT> &listRecords, bool bIsNet)
 {
     // DiE's own detections are the strongest evidence; heuristic ones carry their reasons in sInfo
     QList<HelperEvidence::INDICATOR> listResult;
@@ -185,6 +212,12 @@ QList<HelperEvidence::INDICATOR> HelperVerdict::getDetectionIndicators(const QLi
 
             if (bIsAnti) {
                 // it goes by names and strings alone; checks confirmed in the code have their own indicators
+                indicator.nWeight = qMin(indicator.nWeight, 2 * N_WEIGHT_HEURISTIC_MINOR);
+            } else if (bIsNet && bIsObfuscator && _onlyMinorReasons(record.sInfo)) {
+                // the .NET obfuscation heuristic read only names and attributes the framework's own libraries carry
+                // too (System.Private.CoreLib, mscorlib, Microsoft.VisualBasic.Core); several of them still fall short
+                // of "obfuscated". Our own measured signs (net_obfuscated_names, net_string_decryptors) confirm real
+                // obfuscation on their own
                 indicator.nWeight = qMin(indicator.nWeight, 2 * N_WEIGHT_HEURISTIC_MINOR);
             }
 
@@ -237,7 +270,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     RESULT result = {};
 
     // --- merge DiE detections with the file evidence, rank everything by weight
-    QList<HelperEvidence::INDICATOR> listDetections = getDetectionIndicators(listRecords);
+    QList<HelperEvidence::INDICATOR> listDetections = getDetectionIndicators(listRecords, evidence.bIsNET);
 
     // DiE's heuristic names Costura.Fody's embedded libraries as a generic packer; the evidence confirmed Costura, so
     // it explains the hit rather than adding to the packing score
@@ -320,6 +353,44 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         }
     }
 
+    // an empty section that is read-only or one page at most: no program can be unpacked into it
+    {
+        static const QRegularExpression regExpLayout("^Section #\\d+ \\(\"(.*)\"\\) has (RWX|wrong (offset|size|offset/size))$", QRegularExpression::CaseInsensitiveOption);
+        QSet<QString> stEmpty;
+
+        for (const HelperEvidence::SECTION &section : evidence.listSections) {
+            if ((section.nIndex >= 0) && (section.nRawSize == 0) && ((!section.bWrite && !section.bExecute) || (section.nVirtualSize <= 0x1000))) {
+                stEmpty.insert(section.sName);
+            }
+        }
+
+        for (HelperEvidence::INDICATOR &indicator : listDetections) {
+            if (stEmpty.isEmpty() || (indicator.severity == HelperEvidence::SEVERITY_HIGH) || (indicator.category != HelperEvidence::CATEGORY_PACKING)) {
+                continue;
+            }
+
+            const QStringList listReasons = indicator.sDetails.section(QString(" - signature "), 0, 0).split(QString(" + "), Qt::SkipEmptyParts);
+            QStringList listOther;
+
+            for (const QString &sReason : listReasons) {
+                const QRegularExpressionMatch match = regExpLayout.match(sReason.trimmed());
+
+                if (!match.hasMatch() || !stEmpty.contains(match.captured(1))) {
+                    listOther.append(sReason.trimmed());
+                }
+            }
+
+            if (listOther.count() == listReasons.count()) {
+                continue;
+            }
+
+            indicator.nWeight = listOther.isEmpty() ? 0 : qMin(indicator.nWeight, _heuristicWeight(listOther.join(QString(" + ")), N_WEIGHT_DETECTION_HEURISTIC));
+            indicator.severity = !indicator.nWeight ? HelperEvidence::SEVERITY_INFO : ((indicator.nWeight < 15) ? HelperEvidence::SEVERITY_LOW : HelperEvidence::SEVERITY_MEDIUM);
+            indicator.category = !indicator.nWeight ? HelperEvidence::CATEGORY_INFO : indicator.category;
+            indicator.sDetails += tr(" (an empty section)");
+        }
+    }
+
     // DiE's heuristic also reads the programs inside the file: a section this file does not have says nothing about it
     {
         static const QRegularExpression regExpSection("^(?:EP-)?section #\\d+ \\(\"([A-Za-z0-9._]+)\"\\)", QRegularExpression::CaseInsensitiveOption);
@@ -397,14 +468,14 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     // the data after the image is the wrapper's or the installer's archive
     const bool bArchiveAfterImage = evidence.wrapper.isValid() && (evidence.wrapper.format != HelperWrapper::FORMAT_ELECTRON);
 
-    if (evidence.bOverlayIsSignature && !bArchiveAfterImage) {
-        // "Overlay high entropy" / "Strange overlay" is the digital signature
+    if ((evidence.bOverlayIsSignature || evidence.bOverlayIsZip) && !bArchiveAfterImage) {
+        // "Overlay high entropy" / "Strange overlay" is the digital signature, or a ZIP archive
         for (HelperEvidence::INDICATOR &indicator : listDetections) {
             if ((indicator.category == HelperEvidence::CATEGORY_PACKING) && (indicator.severity != HelperEvidence::SEVERITY_HIGH) && _onlyAboutOverlay(indicator.sDetails)) {
                 indicator.category = HelperEvidence::CATEGORY_INFO;
                 indicator.severity = HelperEvidence::SEVERITY_INFO;
                 indicator.nWeight = 0;
-                indicator.sDetails += tr(" (the digital signature)");
+                indicator.sDetails += evidence.bOverlayIsZip ? tr(" (a ZIP archive)") : tr(" (the digital signature)");
             }
         }
     }

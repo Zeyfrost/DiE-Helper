@@ -107,6 +107,8 @@ public:
         XADDR nImageBase;
         QList<CODE> listCode;
         QHash<XADDR, QString> mapImports;  // import slot (virtual address) -> function name (the ones this module knows)
+        bool bOpensProcesses;              // imports OpenProcess
+        QSet<XADDR> setOwnProcess;         // import slots of GetCurrentProcess / GetCurrentProcessId
         QList<XADDR> listRuntimeTexts;     // addresses of MinGW's pseudo-relocation messages
         QHash<XADDR, STRING> mapStrings;   // a known string (or a table entry pointing to one) -> what it names
         // Linux programs only

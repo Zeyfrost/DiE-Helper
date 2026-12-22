@@ -434,6 +434,11 @@ public:
     }
 
     // the import an instruction calls through its slot ("call [slot]"), empty if none of the known ones
+    bool asksForOwnProcess(const XDisasmAbstract::DISASM_RESULT &insn) const
+    {
+        return (insn.memType != XDisasmAbstract::MEMTYPE_NONE) && m_input.setOwnProcess.contains(insn.nXrefToMemory);
+    }
+
     QString importOf(const XDisasmAbstract::DISASM_RESULT &insn) const
     {
         return (insn.memType != XDisasmAbstract::MEMTYPE_NONE) ? m_input.mapImports.value(insn.nXrefToMemory) : QString();
@@ -2020,6 +2025,114 @@ static qint64 _argument(DECODER *pDecoder, bool bIs64, qint32 nBuffer, qint64 nC
     return -1;
 }
 
+// the process handle an NtQueryInformationProcess call asks about is one the program opened, not its own: a debugger check
+// protects itself and so asks about the current process (the pseudo-handle -1, from GetCurrentProcess or materialised
+// inline). A handle loaded from a local variable is one the program opened (OpenProcess): it asks whether SOME OTHER process is
+// debugged - what COM does for a server it activates (rpcss' CProcess::IsBeingDebugged), not anti-debug.
+// True only when the handle is positively a stored handle; a handle not known keeps the benefit of the doubt (a real check).
+// Unoptimized code stores its own handle too: the caller makes sure the program opens processes at all, and a handle to
+// itself anywhere in front of the call means a real check
+static bool _queriesOtherProcess(DECODER *pDecoder, bool bIs64, qint32 nBuffer, qint64 nCallPos)
+{
+    // a global variable can hold the handle to itself, stored long before: only the function's own variables count
+    auto isLocal = [](const QString &sOperand) {
+        static const QRegularExpression regExpStack("\\[[re](sp|bp)\\b", QRegularExpression::CaseInsensitiveOption);
+        return sOperand.contains(regExpStack);
+    };
+
+    enum ORG { ORG_UNKNOWN = 0, ORG_MEMORY, ORG_IMMEDIATE, ORG_COPY, ORG_ADDRESS };
+    const QList<XDisasmAbstract::DISASM_RESULT> listBefore = pDecoder->before(nBuffer, nCallPos, N_ARGUMENT_WINDOW);
+    QHash<qint32, QPair<qint32, qint32>> mapOrigin;  // register family -> (kind, the source family when a copy)
+    qint32 nLastPush = ORG_UNKNOWN;                  // x86: the origin of the value pushed last (argument 0: the handle)
+    qint64 nPos = nCallPos;
+
+    for (const XDisasmAbstract::DISASM_RESULT &insn : listBefore) {
+        nPos -= insn.nSize;
+    }
+
+    for (const XDisasmAbstract::DISASM_RESULT &insn : listBefore) {
+        const qint64 nImmediate = ((insn.nImmSize > 0) && (insn.nImmSize <= 8)) ? _readSigned(pDecoder->bytes(nBuffer, nPos + insn.nImmOffset), (qint32)insn.nImmSize) : 0;
+        const quint32 nOpcode = insn.nOpcode;
+        nPos += insn.nSize;
+
+        if (insn.bIsCall) {
+            // the scratch registers are lost
+            for (qint32 nFamily : (bIs64 ? QList<qint32>({0, 1, 2, 8, 9, 10, 11}) : QList<qint32>({0, 1, 2}))) {
+                mapOrigin.remove(nFamily);
+            }
+
+            if (pDecoder->asksForOwnProcess(insn)) {
+                return false;
+            }
+
+            continue;
+        }
+
+        if (insn.bIsJmp || insn.bIsRet) {
+            mapOrigin.clear();
+            continue;
+        }
+
+        if ((nOpcode == X86_INS_MOV) && (insn.nImmSize > 0) && (nImmediate == -1)) {
+            return false;  // the handle to itself, written out
+        }
+
+        if (nOpcode == X86_INS_PUSH) {
+            const qint32 nSource = _family(insn.sOperands);
+            nLastPush = (insn.nImmSize > 0) ? ORG_IMMEDIATE : (nSource != -1) ? mapOrigin.value(nSource, {ORG_UNKNOWN, 0}).first : isLocal(insn.sOperands) ? ORG_MEMORY : ORG_UNKNOWN;
+            continue;
+        }
+
+        const QString sFirst = _firstOperand(insn);
+        const qint32 nDst = sFirst.contains(QChar('[')) ? -1 : _family(sFirst);
+
+        if ((nDst == -1) || !_writes(insn, nDst)) {
+            continue;
+        }
+
+        const QString sSecond = _secondOperand(insn);
+        const qint32 nSrc = sSecond.contains(QChar('[')) ? -1 : _family(sSecond);
+
+        if ((nOpcode == X86_INS_XOR) && (nSrc == nDst)) {
+            mapOrigin.insert(nDst, {ORG_IMMEDIATE, 0});
+        } else if (nOpcode == X86_INS_LEA) {
+            mapOrigin.insert(nDst, {ORG_ADDRESS, 0});
+        } else if ((nOpcode == X86_INS_MOV) && sSecond.contains(QChar('['))) {
+            mapOrigin.insert(nDst, {isLocal(sSecond) ? ORG_MEMORY : ORG_UNKNOWN, 0});
+        } else if ((nOpcode == X86_INS_MOV) && (insn.nImmSize > 0)) {
+            mapOrigin.insert(nDst, {ORG_IMMEDIATE, 0});
+        } else if ((nOpcode == X86_INS_MOV) && (nSrc != -1)) {
+            mapOrigin.insert(nDst, {ORG_COPY, nSrc});
+        } else if ((nOpcode == X86_INS_OR) && (insn.nImmSize > 0) && (nImmediate == -1)) {
+            mapOrigin.insert(nDst, {ORG_IMMEDIATE, 0});  // or reg, -1: GetCurrentProcess inlined
+        } else {
+            mapOrigin.remove(nDst);
+        }
+    }
+
+    // resolve the handle's origin, following register copies (rcx holds argument 0 on x64; x86 pushes it last)
+    qint32 nOrigin = ORG_UNKNOWN;
+
+    if (bIs64) {
+        qint32 nFamily = 1;
+
+        for (qint32 i = 0; i < 8; i++) {
+            const QPair<qint32, qint32> org = mapOrigin.value(nFamily, {ORG_UNKNOWN, 0});
+
+            if (org.first != ORG_COPY) {
+                nOrigin = org.first;
+                break;
+            }
+
+            nFamily = org.second;
+        }
+    } else {
+        nOrigin = nLastPush;
+    }
+
+    return (nOrigin == ORG_MEMORY);
+}
+
 // NtGlobalFlag is a debugger check when the code tests the heap-debug flags a debugger sets (FLG_HEAP_ENABLE_TAIL_CHECK,
 // FREE_CHECK, VALIDATE_PARAMETERS: mask 0x70). The Universal C runtime reads it too, but shifts out the Application
 // Verifier bit (shr 8; and 1): that is no check
@@ -2550,6 +2663,12 @@ HelperCodeChecks::INPUT HelperCodeChecks::read(XPE *pPE, qint64 nMaxCode)
             if (_functions().contains(position.sFunction) && !_functions().value(position.sFunction).bLinux) {
                 result.mapImports.insert(result.nImageBase + position.nThunkRVA, position.sFunction);
             }
+
+            if ((position.sFunction == QString("GetCurrentProcess")) || (position.sFunction == QString("GetCurrentProcessId"))) {
+                result.setOwnProcess.insert(result.nImageBase + position.nThunkRVA);
+            } else if ((position.sFunction == QString("OpenProcess")) || (position.sFunction == QString("NtOpenProcess")) || (position.sFunction == QString("ZwOpenProcess"))) {
+                result.bOpensProcesses = true;
+            }
         }
     }
 
@@ -3009,7 +3128,10 @@ QList<HelperCodeChecks::SITE> HelperCodeChecks::find(const INPUT &inputGiven)
 
             if (!sClass.isEmpty()) {
                 const bool bPort = (nClass == 7) && (info.role == ROLE_DEBUGGER_CLASS);
-                listResult.append(makeSite(KIND_DEBUGGER_API, call.nBuffer, call.nPos, QString("%1(%2)").arg(call.sFunction, sClass), bPort ? WAY_PORT : WAY_NONE, !bPort));
+                // a query about another process (a handle the program opened), not about itself, is no self-protection: the
+                // method says nothing then, only the reaction can. (Thread handles are the current thread: not looked at)
+                const bool bOther = (info.role == ROLE_DEBUGGER_CLASS) && input.bOpensProcesses && _queriesOtherProcess(&decoder, bIs64, call.nBuffer, call.nPos);
+                listResult.append(makeSite(KIND_DEBUGGER_API, call.nBuffer, call.nPos, QString("%1(%2)").arg(call.sFunction, sClass), bPort ? WAY_PORT : WAY_NONE, !bPort && !bOther));
 
                 if (info.role == ROLE_DEBUGGER_CLASS) {
                     // ProcessDebugFlags is 0 when a debugger is there; the port and the object handle are non-zero

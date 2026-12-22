@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "helperdecompressor.h"
 #include "helperevidence.h"
 #include "xcliassembly.h"
 #include "xpe.h"
@@ -315,6 +316,19 @@ static bool _isEncryptedResource(XPE *pPE, const HelperNetInfo::RESOURCE &resour
 
     for (const QByteArray &baMagic : listMagic) {
         if (baData.startsWith(baMagic)) {
+            return false;
+        }
+    }
+
+    // a resource that inflates is compressed, not encrypted: the F# compiler stores FSharpSignatureCompressedData /
+    // FSharpOptimizationCompressedData and DeflateStream resources as a headerless raw-deflate stream, which looks
+    // random but is not the magic the format test knows. Encrypted bytes never reach a clean end of stream.
+    QByteArray baOutput;
+    qint64 nConsumed = 0;
+
+    for (HelperDecompressor::ALGO algo : {HelperDecompressor::ALGO_DEFLATE, HelperDecompressor::ALGO_ZLIB}) {
+        if (HelperDecompressor::decompress(algo, baData, &baOutput, N_MAX_RESOURCE_SAMPLE * 4, &nConsumed) && (baOutput.size() > baData.size()) &&
+            (nConsumed >= baData.size() - 4)) {
             return false;
         }
     }

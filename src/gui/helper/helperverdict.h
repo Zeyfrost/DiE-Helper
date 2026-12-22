@@ -45,7 +45,7 @@ public:
     static bool isObfuscated(const RESULT &verdict);  // a named obfuscator, or the score
     static bool isImportTableMissing(const HelperEvidence::RESULT &evidence);
 
-    static QList<HelperEvidence::INDICATOR> getDetectionIndicators(const QList<XScanEngine::SCANSTRUCT> &listRecords);
+    static QList<HelperEvidence::INDICATOR> getDetectionIndicators(const QList<XScanEngine::SCANSTRUCT> &listRecords, bool bIsNet = false);
     static QString getRecordTitle(const XScanEngine::SCANSTRUCT &scanStruct);  // "(Heur) Packer: UPX (5.30)"
     static bool isObfuscatorType(const QString &sType, const QString &sName);
     // a detection the file contradicts (only named like the packer, or readable code)

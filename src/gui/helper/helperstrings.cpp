@@ -1,4 +1,5 @@
-// DiE Helper (fork addition): static recovery of hidden strings (stack strings, single-byte XOR/ADD/ROL and rolling-XOR encoded strings, .NET #US).
+// DiE Helper (fork addition): static recovery of hidden strings (stack strings, single-byte XOR/ADD/ROL and rolling-XOR encoded strings, the program's own
+// routine, .NET #US).
 #include "helperstrings.h"
 
 #include <QFile>
@@ -10,6 +11,7 @@
 #include <algorithm>
 
 #include "helperapihash.h"
+#include "helperemulator.h"
 #include "helperpayload.h"
 #include "xcliassembly.h"
 #include "xdisasmcore.h"
@@ -39,6 +41,13 @@ static const qint32 N_SCORE_TERMINATED = 20;
 static const qint32 N_MIN_TERMINATED_LENGTH = 8;
 static const qint32 N_MIN_KEY_USES = 2;
 static const qint32 N_STACK_MAP_MAX = 4096;
+static const qint32 N_MIN_COMPUTED_LENGTH = 5;  // the output of a decryption routine
+static const qint32 N_SCORE_COMPUTED = 20;      // ... that is one text from start to end
+static const qint32 N_SCORE_COMPUTED_PART = 45; // ... a text inside a longer output
+static const qint64 N_COMPUTED_FILE_MAX = 64 * 1024 * 1024;
+static const qint32 N_PIECE_LENGTH = 8;
+static const qint32 N_MAX_PIECES = 16;
+static const QString OWN_ROUTINE = "own routine";
 static const quint32 N_SCN_CNT_CODE = 0x00000020;  // IMAGE_SCN_CNT_CODE
 
 // x86 register families (index into STACKSTATE::aRegs)
@@ -1418,7 +1427,7 @@ static void _scanUserStrings(const QByteArray &baUS, qint64 nHeapOffset, QList<H
 
 // ELF: what to scan and which address belongs to which offset. Tables of numbers (symbols, relocations, unwind
 // information) are never strings. False: the file cannot be read
-static bool _readElf(QFile *pFile, QList<AREA> *pListAreas, XBinary::_MEMORY_MAP *pMemoryMap, bool *pbIs64, bool *pbIsX86, QString *psError)
+static bool _readElf(QFile *pFile, QList<AREA> *pListAreas, QList<HelperEmulator::AREA> *pListLoaded, XBinary::_MEMORY_MAP *pMemoryMap, bool *pbIs64, bool *pbIsX86, QString *psError)
 {
     uchar *pMap = pFile->map(0, pFile->size());
 
@@ -1427,7 +1436,11 @@ static bool _readElf(QFile *pFile, QList<AREA> *pListAreas, XBinary::_MEMORY_MAP
         return false;
     }
 
-    const HelperElf::RESULT elf = HelperElf::parse(QByteArray::fromRawData((const char *)pMap, pFile->size()));
+    const QByteArray baFile = QByteArray::fromRawData((const char *)pMap, pFile->size());
+    const HelperElf::RESULT elf = HelperElf::parse(baFile);
+    // the loaded image and its relocations only feed the x86 emulator: skip both when the code cannot be read
+    const bool bEmulate = elf.bIsX86 && (pFile->size() <= N_COMPUTED_FILE_MAX);
+    const QHash<XADDR, quint64> mapRelocations = bEmulate ? HelperElf::relocations(baFile, elf) : QHash<XADDR, quint64>();
     pFile->unmap(pMap);
 
     if (!elf.bIsValid) {
@@ -1448,6 +1461,26 @@ static bool _readElf(QFile *pFile, QList<AREA> *pListAreas, XBinary::_MEMORY_MAP
             record.nSize = segment.nFileSize;
             record.nIndex = pMemoryMap->listRecords.count();
             pMemoryMap->listRecords.append(record);
+
+            if (bEmulate) {
+                pFile->seek(segment.nOffset);
+                pListLoaded->append({segment.nAddress, segment.nOffset, pFile->read(segment.nFileSize), segment.nMemorySize, segment.bExecute});
+            }
+        }
+    }
+
+    // tables of addresses are zeros in the file: the loader fills them in when the program starts
+    const qint32 nWord = elf.bIs64 ? 8 : 4;
+
+    for (QHash<XADDR, quint64>::const_iterator it = mapRelocations.constBegin(); it != mapRelocations.constEnd(); ++it) {
+        for (HelperEmulator::AREA &area : *pListLoaded) {
+            if ((it.key() >= area.nAddress) && (it.key() - area.nAddress + nWord <= (XADDR)area.baData.size())) {
+                for (qint32 i = 0; i < nWord; i++) {
+                    area.baData[(qsizetype)(it.key() - area.nAddress) + i] = (char)(it.value() >> (8 * i));
+                }
+
+                break;
+            }
         }
     }
 
@@ -1471,6 +1504,77 @@ static bool _readElf(QFile *pFile, QList<AREA> *pListAreas, XBinary::_MEMORY_MAP
     return true;
 }
 
+// ---- strings decrypted by the program's own routine, computed on a copy of its bytes
+static void _addComputed(const QList<HelperEmulator::AREA> &listAreas, bool bIs64, bool bLinux, QList<HelperStrings::RECORD> *pListRecords, XBinary::_MEMORY_MAP *pMemoryMap,
+                         XBinary::PDSTRUCT *pPdStruct)
+{
+    const QList<HelperEmulator::OUTPUT> listOutputs = HelperEmulator::decrypt(listAreas, bIs64, bLinux, pPdStruct);
+
+    // a text that is in the file as it is was only copied
+    auto isPlain = [&](const QByteArray &baText) {
+        for (const HelperEmulator::AREA &area : listAreas) {
+            if (area.baData.contains(baText)) {
+                return true;
+            }
+        }
+
+        return false;
+    };
+
+    // a text put together from readable pieces (a format, constants in the code) was not hidden either: half of its pieces
+    // are in the file, as ANSI or UTF-16
+    auto isAssembled = [&](const QByteArray &baText) {
+        const qint32 nPieces = (qint32)qMin<qsizetype>(qMax<qsizetype>(baText.size() / N_PIECE_LENGTH, 1), N_MAX_PIECES);
+        qint32 nPlain = 0;
+
+        for (qint32 i = 0; i < nPieces; i++) {
+            const QByteArray baPiece = baText.mid(i * N_PIECE_LENGTH, N_PIECE_LENGTH);
+            QByteArray baWide;
+
+            for (char c : baPiece) {
+                baWide.append(c).append('\0');
+            }
+
+            nPlain += (isPlain(baPiece) || isPlain(baWide)) ? 1 : 0;
+        }
+
+        return nPlain * 2 >= nPieces;
+    };
+
+    for (const HelperEmulator::OUTPUT &output : listOutputs) {
+        const qint64 nOffset = XBinary::addressToOffset(pMemoryMap, output.nAddress);
+        const QByteArray &baData = output.baData;
+
+        for (qint32 nStep = 1; nStep <= 2; nStep++) {  // ANSI, then UTF-16
+            for (qint32 i = 0; i + nStep <= baData.size();) {
+                qint32 n = i;
+                QByteArray baText;
+
+                while ((n + nStep <= baData.size()) && _isTextByte((quint8)baData.at(n)) && ((nStep == 1) || !baData.at(n + 1))) {
+                    baText.append(baData.at(n));
+                    n += nStep;
+                }
+
+                if (baText.size() >= N_MIN_COMPUTED_LENGTH) {
+                    const bool bEnds = (n + nStep > baData.size()) || !baData.at(n);
+                    const bool bWhole = (i == 0) && bEnds;
+                    const QString sText = QString::fromLatin1(baText.left(N_MAX_STRING_LENGTH));  // a decrypted document: its start
+                    const qint32 nScore = _scoreName(sText);
+
+                    const bool bCopied = output.baCopied.mid(i, n - i).count((char)1) * 2 > (n - i);
+
+                    if (bEnds && !bCopied && (nScore >= (bWhole ? N_SCORE_COMPUTED : N_SCORE_COMPUTED_PART)) && _isDiverse(baText) && !isPlain(baData.mid(i, n - i)) &&
+                        !isAssembled(baText)) {
+                        _addRecord(pListRecords, OWN_ROUTINE, nOffset, pMemoryMap, sText, nScore + N_STACK_BONUS);
+                    }
+                }
+
+                i = qMax(n, i + 1);
+            }
+        }
+    }
+}
+
 HelperStrings::RESULT HelperStrings::recover(const QString &sFileName, XBinary::PDSTRUCT *pPdStruct)
 {
     RESULT result = {};
@@ -1489,9 +1593,10 @@ HelperStrings::RESULT HelperStrings::recover(const QString &sFileName, XBinary::
     QList<AREA> listAreas;
     bool bIs64 = false;
     bool bIsX86 = true;  // the code can be read
+    QList<HelperEmulator::AREA> listLoaded;  // the program as it is in memory
 
     if (bIsElf) {
-        if (!_readElf(&file, &listAreas, &memoryMap, &bIs64, &bIsX86, &result.sError)) {
+        if (!_readElf(&file, &listAreas, &listLoaded, &memoryMap, &bIs64, &bIsX86, &result.sError)) {
             return result;
         }
     } else if (!pe.isValid()) {
@@ -1512,6 +1617,16 @@ HelperStrings::RESULT HelperStrings::recover(const QString &sFileName, XBinary::
         const XADDR nImageBase = pe.getOptionalHeader_ImageBase();
         const QList<XPE_DEF::IMAGE_SECTION_HEADER> listHeaders = pe.getSectionHeaders(nullptr);
 
+        // the emulator needs code: a resource-only / data-only PE has no decryption routine, so do not copy its sections
+        bool bHasCode = false;
+
+        for (const XPE_DEF::IMAGE_SECTION_HEADER &header : listHeaders) {
+            if ((header.Characteristics & XPE_DEF::S_IMAGE_SCN_MEM_EXECUTE) || (header.Characteristics & N_SCN_CNT_CODE)) {
+                bHasCode = true;
+                break;
+            }
+        }
+
         for (const XPE_DEF::IMAGE_SECTION_HEADER &header : listHeaders) {
             const qint64 nOffset = header.PointerToRawData;
 
@@ -1527,6 +1642,10 @@ HelperStrings::RESULT HelperStrings::recover(const QString &sFileName, XBinary::
             area.nAddress = nImageBase + header.VirtualAddress;
             area.bCode = (header.Characteristics & XPE_DEF::S_IMAGE_SCN_MEM_EXECUTE) || (header.Characteristics & N_SCN_CNT_CODE);
             listAreas.append(area);
+
+            if (!bIsNET && bHasCode && (nFileSize <= N_COMPUTED_FILE_MAX)) {
+                listLoaded.append({area.nAddress, area.nOffset, pe.read_array(area.nOffset, area.nCodeSize), (qint64)header.Misc.VirtualSize, area.bCode});
+            }
         }
     }
 
@@ -1560,6 +1679,10 @@ HelperStrings::RESULT HelperStrings::recover(const QString &sFileName, XBinary::
                       });
 
             _flushStack(&state, &listRecords, &memoryMap);
+
+            if (nFileSize <= N_COMPUTED_FILE_MAX) {
+                _addComputed(listLoaded, bIs64, bIsElf, &listRecords, &memoryMap, pPdStruct);
+            }
         }
 
         // ---- encoded strings in data sections
@@ -1722,8 +1845,15 @@ HelperStrings::RESULT HelperStrings::recover(const QString &sFileName, XBinary::
             if (iter == mapIndex.constEnd()) {
                 mapIndex.insert(record.sString, listUnique.count());
                 listUnique.append(record);
-            } else if (listUnique.at(iter.value()).nScore < record.nScore) {
-                listUnique[iter.value()] = record;
+            } else {
+                // a key (xor 0x5A) says more than "own routine": where the text is, and how to write it back
+                RECORD &best = listUnique[iter.value()];
+                const bool bBestOwn = (best.sMethod == OWN_ROUTINE);
+                const bool bOwn = (record.sMethod == OWN_ROUTINE);
+
+                if ((bBestOwn != bOwn) ? bBestOwn : (best.nScore < record.nScore)) {
+                    best = record;
+                }
             }
         }
 

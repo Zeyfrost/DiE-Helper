@@ -1,5 +1,6 @@
-// DiE Helper (fork addition): static recovery of hidden strings (stack strings, single-byte XOR/ADD/ROL and rolling-XOR encoded strings, .NET #US).
-// Reads the file as data only: the code is disassembled, never executed or emulated. No GUI code; safe on a worker thread.
+// DiE Helper (fork addition): static recovery of hidden strings (stack strings, single-byte XOR/ADD/ROL and rolling-XOR encoded strings, strings
+// only the program's own routine can decrypt, .NET #US). The program is never run: its code is read, and its decryption routines are
+// computed on a copy (see helperemulator.h). No GUI code; safe on a worker thread.
 #ifndef HELPERSTRINGS_H
 #define HELPERSTRINGS_H
 
@@ -11,8 +12,9 @@
 class HelperStrings {
 public:
     struct RECORD {
-        QString sMethod;  // "stack string", "stack string, xor 0x5A", "xor 0x5A", "xor rolling 0x10", "add 0x13", "rol 3", ".NET #US"
-        qint64 nOffset;   // file offset of the encoded bytes (data) or of the first store instruction (stack strings)
+        QString sMethod;  // "stack string", "stack string, xor 0x5A", "xor 0x5A", "xor rolling 0x10", "add 0x13", "rol 3", "own routine", ".NET #US"
+        qint64 nOffset;   // file offset of the encoded bytes (data) or of the first store instruction (stack strings),
+                          // or of the call that decrypts it (own routine)
         XADDR nAddress;   // virtual address of the same place, (XADDR)-1 if not mapped
         QString sString;  // recovered (decoded) text
         qint32 nScore;    // 0..100, how much the text looks like a real string

@@ -176,6 +176,8 @@ HelperElf::RESULT HelperElf::parse(const QByteArray &baFile)
     }
 
     result.bIsValid = true;
+    result.nDynamic = nDynamicOffset;
+    result.nDynamicSize = nDynamicSize;
 
     // ---- sections
     if ((nShOffset == 0) || (nShCount == 0)) {
@@ -401,4 +403,54 @@ HelperElf::RESULT HelperElf::parse(const QByteArray &baFile)
     }
 
     return result;
+}
+
+QHash<XADDR, quint64> HelperElf::relocations(const QByteArray &baFile, const RESULT &elf)
+{
+    QHash<XADDR, quint64> mapResult;
+
+    if (!elf.bIsValid || !elf.bIsX86 || (elf.nDynamic < 0)) {
+        return mapResult;
+    }
+
+    const READER reader = {(const quint8 *)baFile.constData(), (qint64)baFile.size(), false, elf.bIs64};
+    const qint64 nWord = elf.bIs64 ? 8 : 4;
+    quint64 nTable = 0;
+    quint64 nTableSize = 0;
+
+    for (qint64 i = 0; (i < N_MAX_DYNAMIC) && ((i + 1) * 2 * nWord <= elf.nDynamicSize); i++) {
+        const quint64 nTag = reader.word(elf.nDynamic + i * 2 * nWord);
+        const quint64 nValue = reader.word(elf.nDynamic + i * 2 * nWord + nWord);
+
+        if (nTag == 0) {
+            break;
+        } else if (nTag == 7) {  // DT_RELA
+            nTable = nValue;
+        } else if (nTag == 8) {  // DT_RELASZ
+            nTableSize = nValue;
+        }
+    }
+
+    const qint64 nOffset = nTable ? toOffset(elf, nTable) : -1;
+
+    if (nOffset == -1) {
+        return mapResult;
+    }
+
+    const qint64 nRow = 3 * nWord;
+    const qint64 nRows = qMin((qint64)(qMin<quint64>(nTableSize, baFile.size() - nOffset) / nRow), N_MAX_RELOCATIONS);
+
+    for (qint64 i = 0; i < nRows; i++) {
+        const qint64 nEntry = nOffset + i * nRow;
+        const quint64 nInfo = reader.word(nEntry + nWord);
+        const quint32 nType = elf.bIs64 ? (quint32)nInfo : (quint32)(nInfo & 0xFF);
+        const XADDR nAddress = reader.word(nEntry);
+
+        // R_X86_64_RELATIVE and R_386_RELATIVE
+        if ((nType == 8) && (toOffset(elf, nAddress) != -1)) {
+            mapResult.insert(nAddress, reader.word(nEntry + 2 * nWord));
+        }
+    }
+
+    return mapResult;
 }
