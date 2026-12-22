@@ -45,7 +45,7 @@ bar, the plan beside a details panel, and the evidence list (collapsible).
   - *PACKED / PROTECTED: \<name\>* when DiE has a signature for the packer
   - *LIKELY PACKED - unknown packer* when it does not but the file evidence says so
   - *PROTECTED: Microsoft Warbird* for Windows files where only some functions are encrypted
-  - *PROTECTED: VMProtect* for .NET and 64-bit Linux programs, also when nothing is packed
+  - *PROTECTED: VMProtect* when the program is protected but not packed (.NET and 64-bit Linux: always)
   - an *OBFUSCATION: ...* / *ANTI-ANALYSIS: ...* line naming what was found
   - scores (packing, obfuscation/anti-analysis, 0-100), PE32/64, EXE/DLL, .NET, file entropy
 - **Section map:** the PE layout drawn to scale.

@@ -127,7 +127,7 @@ static bool _onlyMinorReasons(const QString &sReasons)
 // entry point every Delphi program starts with (Inno Setup's own setups among them). Doubtful when the code is readable
 // and the protector's own sections (or .NET code) are missing. UPX is also claimed for sections that are only named UPX0 /
 // UPX1: the real one unpacks into a section that is writable and executable, and its code is not readable before
-bool HelperVerdict::isDoubtful(const XScanEngine::SCANSTRUCT &record, const HelperEvidence::RESULT &evidence)
+bool HelperVerdict::isDoubtful(const XScanEngine::SCANSTRUCT &record, const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords)
 {
     if (record.bIsHeuristic || record.bIsAHeuristic) {
         return false;
@@ -141,6 +141,13 @@ bool HelperVerdict::isDoubtful(const XScanEngine::SCANSTRUCT &record, const Help
     // "elf walk" is five fixed bytes, anywhere in the code
     if (record.sName.contains("obfusheader", Qt::CaseInsensitive)) {
         return record.sInfo == QString("elf walk");
+    }
+
+    // PELock without a version only counts common instructions after the entry point: VMProtect's code matches by chance
+    if ((record.sName == QString("PELock")) && record.sVersion.isEmpty()) {
+        return std::any_of(listRecords.cbegin(), listRecords.cend(), [](const XScanEngine::SCANSTRUCT &other) {
+            return !other.bIsHeuristic && !other.bIsAHeuristic && other.sName.startsWith("VMProtect", Qt::CaseInsensitive);
+        });
     }
 
     if (!evidence.bCodeReadable) {
@@ -299,7 +306,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     bool bUpxDoubtful = false;
 
     for (const XScanEngine::SCANSTRUCT &record : listRecords) {
-        if (!isDoubtful(record, evidence)) {
+        if (!isDoubtful(record, evidence, listRecords)) {
             continue;
         }
 
@@ -526,7 +533,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     for (qint32 i = 0; i < listRecords.count(); i++) {
         const XScanEngine::SCANSTRUCT &record = listRecords.at(i);
 
-        if (record.sName.isEmpty() || record.bIsHeuristic || record.bIsAHeuristic || isDoubtful(record, evidence)) {
+        if (record.sName.isEmpty() || record.bIsHeuristic || record.bIsAHeuristic || isDoubtful(record, evidence, listRecords)) {
             continue;
         }
 
@@ -597,16 +604,27 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         bOnlyWarbird = bOnlyWarbird && sName.contains("Warbird", Qt::CaseInsensitive);
     }
 
+    // VMProtect without packing: every code section still has its content in the file (packed: filled at the start only)
+    bool bOnlyVMProtect = !result.listNamedPackers.isEmpty();
+
+    for (const QString &sName : result.listNamedPackers) {
+        bOnlyVMProtect = bOnlyVMProtect && sName.startsWith("VMProtect", Qt::CaseInsensitive);
+    }
+
+    for (const HelperEvidence::SECTION &section : evidence.listSections) {
+        bOnlyVMProtect = bOnlyVMProtect && !((section.nIndex >= 0) && section.bExecute && (section.nRawSize == 0) && (section.nVirtualSize > 0));
+    }
+
     if (bOnlyWarbird) {
         // Windows' own protection: some functions are encrypted, the rest of the program is ordinary
         sHeadline = tr("PROTECTED: %1 - parts of the code are encrypted, the program itself is not packed").arg(result.listNamedPackers.join(", "));
         sShort = tr("Protected: %1 (parts of the code)").arg(result.listNamedPackers.join(", "));
         sTabTitle = tr("Packing: %1").arg(result.listNamedPackers.first());
         result.level = LEVEL_PACKED;
-    } else if (bOwnName) {
-        sHeadline = tr("PROTECTED: %1").arg(evidence.sProtector);
-        sShort = tr("Protected: %1").arg(evidence.sProtector);
-        sTabTitle = tr("Packing: %1").arg(evidence.sProtector);
+    } else if (bOwnName || bOnlyVMProtect) {
+        sHeadline = tr("PROTECTED: %1").arg(result.listNamedPackers.join(", "));
+        sShort = tr("Protected: %1").arg(result.listNamedPackers.join(", "));
+        sTabTitle = tr("Packing: %1").arg(result.listNamedPackers.first());
         result.level = LEVEL_PACKED;
     } else if (!result.listNamedPackers.isEmpty()) {
         sHeadline = tr("PACKED / PROTECTED: %1").arg(result.listNamedPackers.join(", "));
