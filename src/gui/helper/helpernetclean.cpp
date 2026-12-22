@@ -329,6 +329,14 @@ HelperNetClean::PROBE HelperNetClean::probe(const QString &sFileName)
         } else if (resource.nOffset >= 0) {
             QByteArray baHead = assembly.data().mid((qint32)resource.nOffset, (qint32)qMin<qint64>(resource.nSize, 0x400));
 
+            if (!_isPe(baHead) && baHead.startsWith("\x1F\x8B\x08") && (resource.nSize <= HelperFiles::N_MAX_ENTRY)) {
+                QByteArray baOutput;
+
+                if (HelperDecompressor::gunzip(assembly.resourceData(resource, HelperFiles::N_MAX_ENTRY), 0, &baOutput, HelperFiles::N_MAX_ENTRY)) {
+                    baHead = baOutput.left(0x400);
+                }
+            }
+
             if (_isPe(baHead)) {
                 result.nEmbeddedPe++;
                 listEmbedded.append(QString("%1 (%2)").arg(resource.sName, HelperFiles::sizeText(resource.nSize)));
@@ -518,6 +526,13 @@ HelperNetClean::UNWRAP_RESULT HelperNetClean::unwrap(const QString &sFileName, c
             }
 
             sSubFolder = "assemblies";
+        }
+
+        QByteArray baUnzipped;
+
+        // only programs: other compressed resources are saved as they are stored
+        if (HelperDecompressor::gunzip(baData, 0, &baUnzipped, HelperFiles::N_MAX_ENTRY) && _isPe(baUnzipped)) {
+            baData = baUnzipped;
         }
 
         bool bPe = _isPe(baData);

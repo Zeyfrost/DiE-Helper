@@ -48,6 +48,8 @@ public:
     static QList<HelperEvidence::INDICATOR> getDetectionIndicators(const QList<XScanEngine::SCANSTRUCT> &listRecords);
     static QString getRecordTitle(const XScanEngine::SCANSTRUCT &scanStruct);  // "(Heur) Packer: UPX (5.30)"
     static bool isObfuscatorType(const QString &sType, const QString &sName);
+    // a detection the file contradicts (only named like the packer, or readable code)
+    static bool isDoubtful(const XScanEngine::SCANSTRUCT &record, const HelperEvidence::RESULT &evidence);
 };
 
 #endif  // HELPERVERDICT_H

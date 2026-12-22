@@ -1059,6 +1059,90 @@ QString _sectionName(const XPE_DEF::IMAGE_SECTION_HEADER &header)
 
 }  // namespace
 
+bool HelperDecompressor::gunzip(const QByteArray &baInput, qint64 nOffset, QByteArray *pbaOutput, qint64 nMaxOutput, qint64 *pnEnd)
+{
+    const quint8 *p = (const quint8 *)baInput.constData();
+    const qint64 nSize = baInput.size();
+
+    if ((nOffset < 0) || (nOffset + 18 > nSize) || (p[nOffset] != 0x1F) || (p[nOffset + 1] != 0x8B) || (p[nOffset + 2] != 8) || (p[nOffset + 3] & 0xE0)) {
+        return false;
+    }
+
+    const quint8 nFlags = p[nOffset + 3];
+    qint64 n = nOffset + 10;
+
+    if (nFlags & 4) {  // extra field
+        if (n + 2 > nSize) {
+            return false;
+        }
+
+        n += 2 + (p[n] | (p[n + 1] << 8));
+    }
+
+    for (quint8 nFlag : {8, 16}) {  // file name, comment
+        if (nFlags & nFlag) {
+            while ((n < nSize) && p[n]) {
+                n++;
+            }
+
+            n++;
+        }
+    }
+
+    n += (nFlags & 2) ? 2 : 0;  // header checksum
+
+    if (n + 8 >= nSize) {
+        return false;
+    }
+
+    QByteArray baOutput;
+    qint64 nConsumed = 0;
+
+    if (!decompress(ALGO_DEFLATE, QByteArray::fromRawData(baInput.constData() + n, (qsizetype)(nSize - n)), &baOutput, nMaxOutput, &nConsumed) || (nConsumed <= 0) ||
+        (n + nConsumed + 8 > nSize)) {
+        return false;
+    }
+
+    n += nConsumed;
+    auto u32 = [p](qint64 i) { return (quint32)p[i] | ((quint32)p[i + 1] << 8) | ((quint32)p[i + 2] << 16) | ((quint32)p[i + 3] << 24); };
+
+    if (u32(n + 4) != (quint32)baOutput.size()) {
+        return false;
+    }
+
+    quint32 nTable[256];
+
+    for (quint32 i = 0; i < 256; i++) {
+        quint32 nValue = i;
+
+        for (qint32 j = 0; j < 8; j++) {
+            nValue = (nValue >> 1) ^ ((nValue & 1) ? 0xEDB88320 : 0);
+        }
+
+        nTable[i] = nValue;
+    }
+
+    quint32 nCrc = 0xFFFFFFFF;
+
+    for (char cByte : baOutput) {
+        nCrc = nTable[(nCrc ^ (quint8)cByte) & 0xFF] ^ (nCrc >> 8);
+    }
+
+    if (u32(n) != ~nCrc) {
+        return false;
+    }
+
+    if (pbaOutput) {
+        *pbaOutput = baOutput;
+    }
+
+    if (pnEnd) {
+        *pnEnd = n + 8;
+    }
+
+    return true;
+}
+
 QString HelperDecompressor::algoToString(ALGO algo)
 {
     switch (algo) {

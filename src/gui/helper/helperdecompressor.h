@@ -51,6 +51,8 @@ public:
     // ALGO_APLIB accepts a plain stream or one with an "AP32" safe header;
     // NRV2x tries the 32-bit little-endian bit buffer (UPX x86/x64 stubs) first, then the 8-bit one.
     static bool decompress(ALGO algo, const QByteArray &baInput, QByteArray *pbaOutput, qint64 nMaxOutput, qint64 *pnConsumed = nullptr);
+    // a complete gzip file at nOffset: only when it inflates and its own checksum and size are right. pnEnd: where it ends
+    static bool gunzip(const QByteArray &baInput, qint64 nOffset, QByteArray *pbaOutput, qint64 nMaxOutput, qint64 *pnEnd = nullptr);
     static QString algoToString(ALGO algo);
 };
 

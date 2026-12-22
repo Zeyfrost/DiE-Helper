@@ -14,6 +14,7 @@
 #include "helperapihash.h"
 #include "helpercil.h"
 #include "helpercodechecks.h"
+#include "helperdecompressor.h"
 #include "helperlibsigs.h"
 #include "helpernetchecks.h"
 #include "helpernetclean.h"
@@ -483,7 +484,10 @@ static double _bytesEntropy(const quint8 *p, qint64 nSize)
     return dResult;
 }
 
-// Pictures and archives whose end can be found (PNG, JPEG, ZIP): their bytes look random for an ordinary reason
+static const qint32 N_MAX_GZIP_TRIES = 256;
+static const qint64 N_MAX_GZIP_OUTPUT = 64LL * 1024 * 1024;
+
+// Pictures and archives whose end can be found (PNG, JPEG, ZIP, gzip): their bytes look random for an ordinary reason
 static QList<QPair<qint64, qint64>> _knownDataRanges(const QByteArray &baData)
 {
     QList<QPair<qint64, qint64>> listResult;
@@ -529,6 +533,19 @@ static QList<QPair<qint64, qint64>> _knownDataRanges(const QByteArray &baData)
         if (nCompressed && !(nFlags & 8)) {
             listResult.append(qMakePair(i, qMin(nSize, i + 30 + nNameLength + nExtraLength + (qint64)nCompressed)));
         }
+    }
+
+    const QByteArray baGzip("\x1F\x8B\x08", 3);
+    qint32 nTries = 0;
+
+    for (qint64 i = baData.indexOf(baGzip); (i != -1) && (nTries < N_MAX_GZIP_TRIES); nTries++) {
+        qint64 nEnd = i + 3;
+
+        if (HelperDecompressor::gunzip(baData, i, nullptr, N_MAX_GZIP_OUTPUT, &nEnd)) {
+            listResult.append(qMakePair(i, nEnd));
+        }
+
+        i = baData.indexOf(baGzip, nEnd);
     }
 
     return listResult;
@@ -2072,11 +2089,14 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
             QStringList listFunctions = setFunctions.values();
             listFunctions.sort();
 
-            _addIndicator(&result, "few_imports", CATEGORY_PACKING, SEVERITY_MEDIUM, 10, "Very few imports",
-                          QString("%1 function(s) from %2 librar(y/ies): %3")
+            // functions looked up by number are missing from the imports for that reason
+            const bool bExplained = result.bCodeReadable && (byNumber.nNumbers >= 3);
+
+            _addIndicator(&result, "few_imports", CATEGORY_PACKING, bExplained ? SEVERITY_LOW : SEVERITY_MEDIUM, bExplained ? 0 : 10, "Very few imports",
+                          QString("%1 function(s) from %2 librar(y/ies): %3%4")
                               .arg(result.nImportFunctions)
                               .arg(result.nImportLibraries)
-                              .arg(listFunctions.join(", ")));
+                              .arg(listFunctions.join(", "), bExplained ? QString(" (others are looked up by number)") : QString()));
         }
 
         if (bHasGetProcAddress && (result.nImportFunctions <= 20)) {

@@ -100,7 +100,7 @@ static qint32 _heuristicWeight(const QString &sReasons, qint32 nFull)
 // entry point every Delphi program starts with (Inno Setup's own setups among them). Doubtful when the code is readable
 // and the protector's own sections (or .NET code) are missing. UPX is also claimed for sections that are only named UPX0 /
 // UPX1: the real one unpacks into a section that is writable and executable, and its code is not readable before
-static bool _isDoubtful(const XScanEngine::SCANSTRUCT &record, const HelperEvidence::RESULT &evidence)
+bool HelperVerdict::isDoubtful(const XScanEngine::SCANSTRUCT &record, const HelperEvidence::RESULT &evidence)
 {
     if (record.bIsHeuristic || record.bIsAHeuristic) {
         return false;
@@ -160,7 +160,8 @@ QList<HelperEvidence::INDICATOR> HelperVerdict::getDetectionIndicators(const QLi
         }
 
         bool bIsObfuscator = isObfuscatorType(record.sType, record.sName);
-        bool bIsAnti = record.sType.contains("anti", Qt::CaseInsensitive);
+        // the heuristic calls these "Protection: Anti analysis"
+        bool bIsAnti = record.sType.contains("anti", Qt::CaseInsensitive) || record.sName.startsWith("Anti analysis", Qt::CaseInsensitive);
 
         if (!bIsObfuscator && !bIsAnti && !HelperHints::isPackingType(record.sType)) {
             continue;
@@ -176,6 +177,12 @@ QList<HelperEvidence::INDICATOR> HelperVerdict::getDetectionIndicators(const QLi
 
         if (bIsHeuristic && !record.sInfo.isEmpty()) {
             indicator.nWeight = _heuristicWeight(record.sInfo, N_WEIGHT_DETECTION_HEURISTIC);
+
+            if (bIsAnti) {
+                // it goes by names and strings alone; checks confirmed in the code have their own indicators
+                indicator.nWeight = qMin(indicator.nWeight, 2 * N_WEIGHT_HEURISTIC_MINOR);
+            }
+
             indicator.severity = (indicator.nWeight < 15) ? HelperEvidence::SEVERITY_LOW : HelperEvidence::SEVERITY_MEDIUM;
         }
         indicator.sTitle = QString("DiE: %1").arg(getRecordTitle(record));
@@ -254,7 +261,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     bool bUpxDoubtful = false;
 
     for (const XScanEngine::SCANSTRUCT &record : listRecords) {
-        if (!_isDoubtful(record, evidence)) {
+        if (!isDoubtful(record, evidence)) {
             continue;
         }
 
@@ -397,7 +404,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     for (qint32 i = 0; i < listRecords.count(); i++) {
         const XScanEngine::SCANSTRUCT &record = listRecords.at(i);
 
-        if (record.sName.isEmpty() || record.bIsHeuristic || record.bIsAHeuristic || _isDoubtful(record, evidence)) {
+        if (record.sName.isEmpty() || record.bIsHeuristic || record.bIsAHeuristic || isDoubtful(record, evidence)) {
             continue;
         }
 

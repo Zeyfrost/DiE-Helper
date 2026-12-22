@@ -298,7 +298,7 @@ bool HelperAssistant::_isProtector(const STATE &state, QString *psName) const
 {
     // a named protector / virtualizer: compression is not the main trick, so static decompression cannot remove it
     for (const XScanEngine::SCANSTRUCT &record : state.listRecords) {
-        if (record.sName.isEmpty() || record.bIsHeuristic || record.bIsAHeuristic) {
+        if (record.sName.isEmpty() || record.bIsHeuristic || record.bIsAHeuristic || HelperVerdict::isDoubtful(record, state.evidence)) {
             continue;
         }
 
@@ -2730,7 +2730,7 @@ QStringList HelperAssistant::_buildManualGuide(const STATE &state) const
         for (const XScanEngine::SCANSTRUCT &record : state.listRecords) {
             bool bHeuristic = record.bIsHeuristic || record.bIsAHeuristic;
 
-            if (record.sName.isEmpty() || (bHeuristic != (nPass == 1))) {
+            if (record.sName.isEmpty() || (bHeuristic != (nPass == 1)) || HelperVerdict::isDoubtful(record, evidence)) {
                 continue;
             }
 
