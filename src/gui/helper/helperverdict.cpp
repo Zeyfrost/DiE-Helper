@@ -539,6 +539,12 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         }
     }
 
+    const bool bOwnName = !evidence.sProtector.isEmpty() && result.listNamedPackers.isEmpty();
+
+    if (bOwnName) {
+        result.listNamedPackers.append(evidence.sProtector);
+    }
+
     for (qint32 i = 0; i < listDetections.count(); i++) {
         if (listDetections.at(i).category == HelperEvidence::CATEGORY_PACKING) {
             nPackingScore += listDetections.at(i).nWeight;
@@ -596,6 +602,11 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         sHeadline = tr("PROTECTED: %1 - parts of the code are encrypted, the program itself is not packed").arg(result.listNamedPackers.join(", "));
         sShort = tr("Protected: %1 (parts of the code)").arg(result.listNamedPackers.join(", "));
         sTabTitle = tr("Packing: %1").arg(result.listNamedPackers.first());
+        result.level = LEVEL_PACKED;
+    } else if (bOwnName) {
+        sHeadline = tr("PROTECTED: %1").arg(evidence.sProtector);
+        sShort = tr("Protected: %1").arg(evidence.sProtector);
+        sTabTitle = tr("Packing: %1").arg(evidence.sProtector);
         result.level = LEVEL_PACKED;
     } else if (!result.listNamedPackers.isEmpty()) {
         sHeadline = tr("PACKED / PROTECTED: %1").arg(result.listNamedPackers.join(", "));

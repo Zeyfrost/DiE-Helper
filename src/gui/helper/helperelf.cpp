@@ -292,6 +292,7 @@ HelperElf::RESULT HelperElf::parse(const QByteArray &baFile)
                 break;
             }
 
+            result.nInit = (nTag == 12) ? (XADDR)nValue : result.nInit;
             (nTag == 1) ? listNeeded.append(nValue) : (void)mapDynamic.insert(nTag, nValue);
         }
 

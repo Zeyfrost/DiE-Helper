@@ -1766,6 +1766,16 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                 }
 
                 const QByteArray &baStrings = cliInfo.metaData.baStrings;
+
+                // VMProtect's own code inside the program: its licence check and its virtual machine
+                // (VMProtect.SDK.dll has the licence names only)
+                static const QList<QByteArray> listVMProtect = {"BadHwid", "Blacklisted", "DateExpired", "DynamicILInfo", "GetHINSTANCE", "EmitCalli"};
+
+                if (std::all_of(listVMProtect.cbegin(), listVMProtect.cend(), [&](const QByteArray &baName) { return baStrings.contains('\0' + baName + '\0'); })) {
+                    result.sProtector = "VMProtect";
+                    _addIndicator(&result, "vmprotect", CATEGORY_PACKING, SEVERITY_HIGH, 30, "VMProtect", "Its licence check and virtual machine are in the program");
+                }
+
                 quint32 nTypes = qMin<quint32>(cliInfo.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_TypeDef], N_NET_MAX_TYPES);
                 quint32 nMethods = qMin<quint32>(cliInfo.metaData.Tables_TablesNumberOfIndexes[XCLIASSEMBLY_DEF::metadata_MethodDef], N_NET_MAX_METHODS);
                 // fields too: the renamer renames them, so the count the plan shows matches what it renames
@@ -3271,6 +3281,61 @@ HelperEvidence::RESULT HelperEvidence::_analyzeElf(QFile *pFile, RESULT result)
 
         if (result.nEntryPointOffset != -1) {
             result.baEntryPointBytes = QByteArray(baFile.constData() + result.nEntryPointOffset, (qsizetype)qMin<qint64>(N_EP_BYTES, nFileSize - result.nEntryPointOffset));
+        }
+    }
+
+    // ---- VMProtect: the program (a library: its init function) starts in code added behind its own, with the way into
+    // the virtual machine: push number; call (endbr64 and jumps may come first)
+    if (elf.bIsX86) {
+        auto segmentOf = [&](XADDR nAddress) -> qint32 {
+            for (qint32 i = 0; i < elf.listSegments.count(); i++) {
+                const HelperElf::SEGMENT &segment = elf.listSegments.at(i);
+
+                if (segment.bExecute && (nAddress >= segment.nAddress) && (nAddress - segment.nAddress < (XADDR)segment.nFileSize)) {
+                    return i;
+                }
+            }
+
+            return -1;
+        };
+
+        for (const XADDR nStart : {elf.nEntry, elf.nInit}) {
+            const qint32 nSegment = nStart ? segmentOf(nStart) : -1;
+            bool bOwnCode = false;
+
+            for (const HelperElf::SEGMENT &segment : elf.listSegments) {
+                bOwnCode = bOwnCode || ((nSegment != -1) && segment.bExecute && (segment.nAddress < elf.listSegments.at(nSegment).nAddress));
+            }
+
+            XADDR nAddress = nStart;
+            bool bFound = false;
+
+            for (qint32 i = 0; bOwnCode && (i < 8) && (segmentOf(nAddress) != -1); i++) {
+                const qint64 nOffset = HelperElf::toOffset(elf, nAddress);
+
+                if ((nOffset < 0) || (nOffset + 10 > nFileSize)) {
+                    break;
+                }
+
+                const uchar *pCode = pMap + nOffset;
+
+                if ((pCode[0] == 0xF3) && (pCode[1] == 0x0F) && (pCode[2] == 0x1E) && ((pCode[3] == 0xFA) || (pCode[3] == 0xFB))) {
+                    nAddress += 4;
+                } else if (pCode[0] == 0xE9) {
+                    nAddress += 5 + (qint64)qFromLittleEndian<qint32>(pCode + 1);
+                } else {
+                    bFound = (pCode[0] == 0x68) && (pCode[5] == 0xE8) && (segmentOf(nAddress) == nSegment) &&
+                             (segmentOf(nAddress + 10 + (qint64)qFromLittleEndian<qint32>(pCode + 6)) != -1);
+                    break;
+                }
+            }
+
+            if (bFound) {
+                result.sProtector = "VMProtect";
+                _addIndicator(&result, "vmprotect", CATEGORY_PACKING, SEVERITY_HIGH, 30, "VMProtect", "Starts in its virtual machine, in code added behind the program's own", LOCATION_HEX,
+                              HelperElf::toOffset(elf, nStart), 10);
+                break;
+            }
         }
     }
 

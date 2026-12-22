@@ -52,6 +52,7 @@ public:
         bool bSectionsBroken;        // a section table that points outside the file
         XADDR nBase;                 // lowest loaded address
         XADDR nEntry;                // 0: none
+        XADDR nInit;                 // the init function, 0: none
         XADDR nMain;                 // main(), as the start code passes it on; 0: not found
         qint64 nEnd;                 // where the headers say the file ends
         qint64 nDynamic;             // file offset of the dynamic segment, -1: none
