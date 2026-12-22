@@ -193,7 +193,7 @@ static BUNDLE _readBundle(QFile *pFile)
         entry.sPath = reader.string7();
         qint64 nStored = entry.nCompressed ? entry.nCompressed : entry.nSize;
 
-        if (!reader.bOk || (entry.nOffset < 0) || (nStored < 0) || (entry.nOffset + nStored > nFileSize)) {
+        if (!reader.bOk || (entry.nOffset < 0) || (nStored < 0) || (nStored > nFileSize) || (entry.nOffset > nFileSize - nStored)) {
             return result;
         }
 
@@ -439,7 +439,7 @@ HelperNetClean::UNWRAP_RESULT HelperNetClean::unwrap(const QString &sFileName, c
                 baData = baOutput;
             }
 
-            QString sPath = HelperFiles::uniquePath(QDir(sFolder).filePath(HelperFiles::safeRelative(entry.sPath)), &setUsed);
+            QString sPath = HelperFiles::uniquePath(QDir(sFolder).filePath(HelperFiles::inertName(HelperFiles::safeRelative(entry.sPath))), &setUsed);
 
             if (!HelperFiles::writeFile(sPath, baData)) {
                 result.sError = tr("Cannot write %1").arg(QDir::toNativeSeparators(sPath));
@@ -549,7 +549,7 @@ HelperNetClean::UNWRAP_RESULT HelperNetClean::unwrap(const QString &sFileName, c
             }
         }
 
-        QString sPath = HelperFiles::uniquePath(QDir(sFolder).filePath(sSubFolder + "/" + HelperFiles::safeRelative(sName)), &setUsed);
+        QString sPath = HelperFiles::uniquePath(QDir(sFolder).filePath(sSubFolder + "/" + HelperFiles::inertName(HelperFiles::safeRelative(sName))), &setUsed);
 
         if (!HelperFiles::writeFile(sPath, baData)) {
             result.sError = tr("Cannot write %1").arg(QDir::toNativeSeparators(sPath));
@@ -1078,11 +1078,13 @@ HelperNetClean::DECOMPILE_RESULT HelperNetClean::decompile(const QString &sFileN
     QProcess process;
     process.setProcessChannelMode(QProcess::MergedChannels);
 
-    if (sTool.endsWith(".exe", Qt::CaseInsensitive)) {
-        process.start(sTool, listArguments);
-    } else {
-        process.start("cmd.exe", QStringList() << "/c" << QDir::toNativeSeparators(sTool) << listArguments);
+    // never through cmd.exe: it would run parts of a file name such as "a&b.exe" as commands
+    if (sTool.endsWith(".cmd", Qt::CaseInsensitive) || sTool.endsWith(".bat", Qt::CaseInsensitive)) {
+        result.sError = tr("%1 is a script; set the path of ilspycmd.exe in Options -> Helper").arg(QDir::toNativeSeparators(sTool));
+        return result;
     }
+
+    process.start(sTool, listArguments);
 
     result.listLog.append(QString("ilspycmd %1").arg(listArguments.join(' ')));
 

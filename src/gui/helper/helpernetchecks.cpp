@@ -17,6 +17,7 @@ static const qint32 N_SIDE_CONSTANT = 3;   // instructions after a branch in whi
 static const qint32 N_ARGUMENTS_BACK = 12; // instructions before a call searched for its arguments
 static const qint32 N_CALLERS_MAX = 32;
 static const qint32 N_SITES_MAX = 2000;
+static const qint64 N_STEPS_FILE = 20000000;  // instructions followed in the whole file
 
 namespace {
 
@@ -87,9 +88,17 @@ public:
         const qint32 nMethods = qMin(m_meta.rowCount(HelperNetMeta::T_METHODDEF), nMaxMethods);
 
         // ---- every body once: who calls whom, and lists of names kept in static fields
+        qint64 nInstructions = 0;
+
         for (qint32 i = 0; i < nMethods; i++) {
             METHOD method;
-            HelperIl::read(*m_pAssembly, m_meta.rows(HelperNetMeta::T_METHODDEF).at(i).value(0), &method);
+
+            // in a crafted file every method can have the same large body: more instructions than bytes are not read
+            if (nInstructions <= m_pAssembly->data().size()) {
+                HelperIl::read(*m_pAssembly, m_meta.rows(HelperNetMeta::T_METHODDEF).at(i).value(0), &method);
+                nInstructions += method.listIns.count();
+            }
+
             m_listMethods.append(method);
         }
 
@@ -433,12 +442,13 @@ private:
 
         QList<PATH> listWork = {first};
 
-        while (!listWork.isEmpty() && (nAll < N_STEPS_ALL) && (result.reaction.reaction != HelperCodeChecks::REACTION_HOSTILE)) {
+        while (!listWork.isEmpty() && (nAll < N_STEPS_ALL) && (m_nSteps < N_STEPS_FILE) && (result.reaction.reaction != HelperCodeChecks::REACTION_HOSTILE)) {
             PATH path = listWork.takeLast();
 
             while ((path.nIndex >= 0) && (path.nIndex < method.listIns.count()) && (path.nSteps++ < N_STEPS_PATH) && (nAll++ < N_STEPS_ALL)) {
                 const INS &ins = method.listIns.at(path.nIndex);
                 const quint32 nOp = ins.nOp;
+                m_nSteps++;
                 QString sState = QString("%1/%2/").arg(path.nIndex).arg(path.nSide);
                 bool bAnything = (path.nSide != 0);
 
@@ -962,6 +972,7 @@ private:
     const HelperNetMeta &m_meta;
     XADDR m_nImageBase;
     QList<METHOD> m_listMethods;
+    qint64 m_nSteps = 0;
     QHash<quint32, QString> m_mapNative;                                // method row -> the DLL function it stands for
     QHash<quint32, QList<QPair<qint32, qint32>>> m_mapCallers;          // method row -> (method, instruction)
     QHash<quint32, QList<HelperCodeChecks::STRING>> m_mapFieldNames;    // static field token -> the known names stored in it

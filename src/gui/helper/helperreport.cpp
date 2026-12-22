@@ -120,7 +120,7 @@ static QString _getEntryPointSectionName(const HelperEvidence::RESULT &evidence)
 {
     for (qint32 i = 0; i < evidence.listSections.count(); i++) {
         if ((evidence.nEntryPointSection != -1) && (evidence.listSections.at(i).nIndex == evidence.nEntryPointSection)) {
-            return QString("%1 (#%2)").arg(evidence.listSections.at(i).sName).arg(evidence.nEntryPointSection);
+            return QString("%1 (#%2)").arg(evidence.listSections.at(i).sName, QString::number(evidence.nEntryPointSection));
         }
     }
 

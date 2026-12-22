@@ -29,6 +29,7 @@
 #include "helperbatch.h"
 #include "helpercil.h"
 #include "helperdetailsview.h"
+#include "helperfiles.h"
 #include "helperlibsigs.h"
 #include "helperprogress.h"
 #include "helperdecompressor.h"
@@ -389,7 +390,8 @@ void HelperActions::_updateButtons()
 
     // external tools (Options -> Helper), each in the menu of its purpose
     for (QAction *pAction : m_listExternalActions) {
-        delete pAction;
+        pAction->setVisible(false);
+        pAction->deleteLater();  // this can run while one of them is still being handled
     }
 
     m_listExternalActions.clear();
@@ -507,7 +509,7 @@ QString HelperActions::_getOutputFileName(const QString &sSuffix, const QString 
 
     QString sResult = QFileDialog::getSaveFileName(m_pParentWidget, tr("Save result as"), fileInfo.dir().filePath(sFileName), sFilter);
 
-    if (!sResult.isEmpty() && (QFileInfo(sResult).absoluteFilePath() == fileInfo.absoluteFilePath())) {
+    if (!sResult.isEmpty() && HelperFiles::isSameFile(sResult, m_sFileName)) {
         QMessageBox::warning(m_pParentWidget, tr("Save result as"), tr("The original file is never overwritten. Choose another name."));
         return QString();
     }
@@ -736,7 +738,7 @@ void HelperActions::onDecompress()
 
         if (!sOutput.isEmpty()) {
             QFile file(sOutput);
-            bool bSaved = file.open(QIODevice::WriteOnly) && (file.write(blob.baData) == blob.baData.size());
+            bool bSaved = file.open(QIODevice::WriteOnly) && (file.write(blob.baData) == blob.baData.size()) && file.flush();
             _finishFileAction(sTitle, bSaved, tr("Cannot write %1").arg(sOutput), QStringList(blob.sDetails), sOutput);
         }
     } else if (messageBox.clickedButton() == pButtonRebuild) {
@@ -1869,9 +1871,11 @@ void HelperActions::onExternalTool(qint32 nTool)
     } else if (tool == HelperSettings::TOOL_DE4DOT) {
         listArguments = {"-f", sCopy, "-o", sOutput};
     } else {
-        QString sTemplate = HelperSettings::getCustomToolArguments();
-        sTemplate.replace("%in%", sCopy).replace("%out%", sOutput);
-        listArguments = QProcess::splitCommand(sTemplate);
+        listArguments = QProcess::splitCommand(HelperSettings::getCustomToolArguments());
+
+        for (QString &sArgument : listArguments) {  // after the split: the paths may hold spaces
+            sArgument.replace("%in%", sCopy).replace("%out%", sOutput);
+        }
     }
 
     QStringList listLog;

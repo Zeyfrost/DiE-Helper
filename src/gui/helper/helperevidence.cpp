@@ -2,6 +2,7 @@
 #include "helperevidence.h"
 
 #include <QtEndian>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QHash>
 #include <QSet>
@@ -33,6 +34,7 @@ static const qint64 N_ENTROPY_SAMPLE_MAX = 32 * 1024 * 1024;  // per section / o
 static const qint64 N_CODE_CHECKS_MAX = 32 * 1024 * 1024;     // Linux: code read for the checks
 static const qint64 N_STRINGS_SCAN_MAX = 64 * 1024 * 1024;    // over all raw section data
 static const qint64 N_READ_CHUNK = 1024 * 1024;
+static const qint64 N_EXAMINED_FACTOR = 2;  // sections are examined until together they are this many times the file
 static const qint64 N_ENTROPY_MIN_SIZE = 0x400;  // entropy of tiny blocks is meaningless
 static const qint32 N_EP_BYTES = 32;
 static const qint32 N_NET_SAMPLE_NAMES = 5;
@@ -567,6 +569,7 @@ static double _entropyWithoutTables(const QByteArray &baData)
 static const qint32 N_MAX_GZIP_TRIES = 256;
 static const qint32 N_MAX_ZLIB_TRIES = 4096;
 static const qint64 N_MAX_GZIP_OUTPUT = 64LL * 1024 * 1024;
+static const qint64 N_MAX_UNPACK_TIME = 10000;  // ms for all tries on one block: a crafted file can make each of them slow
 
 // Pictures and archives whose end can be found (PNG, JPEG, ZIP, gzip, zlib): their bytes look random for an ordinary reason
 static QList<QPair<qint64, qint64>> _knownDataRanges(const QByteArray &baData)
@@ -599,9 +602,11 @@ static QList<QPair<qint64, qint64>> _knownDataRanges(const QByteArray &baData)
         if (((p[i + 3] >= 0xE0) && (p[i + 3] <= 0xEF)) || (p[i + 3] == 0xDB)) {
             const qint64 nEnd = baData.indexOf(QByteArray("\xFF\xD9", 2), i + 4);
 
-            if (nEnd != -1) {
-                listResult.append(qMakePair(i, nEnd + 2));
+            if (nEnd == -1) {
+                break;  // no picture ends after this place
             }
+
+            listResult.append(qMakePair(i, nEnd + 2));
         }
     }
 
@@ -693,8 +698,10 @@ static QList<QPair<qint64, qint64>> _knownDataRanges(const QByteArray &baData)
 
     const QByteArray baGzip("\x1F\x8B\x08", 3);
     qint32 nTries = 0;
+    QElapsedTimer timer;
+    timer.start();
 
-    for (qint64 i = baData.indexOf(baGzip); (i != -1) && (nTries < N_MAX_GZIP_TRIES); nTries++) {
+    for (qint64 i = baData.indexOf(baGzip); (i != -1) && (nTries < N_MAX_GZIP_TRIES) && (timer.elapsed() < N_MAX_UNPACK_TIME); nTries++) {
         qint64 nEnd = i + 3;
 
         if (HelperDecompressor::gunzip(baData, i, nullptr, N_MAX_GZIP_OUTPUT, &nEnd)) {
@@ -709,7 +716,8 @@ static QList<QPair<qint64, qint64>> _knownDataRanges(const QByteArray &baData)
     const QByteArray baEmbeddedPdb("MPDB");
     nTries = 0;
 
-    for (qint64 i = baData.indexOf(baEmbeddedPdb); (i != -1) && (i + 8 < nSize) && (nTries < N_MAX_GZIP_TRIES); i = baData.indexOf(baEmbeddedPdb, i + 4), nTries++) {
+    for (qint64 i = baData.indexOf(baEmbeddedPdb); (i != -1) && (i + 8 < nSize) && (nTries < N_MAX_GZIP_TRIES) && (timer.elapsed() < N_MAX_UNPACK_TIME);
+         i = baData.indexOf(baEmbeddedPdb, i + 4), nTries++) {
         const quint32 nPdbSize = qFromLittleEndian<quint32>((const uchar *)baData.constData() + i + 4);
         QByteArray baOutput;
         qint64 nConsumed = 0;
@@ -724,7 +732,8 @@ static QList<QPair<qint64, qint64>> _knownDataRanges(const QByteArray &baData)
     // zlib: only two bytes to recognize it by, so it must really unpack, to more than it was
     nTries = 0;
 
-    for (qint64 i = baData.indexOf('\x78'); (i != -1) && (i + N_RANDOM_WINDOW <= nSize) && (nTries < N_MAX_ZLIB_TRIES); i = baData.indexOf('\x78', i + 1)) {
+    for (qint64 i = baData.indexOf('\x78'); (i != -1) && (i + N_RANDOM_WINDOW <= nSize) && (nTries < N_MAX_ZLIB_TRIES) && (timer.elapsed() < N_MAX_UNPACK_TIME);
+         i = baData.indexOf('\x78', i + 1)) {
         if (((p[i + 1] != 0x01) && (p[i + 1] != 0x5E) && (p[i + 1] != 0x9C) && (p[i + 1] != 0xDA)) || ((p[i + 2] & 6) == 6)) {
             continue;
         }
@@ -835,8 +844,17 @@ static QList<QPair<qint64, qint64>> _randomBlobs(const QByteArray &baData)
     {
         QByteArray baCovered(nSize, 0);
 
-        for (const QPair<qint64, qint64> &range : _knownDataRanges(baData)) {
-            memset(baCovered.data() + range.first, 1, range.second - range.first);
+        QList<QPair<qint64, qint64>> listRanges = _knownDataRanges(baData);
+        std::sort(listRanges.begin(), listRanges.end());
+        qint64 nDone = 0;  // ranges can overlap: each byte is marked once
+
+        for (const QPair<qint64, qint64> &range : listRanges) {
+            const qint64 nFrom = qMax(range.first, nDone);
+
+            if (range.second > nFrom) {
+                memset(baCovered.data() + nFrom, 1, range.second - nFrom);
+                nDone = range.second;
+            }
         }
 
         for (qint64 i = 0; i < nSize; i++) {
@@ -1307,6 +1325,11 @@ static CODETEST _testCode(XBinary *pPE, const HelperEvidence::SECTION &section, 
 static bool _readableAtEntry(XBinary *pPE, const HelperEvidence::SECTION &section, qint64 nEntryRVA)
 {
     const qint64 nStart = qMax<qint64>(0, nEntryRVA - section.nRVA - N_CODE_AT_ENTRY);
+
+    if (nStart >= section.nRawSize) {
+        return false;
+    }
+
     const QByteArray baCode = pPE->read_array(section.nRawOffset + nStart, qMin<qint64>(2 * N_CODE_AT_ENTRY, section.nRawSize - nStart));
     const quint8 *p = (const quint8 *)baCode.constData();
     qint32 nCalls = 0;
@@ -1422,6 +1445,9 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
     QList<XPE_DEF::IMAGE_SECTION_HEADER> listHeaders = pe.getSectionHeaders(nullptr);
     qint32 nNumberOfSections = listHeaders.count();
     QList<SECTION> listReal;
+    QList<SECTION> listExamined;   // the sections whose bytes are looked at
+    QSet<qint32> setSkipped;       // ... and the others: in a crafted file every section can cover the whole file
+    qint64 nExaminedSize = 0;
 
     for (qint32 i = 0; i < nNumberOfSections; i++) {
         const XPE_DEF::IMAGE_SECTION_HEADER &header = listHeaders.at(i);
@@ -1446,7 +1472,15 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         section.bExecute = (header.Characteristics & XPE_DEF::S_IMAGE_SCN_MEM_EXECUTE) != 0;
         section.bContainsEntryPoint = false;
         section.bIsUnusualName = _isUnusualSectionName(section.sName) && !_isWindowsSectionName(section.sName);
-        section.dEntropy = _getEntropy(&pe, section.nRawOffset, section.nRawSize);
+        section.dEntropy = -1;
+
+        if (nExaminedSize + section.nRawSize <= N_EXAMINED_FACTOR * nFileSize) {
+            nExaminedSize += section.nRawSize;
+            section.dEntropy = _getEntropy(&pe, section.nRawOffset, section.nRawSize);
+            listExamined.append(section);
+        } else {
+            setSkipped.insert(i);
+        }
 
         listReal.append(section);
     }
@@ -1872,7 +1906,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         const bool bScan = result.bIsNET ? (section.nRawSize >= N_NET_RANDOM_BLOB)
                                          : (!section.bExecute && (section.nRawSize >= N_NATIVE_RANDOM_BLOB) && (section.sName != ".rsrc") && (section.sName != ".qtmimed"));
 
-        listRandomBlobs.append(bScan ? _randomBlobs(pe.read_array(section.nRawOffset, qMin<qint64>(section.nRawSize, N_RANDOM_SCAN_MAX)))
+        listRandomBlobs.append((bScan && !setSkipped.contains(section.nIndex)) ? _randomBlobs(pe.read_array(section.nRawOffset, qMin<qint64>(section.nRawSize, N_RANDOM_SCAN_MAX)))
                                      : QList<QPair<qint64, qint64>>());
     }
 
@@ -1881,7 +1915,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         (result.bIsNET && (result.nFileSize <= N_NET_MAX_DEEP_SCAN)) ? HelperNetInfo::encryptedResources(&file) : QList<HelperNetInfo::RESOURCE>();
 
     for (const SECTION &section : listReal) {
-        listCodeTests.append((bTestCode && section.bExecute && (section.nRawSize >= N_ENTROPY_MIN_SIZE)) ? _testCode(&pe, section, listReal) : CODETEST());
+        listCodeTests.append((bTestCode && section.bExecute && (section.nRawSize >= N_ENTROPY_MIN_SIZE) && !setSkipped.contains(section.nIndex)) ? _testCode(&pe, section, listReal) : CODETEST());
     }
 
     // anti-debug functions the code still calls (judged below, only when all the code is readable)
@@ -1889,7 +1923,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
     QSet<QString> setAntiDebugCalled;
 
     if (bSlotsChecked) {
-        for (quint32 nSlot : _readSlots(&pe, listReal, mapAntiDebugSlots, result.bIs64, result.nImageBase)) {
+        for (quint32 nSlot : _readSlots(&pe, listExamined, mapAntiDebugSlots, result.bIs64, result.nImageBase)) {
             setAntiDebugCalled.insert(mapAntiDebugSlots.value(nSlot));
         }
     }
@@ -3341,6 +3375,8 @@ HelperEvidence::RESULT HelperEvidence::_analyzeElf(QFile *pFile, RESULT result)
 
     // ---- layout: the sections, or the loaded segments when the section table is missing or does not cover the entry point
     QList<SECTION> listReal;
+    QSet<qint32> setSkipped;  // see N_EXAMINED_FACTOR
+    qint64 nExaminedSize = 0;
 
     auto add = [&](const QString &sName, qint64 nOffset, qint64 nFile, XADDR nAddress, qint64 nMemory, bool bLoaded, bool bRead, bool bWrite, bool bExecute) {
         SECTION section = {};
@@ -3354,7 +3390,14 @@ HelperEvidence::RESULT HelperEvidence::_analyzeElf(QFile *pFile, RESULT result)
         section.bWrite = bWrite;
         section.bExecute = bExecute;
         section.bContainsEntryPoint = bLoaded && elf.nEntry && (elf.nEntry >= nAddress) && (elf.nEntry - nAddress < (XADDR)qMax(nMemory, nFile));
-        section.dEntropy = _getEntropy(&binary, nOffset, nFile);
+        section.dEntropy = -1;
+
+        if (nExaminedSize + nFile <= N_EXAMINED_FACTOR * nFileSize) {
+            nExaminedSize += nFile;
+            section.dEntropy = _getEntropy(&binary, nOffset, nFile);
+        } else {
+            setSkipped.insert(section.nIndex);
+        }
 
         if (section.bContainsEntryPoint && (result.nEntryPointSection == -1)) {
             result.nEntryPointSection = section.nIndex;
@@ -3446,7 +3489,7 @@ HelperEvidence::RESULT HelperEvidence::_analyzeElf(QFile *pFile, RESULT result)
     QStringList listTests;
 
     for (const SECTION &section : listReal) {
-        if (!section.bExecute || (section.nRawSize < N_ENTROPY_MIN_SIZE)) {
+        if (!section.bExecute || (section.nRawSize < N_ENTROPY_MIN_SIZE) || setSkipped.contains(section.nIndex)) {
             continue;
         }
 
@@ -3523,7 +3566,7 @@ HelperEvidence::RESULT HelperEvidence::_analyzeElf(QFile *pFile, RESULT result)
     for (const SECTION &section : listReal) {
         // debug information and .gnu_debugdata are compressed in many ordinary programs, and never loaded; the lookup
         // table for function names (.gnu.hash) is made of hashes
-        if (section.bExecute || (section.nRVA == -1) || (section.nRawSize < N_ENTROPY_MIN_SIZE) || (section.sName == QString(".gnu.hash"))) {
+        if (section.bExecute || (section.nRVA == -1) || (section.nRawSize < N_ENTROPY_MIN_SIZE) || (section.sName == QString(".gnu.hash")) || setSkipped.contains(section.nIndex)) {
             continue;
         }
 

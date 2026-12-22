@@ -654,7 +654,7 @@ static bool _writeText(const QString &sFileName, const QString &sText, QString *
     }
 
     QByteArray baData = sText.toUtf8();
-    bool bResult = (file.write(baData) == baData.size());
+    bool bResult = (file.write(baData) == baData.size()) && file.flush();
     file.close();
 
     if (!bResult) {

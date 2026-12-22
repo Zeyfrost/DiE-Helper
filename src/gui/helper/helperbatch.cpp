@@ -21,6 +21,7 @@
 #include <QVBoxLayout>
 #include <QtConcurrent>
 #include <functional>
+#include <new>
 
 #include "die_script.h"
 #include "helperevidence.h"
@@ -417,7 +418,18 @@ void HelperBatchDialog::_scan(HelperBatchDialog *pDialog, const SETTINGS &settin
 
         post([pDialog, i, nTotal, sShortName]() { pDialog->_setProgress(tr("Scanning %1 / %2: %3").arg(i + 1).arg(nTotal).arg(sShortName)); });
 
-        ROW row = _scanFile(sFileName, &dieScript, bDatabaseLoaded, &scanOptions, pControl.get());
+        ROW row = {};
+
+        try {
+            row = _scanFile(sFileName, &dieScript, bDatabaseLoaded, &scanOptions, pControl.get());
+        } catch (const std::bad_alloc &) {
+            // one damaged file must not end the whole batch
+            _setCurrentPdStruct(pControl.get(), nullptr);
+            row.sFileName = sFileName;
+            row.sVerdict = QString("n/a (not enough memory)");
+            row.nPackingScore = -1;
+            row.nObfuscationScore = -1;
+        }
 
         if (pControl->bStop.load()) {
             break;  // the last file may be half-scanned: do not show a partial result

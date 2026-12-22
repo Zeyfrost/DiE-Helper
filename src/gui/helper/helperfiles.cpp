@@ -42,8 +42,9 @@ QString HelperFiles::safeRelative(const QString &sName)
 QString HelperFiles::inertName(const QString &sPath)
 {
     static const QSet<QString> stPrograms = {"exe", "com", "scr", "pif", "cpl",  "msi",  "msp", "msix", "appx", "lnk",
-                                             "url", "jar", "chm", "gadget", "application", "appref-ms", "pyc", "pyo", "pyz", "pyzw"};
-    static const QSet<QString> stScripts = {"bat", "cmd", "ps1", "psm1", "ps1xml", "vbs", "vbe", "js", "jse", "wsf", "wsh", "wsc", "hta", "sct", "reg", "inf", "py", "pyw",
+                                             "url", "jar", "chm", "gadget", "application", "appref-ms", "pyc", "pyo", "pyz", "pyzw",
+                                             "msc", "xll", "diagcab", "jnlp", "scf", "settingcontent-ms", "library-ms", "search-ms", "wsb"};
+    static const QSet<QString> stScripts = {"bat", "cmd", "ps1", "psm1", "ps1xml", "vb", "vbs", "vbe", "ws", "js", "jse", "wsf", "wsh", "wsc", "hta", "sct", "reg", "inf", "py", "pyw",
                                             "au3", "a3x", "ahk"};  // AutoIt and AutoHotkey run their scripts on a double-click once installed
     QString sSuffix = QFileInfo(sPath).suffix().toLower();
 
@@ -78,7 +79,12 @@ bool HelperFiles::writeFile(const QString &sPath, const QByteArray &baData)
     QDir().mkpath(QFileInfo(sPath).absolutePath());
     QFile file(sPath);
 
-    return file.open(QIODevice::WriteOnly) && (file.write(baData) == baData.size());
+    return file.open(QIODevice::WriteOnly) && (file.write(baData) == baData.size()) && file.flush();
+}
+
+bool HelperFiles::isSameFile(const QString &sFirst, const QString &sSecond)
+{
+    return QFileInfo(sFirst) == QFileInfo(sSecond);  // compares the files, not the spelling: letter case, links
 }
 
 QString HelperFiles::sizeText(qint64 nSize)

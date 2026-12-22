@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "helperfiles.h"
 #include "xpe.h"
 
 namespace {
@@ -202,8 +203,8 @@ HelperRebuild::RESULT HelperRebuild::rebuildWithBlob(const QString &sInput, cons
     quint32 nFileAlignment = pe.getOptionalHeader_FileAlignment();
     quint32 nSectionAlignment = pe.getOptionalHeader_SectionAlignment();
 
-    if (!_isPowerOfTwo(nFileAlignment)) {
-        result.listLog.append(QString("FileAlignment 0x%1 is not a power of two; using 0x200").arg(nFileAlignment, 0, 16));
+    if (!_isPowerOfTwo(nFileAlignment) || (nFileAlignment > 0x10000)) {
+        result.listLog.append(QString("FileAlignment 0x%1 is not valid; using 0x200").arg(nFileAlignment, 0, 16));
         nFileAlignment = 0x200;
     }
 
@@ -263,6 +264,11 @@ HelperRebuild::RESULT HelperRebuild::rebuildWithBlob(const QString &sInput, cons
     QString sTargetName = _sectionName(headerTarget);
     qint64 nTargetVSize = headerTarget.Misc.VirtualSize ? headerTarget.Misc.VirtualSize : headerTarget.SizeOfRawData;
     qint64 nNeeded = nTargetDelta + baDecompressed.size();
+
+    if (nNeeded > 0x40000000) {
+        result.sError = QString("The rebuilt section would be larger than 1 GB");
+        return result;
+    }
 
     // room in memory before the next section
     qint64 nNextVA = -1;
@@ -424,6 +430,11 @@ HelperRebuild::RESULT HelperRebuild::rebuildWithBlob(const QString &sInput, cons
                 }
 
                 nNewOffset = header.VirtualAddress;
+
+                if (nNewOffset > 0x40000000) {
+                    result.sError = QString("The rebuilt file would be larger than 1 GB");
+                    return result;
+                }
             }
 
             if (nNewOffset > baOut.size()) {
@@ -602,7 +613,7 @@ HelperRebuild::RESULT HelperRebuild::rebuildWithBlob(const QString &sInput, cons
     {
         QFile fileOut(sOutput);
 
-        if (!fileOut.open(QIODevice::WriteOnly | QIODevice::Truncate) || (fileOut.write(baOut) != baOut.size())) {
+        if (!fileOut.open(QIODevice::WriteOnly | QIODevice::Truncate) || (fileOut.write(baOut) != baOut.size()) || !fileOut.flush()) {
             result.sError = QString("Cannot write %1").arg(sOutput);
             return result;
         }
@@ -725,6 +736,7 @@ QString HelperRebuild::dropLeftoverSections(const QString &sFileName, const std:
         }
     }
 
+    nKeptRawEnd = qMin<qint64>(nKeptRawEnd, file.size());  // the headers of a damaged file can claim more
     quint32 nAlignment = qMax<quint32>(pe.getOptionalHeader_SectionAlignment(), 1);
     pe.write_array(pe.getSectionsTableOffset() + (qint64)nKeep * 40, QByteArray((listSections.count() - nKeep) * 40, '\0'));
     pe.setFileHeader_NumberOfSections((quint16)nKeep);
@@ -756,6 +768,11 @@ QString HelperRebuild::dropLeftoverSections(const QString &sFileName, const std:
 HelperRebuild::RESULT HelperRebuild::reconstructImports(const QString &sInput, const QString &sOutput, XBinary::PDSTRUCT *pPdStruct)
 {
     RESULT result = {};
+
+    if (HelperFiles::isSameFile(sInput, sOutput)) {
+        result.sError = QString("The original file is never overwritten");
+        return result;
+    }
 
     if (QFile::exists(sOutput) && !QFile::remove(sOutput)) {
         result.sError = QString("Cannot overwrite %1").arg(sOutput);

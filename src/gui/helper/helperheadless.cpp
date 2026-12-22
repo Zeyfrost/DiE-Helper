@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <new>
 
 #include "../../global.h"
 #include "dieupdater.h"
@@ -68,7 +69,7 @@ bool HelperHeadless::isRequested(const QStringList &listArguments)
     return listArguments.contains(QString("--assist"));
 }
 
-int HelperHeadless::run(const QStringList &listArguments)
+static int _run(const QStringList &listArguments)
 {
     QString sFileName = _value(listArguments, QString("--assist"));
     QString sRoot = _value(listArguments, QString("--out"));
@@ -242,4 +243,14 @@ int HelperHeadless::run(const QStringList &listArguments)
     bool bPacked = bPlanOnly ? assistant.isOriginalPacked() : (assistant.hasWork() && assistant.isStillPacked());
 
     return bPacked ? 2 : 0;
+}
+
+int HelperHeadless::run(const QStringList &listArguments)
+{
+    try {
+        return _run(listArguments);
+    } catch (const std::bad_alloc &) {
+        _print(QString("Error: not enough memory for this file\n"));
+        return 1;
+    }
 }

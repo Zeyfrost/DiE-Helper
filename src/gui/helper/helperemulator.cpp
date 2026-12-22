@@ -277,6 +277,7 @@ class MACHINE {
 public:
     MACHINE(const QList<HelperEmulator::AREA> &listAreas, bool b64, bool bLinux) : m_listAreas(listAreas), m_b64(b64), m_bLinux(bLinux), m_nWord(b64 ? 8 : 4)
     {
+        m_timer.start();
         m_nStack = b64 ? 0x7FF000000000ULL : 0xBF000000ULL;
         m_nHeap = b64 ? 0x7E0000000000ULL : 0xB0000000ULL;
         m_nReturn = b64 ? 0x7D0000000000ULL : 0xAF000000ULL;
@@ -1556,7 +1557,8 @@ private:
             nCount = count.nValue;
         }
 
-        if (nCount > 0x40000) {
+        // one instruction, but up to 0x40000 rounds: the time is looked at here as well
+        if ((nCount > 0x40000) || ((nCount > 0x40) && (m_timer.elapsed() >= N_TIME_MAX))) {
             return false;
         }
 
@@ -1817,6 +1819,7 @@ private:
     quint8 m_lastRead[16] = {};
     qint32 m_nLastRead = 0;
     qint64 m_nTotalSteps = 0;
+    QElapsedTimer m_timer;  // since the machine was made
     QMap<quint64, PAGE *> m_mapPages;
     quint64 m_nLastPage = ~0ULL;
     PAGE *m_pLastPage = nullptr;

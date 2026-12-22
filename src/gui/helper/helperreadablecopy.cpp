@@ -130,7 +130,7 @@ HelperReadableCopy::RESULT HelperReadableCopy::write(const QString &sInput, cons
 
     QFile fileOut(sOutput);
 
-    if (!fileOut.open(QIODevice::WriteOnly) || (fileOut.write(baFile) != baFile.size())) {
+    if (!fileOut.open(QIODevice::WriteOnly) || (fileOut.write(baFile) != baFile.size()) || !fileOut.flush()) {
         result.sError = QString("Cannot write %1").arg(sOutput);
         return result;
     }

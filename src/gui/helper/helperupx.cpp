@@ -410,6 +410,7 @@ bool HelperUpx::_rebuildResources(XPE *pPE, const QByteArray &baStream, const HE
     };
 
     QList<QPair<quint32, quint32>> listTypes;
+    qint32 nDirectories = 0;
     readEntries(0, &listTypes);
 
     for (qint32 t = 0; bValid && (t < listTypes.count()); t++) {
@@ -419,6 +420,11 @@ bool HelperUpx::_rebuildResources(XPE *pPE, const QByteArray &baStream, const HE
         for (qint32 n = 0; bValid && (n < listItems.count()); n++) {
             QList<QPair<quint32, quint32>> listLangs;
             readEntries(listItems.at(n).second & 0x7FFFFFFF, &listLangs);
+
+            // a crafted directory can point at itself: real programs stay far below these numbers
+            if ((++nDirectories > 65536) || (listLeaves.count() > 65536) || (listNames.count() > 65536)) {
+                bValid = false;
+            }
 
             for (qint32 l = 0; bValid && (l < listLangs.count()); l++) {
                 QByteArray baEntry;
@@ -1041,6 +1047,10 @@ bool HelperUpx::_rebuildImports(const QString &sRebuiltFile, const QString &sPac
 bool HelperUpx::_rebuildImportsInPlace(XPE *pPE, const QByteArray &baStream, qint64 nStreamRVA, const HEADERS &headers, const QList<IMPORT_DLL> &listDlls,
                                        QStringList *pListLog)
 {
+    if ((qint64)headers.nWords + 8 > baStream.size()) {
+        return false;
+    }
+
     const unsigned char *pStream = (const unsigned char *)baStream.constData();
     quint32 nDirRVA = _readLE32(pStream + headers.nDataDirectory + 1 * 8);
     quint32 nDirSize = _readLE32(pStream + headers.nDataDirectory + 1 * 8 + 4);

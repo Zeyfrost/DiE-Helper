@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "helperdecompressor.h"
+#include "helperfiles.h"
 #include "helperoepfinder.h"
 #include "helperpeimage.h"
 #include "helperrebuild.h"
@@ -99,6 +100,11 @@ HelperUnpacker::RESULT HelperUnpacker::_unpackAs(XBinary::FT fileType, const QSt
         return result;
     }
 
+    if (HelperFiles::isSameFile(sInput, sOutput)) {
+        result.sError = QString("The original file is never overwritten");
+        return result;
+    }
+
     QFile fileOut(sOutput);
 
     if (!fileOut.open(QIODevice::ReadWrite | QIODevice::Truncate)) {
@@ -110,6 +116,7 @@ HelperUnpacker::RESULT HelperUnpacker::_unpackAs(XBinary::FT fileType, const QSt
 
     if (!pUnpacker) {
         result.sError = QString("No static unpacker available for %1 in this build").arg(_packerName(fileType));
+        fileOut.remove();
         return result;
     }
 
@@ -285,7 +292,7 @@ HelperUnpacker::RESULT HelperUnpacker::rebuildFromBlob(const QString &sInput, co
     if (blob.baData.startsWith("MZ") && blob.sDetails.contains("PE image")) {
         QFile file(sOutput);
 
-        if (file.open(QIODevice::WriteOnly) && (file.write(blob.baData) == blob.baData.size())) {
+        if (file.open(QIODevice::WriteOnly) && (file.write(blob.baData) == blob.baData.size()) && file.flush()) {
             result.bSuccess = true;
             result.sSummary = QString("The compressed data is a complete EXE/DLL (%1, %2 bytes); saved it as the result").arg(sAlgo).arg(blob.baData.size());
         } else {
@@ -344,7 +351,7 @@ HelperUnpacker::RESULT HelperUnpacker::rebuildFromBlob(const QString &sInput, co
 
     HelperRebuild::OPTIONS options = {};
     options.nOEP = (nOepRVA >= 0) ? (XADDR)(nImageBase + nOepRVA) : 0;  // for UPX the stored entry point wins later
-    options.nTargetRVA = -1;
+    options.nTargetRVA = bEmptySection ? nTargetRVA : -1;  // the section found above, also when an empty 0/0 one comes first
     options.bRebuildImports = bRebuildImports && !bUpx;  // UPX's own packed import list is restored instead
     options.bFixChecksum = true;
     options.bRestoreCharacteristics = true;
@@ -428,6 +435,7 @@ HelperUnpacker::RESULT HelperUnpacker::repairUpx(const QString &sInput, const QS
 
         if (!file.open(QIODevice::ReadWrite)) {
             result.sError = QString("Cannot open the copy");
+            QFile::remove(sRepaired);
             return result;
         }
 
@@ -435,6 +443,7 @@ HelperUnpacker::RESULT HelperUnpacker::repairUpx(const QString &sInput, const QS
 
         if (!pe.isValid()) {
             result.sError = QString("Not a valid PE file");
+            file.remove();
             return result;
         }
 
@@ -511,7 +520,13 @@ HelperUnpacker::RESULT HelperUnpacker::repairUpx(const QString &sInput, const QS
     } else {
         // keep the repaired (still packed) copy as the result so `upx -d` can be tried on it
         QFile::remove(sOutput);
-        QFile::rename(sRepaired, sOutput);
+
+        if (!QFile::rename(sRepaired, sOutput)) {
+            result.sError = QString("Cannot write %1").arg(sOutput);
+            QFile::remove(sRepaired);
+            return result;
+        }
+
         result.bSuccess = true;
         result.listLog.append(QString("Unpacking still failed (%1). Saved the REPAIRED, still packed copy: try `upx -d` on it.").arg(resultUnpack.sError));
     }

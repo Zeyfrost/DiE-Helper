@@ -45,6 +45,7 @@ static const qint32 N_MIN_COMPUTED_LENGTH = 5;  // the output of a decryption ro
 static const qint32 N_SCORE_COMPUTED = 20;      // ... that is one text from start to end
 static const qint32 N_SCORE_COMPUTED_PART = 45; // ... a text inside a longer output
 static const qint64 N_COMPUTED_FILE_MAX = 64 * 1024 * 1024;
+static const qint64 N_LOADED_MAX = 2 * N_COMPUTED_FILE_MAX;  // all parts together: in a crafted file each can cover the whole file
 static const qint32 N_PIECE_LENGTH = 8;
 static const qint32 N_MAX_PIECES = 16;
 static const QString OWN_ROUTINE = "own routine";
@@ -1453,6 +1454,8 @@ static bool _readElf(QFile *pFile, QList<AREA> *pListAreas, QList<HelperEmulator
     pMemoryMap->nModuleAddress = elf.nBase;
     pMemoryMap->nBinarySize = pFile->size();
 
+    qint64 nLoaded = 0;
+
     for (const HelperElf::SEGMENT &segment : elf.listSegments) {
         if (segment.nFileSize > 0) {
             XBinary::_MEMORY_RECORD record = {};
@@ -1462,7 +1465,9 @@ static bool _readElf(QFile *pFile, QList<AREA> *pListAreas, QList<HelperEmulator
             record.nIndex = pMemoryMap->listRecords.count();
             pMemoryMap->listRecords.append(record);
 
-            if (bEmulate) {
+            nLoaded += segment.nFileSize;
+
+            if (bEmulate && (nLoaded <= N_LOADED_MAX)) {
                 pFile->seek(segment.nOffset);
                 pListLoaded->append({segment.nAddress, segment.nOffset, pFile->read(segment.nFileSize), segment.nMemorySize, segment.bExecute});
             }
@@ -1627,6 +1632,8 @@ HelperStrings::RESULT HelperStrings::recover(const QString &sFileName, XBinary::
             }
         }
 
+        qint64 nLoaded = 0;
+
         for (const XPE_DEF::IMAGE_SECTION_HEADER &header : listHeaders) {
             const qint64 nOffset = header.PointerToRawData;
 
@@ -1643,7 +1650,9 @@ HelperStrings::RESULT HelperStrings::recover(const QString &sFileName, XBinary::
             area.bCode = (header.Characteristics & XPE_DEF::S_IMAGE_SCN_MEM_EXECUTE) || (header.Characteristics & N_SCN_CNT_CODE);
             listAreas.append(area);
 
-            if (!bIsNET && bHasCode && (nFileSize <= N_COMPUTED_FILE_MAX)) {
+            nLoaded += area.nCodeSize;
+
+            if (!bIsNET && bHasCode && (nFileSize <= N_COMPUTED_FILE_MAX) && (nLoaded <= N_LOADED_MAX)) {
                 listLoaded.append({area.nAddress, area.nOffset, pe.read_array(area.nOffset, area.nCodeSize), (qint64)header.Misc.VirtualSize, area.bCode});
             }
         }

@@ -340,12 +340,12 @@ HelperPayload::RESULT HelperPayload::find(const QString &sFileName, XBinary::PDS
 
         // --- plain and XOR-ed programs: 'M' and 'Z' differ by 0x17 whatever the key, and the first byte gives the key
         for (qint64 n = range.nStart; n + N_MIN_PE <= range.nEnd; n++) {
-            if ((quint8)(p[n] ^ p[n + 1]) != ('M' ^ 'Z')) {
-                continue;
+            if (((n & 0xFFFF) == 0) && !XBinary::isPdStructNotCanceled(pPdStruct)) {
+                break;
             }
 
-            if ((n & 0xFFFF) == 0 && !XBinary::isPdStructNotCanceled(pPdStruct)) {
-                break;
+            if ((quint8)(p[n] ^ p[n + 1]) != ('M' ^ 'Z')) {
+                continue;
             }
 
             const qint64 nUsedEnd = usedEnd(n);

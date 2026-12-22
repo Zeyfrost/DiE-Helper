@@ -24,6 +24,7 @@ static const qint32 N_MAX_USER_STRING_LENGTH = 1000;
 static const double D_ENTROPY_IL_HIGH = 6.8;      // normal IL is about 4.5..6.0
 static const qint64 N_ENTROPY_IL_HIGH_SIZE = 256;
 static const qint64 N_MAX_RESOURCE_SAMPLE = 4 * 1024 * 1024;
+static const qint64 N_MAX_INFLATE_INPUT = 64 * 1024 * 1024;  // a compressed resource is only recognised as a whole
 static const qint64 N_MIN_ENCRYPTED_RESOURCE = 256;  // fewer bytes cannot be told from text or tables
 
 static QString _hex(quint64 nValue)
@@ -267,6 +268,7 @@ static QList<HelperNetInfo::RESOURCE> _embeddedResources(XPE *pPE, const XCLIAss
     const quint32 nResources = _rowCount(cliInfo, nTable);
     const qint32 nStringIndexSize = cliInfo.metaData.nStringIndexSize;
     const qint64 nFileSize = pPE->getSize();
+    qint64 nTotal = 0;  // in a crafted file many resources can share the same bytes
 
     if (!cliInfo.header.Resources.VirtualAddress) {
         return listResult;
@@ -288,7 +290,8 @@ static QList<HelperNetInfo::RESOURCE> _embeddedResources(XPE *pPE, const XCLIAss
         resource.nOffset = nLengthOffset + 4;
         resource.nSize = pPE->read_uint32(nLengthOffset);
 
-        if (resource.nOffset + resource.nSize <= nFileSize) {
+        if ((resource.nOffset + resource.nSize <= nFileSize) && (nTotal + resource.nSize <= 2 * nFileSize)) {
+            nTotal += resource.nSize;
             listResult.append(resource);
         }
     }
@@ -323,12 +326,15 @@ static bool _isEncryptedResource(XPE *pPE, const HelperNetInfo::RESOURCE &resour
     // a resource that inflates is compressed, not encrypted: the F# compiler stores FSharpSignatureCompressedData /
     // FSharpOptimizationCompressedData and DeflateStream resources as a headerless raw-deflate stream, which looks
     // random but is not the magic the format test knows. Encrypted bytes never reach a clean end of stream.
+    // (or they never give this much output)
+    const qint64 nMaxOutput = N_MAX_RESOURCE_SAMPLE * 4;
+    const QByteArray baWhole = (resource.nSize > baData.size()) ? pPE->read_array(resource.nOffset, qMin(resource.nSize, N_MAX_INFLATE_INPUT)) : baData;
     QByteArray baOutput;
     qint64 nConsumed = 0;
 
     for (HelperDecompressor::ALGO algo : {HelperDecompressor::ALGO_DEFLATE, HelperDecompressor::ALGO_ZLIB}) {
-        if (HelperDecompressor::decompress(algo, baData, &baOutput, N_MAX_RESOURCE_SAMPLE * 4, &nConsumed) && (baOutput.size() > baData.size()) &&
-            (nConsumed >= baData.size() - 4)) {
+        if (HelperDecompressor::decompress(algo, baWhole, &baOutput, nMaxOutput, &nConsumed) &&
+            ((baOutput.size() >= nMaxOutput) || ((baOutput.size() > baWhole.size()) && (nConsumed >= baWhole.size() - 4)))) {
             return false;
         }
     }
@@ -543,6 +549,8 @@ HelperNetInfo::RESULT HelperNetInfo::analyze(const QString &sFileName, XBinary::
             result.listNames.append(name);
         };
 
+        qint64 nOwned = 0;  // each method belongs to one type, except in a crafted file
+
         for (quint32 i = 0; (i < nTypes) && XBinary::isPdStructNotCanceled(pPdStruct); i++) {
             XCLIASSEMBLY_DEF::S_METADATA_TYPEDEF typeDef = pCliAssembly->getMetadataTypeDef(&cliInfo, (qint32)i);
             QString sName = _readNetString(baStrings, typeDef.nTypeName);
@@ -564,7 +572,7 @@ HelperNetInfo::RESULT HelperNetInfo::analyze(const QString &sFileName, XBinary::
 
             QString sTypeLabel = sNamespace.isEmpty() ? _escapeName(sName) : (_escapeName(sNamespace) + "." + _escapeName(sName));
 
-            for (quint32 j = nFirst; j < nLast; j++) {
+            for (quint32 j = nFirst; (j < nLast) && (nOwned <= 2 * (qint64)nMethods); j++, nOwned++) {
                 listTypeOfMethod[(qint32)j] = sTypeLabel;
             }
         }
@@ -709,6 +717,7 @@ HelperNetInfo::RESULT HelperNetInfo::analyze(const QString &sFileName, XBinary::
         qint32 nWithBody = 0;
         qint32 nInvalidHeaders = 0;
         qint32 nHighEntropy = 0;
+        qint64 nTotal = 0;
         QList<METHOD> listMethods;
 
         for (quint32 i = 0; (i < nMethods) && XBinary::isPdStructNotCanceled(pPdStruct); i++) {
@@ -751,9 +760,11 @@ HelperNetInfo::RESULT HelperNetInfo::analyze(const QString &sFileName, XBinary::
                 continue;
             }
 
-            if (nCodeSize < N_MIN_METHOD_SIZE) {
+            if ((nCodeSize < N_MIN_METHOD_SIZE) || (nTotal + nCodeSize > 2 * nFileSize)) {
                 continue;
             }
+
+            nTotal += nCodeSize;
 
             METHOD method = {};
             QString sMethodName = _escapeName(_readNetString(baStrings, methodDef.nName));
@@ -811,7 +822,7 @@ HelperNetInfo::RESULT HelperNetInfo::analyze(const QString &sFileName, XBinary::
             }
 
             if (_isEncryptedResource(&pe, resource)) {
-                listEncrypted.append(QString("%1 (offset %2, %3 bytes)").arg(resource.sName, _hex(resource.nOffset)).arg(resource.nSize));
+                listEncrypted.append(QString("%1 (offset %2, %3 bytes)").arg(resource.sName, _hex(resource.nOffset), QString::number(resource.nSize)));
             }
         }
 

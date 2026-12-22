@@ -108,7 +108,7 @@ bool HelperPeImage::saveFile(const QString &sFileName, QString *psError) const
     QFile::remove(sFileName);
     QFile file(sFileName);
 
-    if (!file.open(QIODevice::WriteOnly) || (file.write(m_baData) != m_baData.size())) {
+    if (!file.open(QIODevice::WriteOnly) || (file.write(m_baData) != m_baData.size()) || !file.flush()) {
         *psError = QString("Cannot write %1").arg(sFileName);
         return false;
     }
@@ -207,7 +207,7 @@ qint32 HelperPeImage::sectionOfRva(quint32 nRVA) const
         const SECTION &section = m_listSections.at(i);
         quint32 nSpan = qMax(section.nVirtualSize, section.nRawSize);
 
-        if ((nRVA >= section.nRVA) && (nRVA < section.nRVA + nSpan)) {
+        if ((nRVA >= section.nRVA) && (nRVA - section.nRVA < nSpan)) {
             return i;
         }
     }
@@ -289,7 +289,7 @@ quint32 HelperPeImage::appendSection(const QByteArray &baName, const QByteArray 
     quint32 nFileAlign = u32(m_nOptional + 36);
     quint32 nHeadersSize = u32(m_nOptional + 60);
 
-    if ((nSections == 0) || (nSectionAlign == 0) || (nFileAlign == 0) || (m_listSections.count() != nSections)) {
+    if ((nSections == 0) || (nSectionAlign == 0) || (nFileAlign == 0) || (nFileAlign > 0x10000) || (m_listSections.count() != nSections)) {
         *psError = QString("Unusual section table; no section can be added");
         return 0;
     }
@@ -366,6 +366,13 @@ quint32 HelperPeImage::appendSection(const QByteArray &baName, const QByteArray 
         }
 
         quint64 nOffset = alignUp(qMax(section.nVirtualSize, section.nRawSize), 16);
+
+        if (nOffset + baPayload.size() > 0x40000000) {
+            *psError = QString("No room for a section header, and the last section is too large to grow");
+            m_baData.append(baOverlay);
+            return 0;
+        }
+
         nPayloadRVA = section.nRVA + nOffset;
         m_baData.append(QByteArray((qsizetype)(section.nRawOffset + nOffset - m_baData.size()), '\0'));
         m_baData.append(baPayload);
@@ -412,7 +419,7 @@ qint32 HelperPeImage::neutralizeRelocations(quint32 nRVA, quint32 nSize)
     }
 
     qint64 nPos = nDir;
-    qint64 nEndDir = nDir + nDirSize;
+    qint64 nEndDir = qMin<qint64>(nDir + nDirSize, m_baData.size());
 
     while (nPos + 8 <= nEndDir) {
         quint32 nPage = u32(nPos);
@@ -422,7 +429,7 @@ qint32 HelperPeImage::neutralizeRelocations(quint32 nRVA, quint32 nSize)
             break;
         }
 
-        for (qint64 nEntry = nPos + 8; nEntry + 2 <= nPos + nBlock; nEntry += 2) {
+        for (qint64 nEntry = nPos + 8; nEntry + 2 <= qMin<qint64>(nPos + nBlock, nEndDir); nEntry += 2) {
             quint16 nValue = u16(nEntry);
             quint32 nType = nValue >> 12;
             quint32 nTarget = nPage + (nValue & 0xFFF);

@@ -1508,7 +1508,12 @@ private:
                         }
                     }
 
-                    result.bReturned = result.bReturned || path.mapTracked.contains(0);  // a tail call: the answer goes on
+                    // a tail call: the answer goes on, with the meaning it has here
+                    if (!result.bReturned && path.mapTracked.contains(0)) {
+                        result.bReturned = true;
+                        result.nReturnedMeaning = (path.mapTracked.value(0) == POLARITY_NOT_MINUS_ONE) ? (qint32)POLARITY_UNKNOWN : path.mapTracked.value(0);
+                    }
+
                     break;
                 }
 

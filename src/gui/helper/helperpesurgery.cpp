@@ -5,6 +5,7 @@
 #include <QSet>
 #include <cstring>
 
+#include "helperfiles.h"
 #include "xpe.h"
 
 static QString _sectionName(const XPE_DEF::IMAGE_SECTION_HEADER &header)
@@ -21,6 +22,11 @@ static QString _flags(quint32 nCharacteristics)
 
 bool HelperPeSurgery::_openCopy(const QString &sInput, const QString &sOutput, QFile *pFile, RESULT *pResult)
 {
+    if (HelperFiles::isSameFile(sInput, sOutput)) {
+        pResult->sError = QString("The original file is never overwritten");
+        return false;
+    }
+
     if (QFile::exists(sOutput) && !QFile::remove(sOutput)) {
         pResult->sError = QString("Cannot overwrite %1").arg(sOutput);
         return false;
@@ -35,6 +41,7 @@ bool HelperPeSurgery::_openCopy(const QString &sInput, const QString &sOutput, Q
 
     if (!pFile->open(QIODevice::ReadWrite)) {
         pResult->sError = QString("Cannot open %1 for writing").arg(sOutput);
+        QFile::remove(sOutput);
         return false;
     }
 
@@ -123,6 +130,11 @@ HelperPeSurgery::RESULT HelperPeSurgery::saveRange(const QString &sInput, const 
     nOffset = qBound<qint64>(0, nOffset, fileIn.size());
     nSize = qBound<qint64>(0, nSize, fileIn.size() - nOffset);
 
+    if (HelperFiles::isSameFile(sInput, sOutput)) {
+        result.sError = QString("The original file is never overwritten");
+        return result;
+    }
+
     QFile fileOut(sOutput);
 
     if (!fileOut.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -140,11 +152,21 @@ HelperPeSurgery::RESULT HelperPeSurgery::saveRange(const QString &sInput, const 
             break;
         }
 
-        fileOut.write(baChunk);
+        if (fileOut.write(baChunk) != baChunk.size()) {
+            break;
+        }
+
         nLeft -= baChunk.size();
     }
 
-    result.bSuccess = (nLeft == 0);
+    result.bSuccess = (nLeft == 0) && fileOut.flush();
+
+    if (!result.bSuccess) {
+        result.sError = QString("Cannot write %1").arg(sOutput);
+        fileOut.remove();
+        return result;
+    }
+
     result.listLog.append(QString("Saved 0x%1 bytes from offset 0x%2 to %3").arg(nSize, 0, 16).arg(nOffset, 0, 16).arg(sOutput));
 
     return result;

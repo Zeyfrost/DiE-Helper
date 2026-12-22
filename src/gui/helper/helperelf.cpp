@@ -354,8 +354,10 @@ HelperElf::RESULT HelperElf::parse(const QByteArray &baFile)
     }
 
     // ---- the stubs that call an import through its slot: "jmp [slot]", with endbr64 / bnd in front in newer programs
+    qint64 nBudget = 256 * 1024 * 1024;  // bytes: many segments can cover the same part of a crafted file
+
     for (const SEGMENT &segment : result.listSegments) {
-        for (qint64 n = segment.nOffset; segment.bExecute && !result.mapSlots.isEmpty() && (n + 6 <= segment.nOffset + segment.nFileSize); n++) {
+        for (qint64 n = segment.nOffset; segment.bExecute && (nBudget-- > 0) && !result.mapSlots.isEmpty() && (n + 6 <= segment.nOffset + segment.nFileSize); n++) {
             if ((reader.p[n] != 0xFF) || ((reader.p[n + 1] != 0x25) && (b64 || (reader.p[n + 1] != 0xA3)))) {
                 continue;
             }

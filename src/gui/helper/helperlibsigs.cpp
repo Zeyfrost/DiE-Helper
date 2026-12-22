@@ -567,7 +567,7 @@ QStringList HelperLibSigs::detectToolchains(XPE *pPE, XBinary::_MEMORY_MAP *pMem
     // Microsoft's linker leaves its "Rich" header between the DOS stub and the PE header
     quint32 nLfanew = pPE->read_uint32(0x3C);
 
-    if ((nLfanew > 0x40) && (nLfanew < 0x1000) && pPE->read_array(0x80, nLfanew - 0x80).contains("Rich")) {
+    if ((nLfanew > 0x80) && (nLfanew < 0x1000) && pPE->read_array(0x80, nLfanew - 0x80).contains("Rich")) {
         if (pbCertain) {
             *pbCertain = true;
         }
@@ -916,6 +916,7 @@ HelperLibSigs::RESULT HelperLibSigs::identify(const QString &sFileName, XBinary:
     };
 
     QList<SECTION> listSections;
+    qint64 nSectionsSize = 0;
 
     for (const XPE_DEF::IMAGE_SECTION_HEADER &header : pe.getSectionHeaders()) {
         SECTION section = {};
@@ -925,7 +926,9 @@ HelperLibSigs::RESULT HelperLibSigs::identify(const QString &sFileName, XBinary:
                                         qMax<qint64>(0, nFileSize - header.PointerToRawData));
         section.bExecutable = (header.Characteristics & 0x20000000) || (header.Characteristics & 0x20);
 
-        if ((section.nRaw > 0) && (section.nRawSize > 0)) {
+        // in a crafted file every section can cover the whole file: twice its size is enough
+        if ((section.nRaw > 0) && (section.nRawSize > 0) && (nSectionsSize + section.nRawSize <= 2 * nFileSize)) {
+            nSectionsSize += section.nRawSize;
             listSections.append(section);
         }
     }

@@ -81,6 +81,8 @@ HelperHiddenImports::RESULT HelperHiddenImports::write(const QString &sInput, co
     QSet<QString> stImported;
     qint64 nDescOffset = image.dirRVA(1) ? image.rvaToOffset(image.dirRVA(1)) : -1;
 
+    qint32 nThunksRead = 0;  // of all descriptors together: in a crafted file they can share one long table
+
     for (qint32 i = 0; (nDescOffset >= 0) && (i < 4096); i++) {
         QByteArray baDescriptor = image.read(nDescOffset + i * 20, 20);
 
@@ -92,7 +94,7 @@ HelperHiddenImports::RESULT HelperHiddenImports::write(const QString &sInput, co
         quint32 nThunks = image.u32(nDescOffset + i * 20) ? image.u32(nDescOffset + i * 20) : image.u32(nDescOffset + i * 20 + 16);
         qint64 nThunkOffset = nThunks ? image.rvaToOffset(nThunks) : -1;
 
-        for (qint32 j = 0; (nThunkOffset >= 0) && (j < 65536); j++) {
+        for (qint32 j = 0; (nThunkOffset >= 0) && (j < 65536) && (nThunksRead < 1000000); j++, nThunksRead++) {
             quint64 nValue = bIs64 ? ((quint64)image.u32(nThunkOffset + j * 8) | ((quint64)image.u32(nThunkOffset + j * 8 + 4) << 32)) : image.u32(nThunkOffset + j * 4);
 
             if (nValue == 0) {

@@ -19,6 +19,7 @@ public:
     static QString inertName(const QString &sPath);
     static QString uniquePath(const QString &sPath, QSet<QString> *pSetUsed);
     static bool writeFile(const QString &sPath, const QByteArray &baData);
+    static bool isSameFile(const QString &sFirst, const QString &sSecond);
     static QString sizeText(qint64 nSize);
 };
 

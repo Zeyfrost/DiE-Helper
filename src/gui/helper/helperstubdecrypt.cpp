@@ -150,7 +150,7 @@ HelperStubDecrypt::RESULT HelperStubDecrypt::decrypt(const QString &sInput, cons
     qint64 nRawEnd = (qint64)section.nRawOffset + section.nRawSize;
     qint64 nSize = (nCount > 0) ? (qint64)nCount : (nRawEnd - nOffset);
 
-    if ((nOffset < 0) || (nSize <= 0) || (nOffset + nSize > nRawEnd)) {
+    if ((nOffset < 0) || (nSize <= 0) || (nSize > nRawEnd - nOffset)) {
         result.sError = tr("The loop's range does not fit its section.");
         return result;
     }

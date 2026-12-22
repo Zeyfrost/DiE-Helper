@@ -242,6 +242,8 @@ bool HelperNetMeta::load(const QByteArray &baRaw, QString *psError)
     quint16 nStreams = qFromLittleEndian<quint16>(pRaw + nOffset + 2);
     nOffset += 4;
 
+    qint64 nStreamsTotal = 0;
+
     for (quint16 i = 0; i < nStreams; i++) {
         if (nOffset + 8 >= nRawSize) {
             *psError = QString("stream headers outside the metadata");
@@ -262,6 +264,13 @@ bool HelperNetMeta::load(const QByteArray &baRaw, QString *psError)
 
         if ((qint64)nStreamOffset + nStreamSize > nRawSize) {
             *psError = QString("stream %1 outside the metadata").arg(sName);
+            return false;
+        }
+
+        nStreamsTotal += nStreamSize;
+
+        if ((m_listStreams.count() >= 1024) || (nStreamsTotal > 4 * (qint64)nRawSize)) {
+            *psError = QString("too many or overlapping streams");
             return false;
         }
 
@@ -419,7 +428,7 @@ QString HelperNetMeta::string(quint32 nIndex) const
 {
     const QByteArray &baStrings = (m_nStrings >= 0) ? m_listStreams.at(m_nStrings).second : m_baEmpty;
 
-    if ((qint32)nIndex >= baStrings.size()) {
+    if ((qint64)nIndex >= baStrings.size()) {
         return QString();
     }
 

@@ -673,7 +673,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     }
 
     if (!result.listNamedObfuscators.isEmpty()) {
-        listHeadline.append(tr("OBFUSCATED: %1").arg(result.listNamedObfuscators.join(", ")));
+        listHeadline.append(tr("OBFUSCATED: %1").arg(result.listNamedObfuscators.join(", ")).toHtmlEscaped());
         addFound(tr("Obfuscated: %1").arg(result.listNamedObfuscators.join(", ")), tr(" + obfuscated (%1)").arg(result.listNamedObfuscators.join(", ")));
         sTabTitle = bNotPacked ? tr("Obfuscated: %1").arg(result.listNamedObfuscators.first()) : sTabTitle + tr(" + obfuscated");
         result.level = LEVEL_PACKED;
@@ -741,7 +741,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
 
         sTabTitle = sTabTitle.isEmpty() ? tr("Protection: none") : sTabTitle;
     } else {
-        listHeadline.prepend(sHeadline);
+        listHeadline.prepend(sHeadline.toHtmlEscaped());  // a version can be text out of the file
         sShort += listFound.join(QString());
     }
 

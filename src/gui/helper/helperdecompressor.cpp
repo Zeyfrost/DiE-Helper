@@ -1019,7 +1019,7 @@ bool _looksLikeMZ(const QByteArray &baData, bool *pbIsPE)
 
     quint32 nLfanew = qFromLittleEndian<quint32>(baData.constData() + 0x3C);
 
-    if ((nLfanew + 4 <= (quint32)baData.size()) && (memcmp(baData.constData() + nLfanew, "PE\0\0", 4) == 0)) {
+    if (((qint64)nLfanew + 4 <= baData.size()) && (memcmp(baData.constData() + nLfanew, "PE\0\0", 4) == 0)) {
         *pbIsPE = true;
     }
 

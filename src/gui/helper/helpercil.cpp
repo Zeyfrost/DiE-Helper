@@ -34,6 +34,15 @@ struct UNSUPPORTED {
     throw UNSUPPORTED{sWhat};
 }
 
+static const qint64 N_TEXT_MAX = 1 << 24;  // characters: a loop that doubles a text would fill the memory
+
+void _checkText(qint64 nSize)
+{
+    if (nSize > N_TEXT_MAX) {
+        _unsupported("string size");
+    }
+}
+
 enum VTYPE : quint8 {
     V_NOTHING = 0,  // a void call's "result"
     V_NULL,
@@ -663,8 +672,12 @@ quint32 _compressed(const QByteArray &baSig, qint32 *pnPos)
 }
 
 // the type at a position of a signature, as much of it as the interpreter dispatches on
-QString _parseType(const QByteArray &baSig, qint32 *pnPos)
+QString _parseType(const QByteArray &baSig, qint32 *pnPos, qint32 nDepth = 0)
 {
+    if (nDepth > 32) {
+        _unsupported("signature");
+    }
+
     static const QHash<quint8, QString> mapTypes = {{0x01, "void"}, {0x02, "bool"}, {0x03, "char"}, {0x04, "i1"},     {0x05, "u1"},
                                                     {0x06, "i2"},   {0x07, "u2"},   {0x08, "i4"},   {0x09, "u4"},     {0x0A, "i8"},
                                                     {0x0B, "u8"},   {0x0C, "r4"},   {0x0D, "r8"},   {0x0E, "string"}, {0x18, "i"},
@@ -683,7 +696,7 @@ QString _parseType(const QByteArray &baSig, qint32 *pnPos)
         }
 
         if (nType == 0x1D) {  // szarray
-            return _parseType(baSig, pnPos) + "[]";
+            return _parseType(baSig, pnPos, nDepth + 1) + "[]";
         }
 
         if ((nType == 0x11) || (nType == 0x12)) {  // valuetype / class
@@ -692,15 +705,15 @@ QString _parseType(const QByteArray &baSig, qint32 *pnPos)
         }
 
         if ((nType == 0x0F) || (nType == 0x10)) {  // pointer, byref
-            return _parseType(baSig, pnPos) + "&";
+            return _parseType(baSig, pnPos, nDepth + 1) + "&";
         }
 
         if (nType == 0x15) {  // generic instance
-            _parseType(baSig, pnPos);
+            _parseType(baSig, pnPos, nDepth + 1);
             quint32 nCount = _compressed(baSig, pnPos);
 
             for (quint32 i = 0; i < nCount; i++) {
-                _parseType(baSig, pnPos);
+                _parseType(baSig, pnPos, nDepth + 1);
             }
 
             return "generic";
@@ -917,6 +930,7 @@ public:
     }
 
     qint64 m_nSteps = 0;
+    qint64 m_nInstructions = 0;  // of all bodies read
     qint64 m_nMaxSteps = 3000000;
     QSet<quint32> m_stStaticWrites;  // the static fields a site's evaluation assigned
 
@@ -976,8 +990,14 @@ public:
         QSharedPointer<METHOD> pMethod = QSharedPointer<METHOD>::create();
         m_mapMethods.insert(nRva, pMethod);
 
+        // in a crafted file many methods can share one large body: more instructions than twice the bytes are not read
+        if (m_nInstructions > 2 * (qint64)m_pAssembly->data().size()) {
+            return pMethod;
+        }
+
         quint32 nClausesRva = 0;
         HelperIl::read(*m_pAssembly, nRva, pMethod.data(), &nClausesRva);
+        m_nInstructions += pMethod->listIns.count();
 
         if (nClausesRva && pMethod->bValid) {
             pMethod->listClauses = _clauses(nClausesRva);
@@ -1989,6 +2009,13 @@ VALUE VM::run(const METHOD &method, const QSharedPointer<QHash<qint64, VALUE>> &
                 _unsupported("array size");
             }
 
+            // memory counts as work, so that a loop of large arrays ends as well
+            m_nSteps += (_isIntElem(sElem) || (sElem == "r4") || (sElem == "r8")) ? (nCount / 2) : (nCount * 4);
+
+            if (m_nSteps > m_nMaxSteps) {
+                _unsupported("array size");
+            }
+
             QSharedPointer<ARR> pArr = _newArr(sElem, (qint32)nCount);
 
             if (sElem.startsWith("vt:")) {
@@ -2435,6 +2462,7 @@ VALUE VM::_bcl(qint32 nId, const VALUE &self, const QStringList &listParams, QVe
 
             for (qint32 i = 0; i < pArr->size(); i++) {
                 sResult += _strOf(pArr->get(i));
+                _checkText(sResult.size());
             }
 
             return _STR(sResult);
@@ -2446,6 +2474,7 @@ VALUE VM::_bcl(qint32 nId, const VALUE &self, const QStringList &listParams, QVe
 
             for (const VALUE &value : args) {
                 sResult += _strOf(_deref(value));
+                _checkText(sResult.size());
             }
 
             return _STR(sResult);
@@ -2459,6 +2488,8 @@ VALUE VM::_bcl(qint32 nId, const VALUE &self, const QStringList &listParams, QVe
             if (_str(args.at(0)).isEmpty()) {
                 _unsupported("Replace of an empty string");
             }
+
+            _checkText(_str(self).size() + (qint64)_str(self).count(_str(args.at(0))) * _strOf(args.at(1)).size());
 
             return _STR(QString(_str(self)).replace(_str(args.at(0)), _strOf(args.at(1))));
         case B_STR_TOUPPER: return _STR(_str(self).toUpper());
@@ -2521,6 +2552,7 @@ VALUE VM::_bcl(qint32 nId, const VALUE &self, const QStringList &listParams, QVe
             }
 
             pSb->sText.insert((qsizetype)nIndex, (listParams.value(1) == "char") ? QString(chr(_int(args.at(1)))) : _strOf(_deref(args.at(1))));
+            _checkText(pSb->sText.size());
             return self;
         }
         case B_ENC_GETSTRING1: return _STR(_decode(encoding(), _bytes(_arr(args.at(0)))));
@@ -3581,7 +3613,7 @@ HelperCil::RESULT HelperCil::decryptStrings(const QString &sFileName, const QStr
     QFile::remove(sOutput);
     QFile file(sOutput);
 
-    if (!file.open(QIODevice::WriteOnly) || (file.write(baOutput) != baOutput.size())) {
+    if (!file.open(QIODevice::WriteOnly) || (file.write(baOutput) != baOutput.size()) || !file.flush()) {
         result.sError = tr("Cannot write %1").arg(QDir::toNativeSeparators(sOutput));
         return result;
     }

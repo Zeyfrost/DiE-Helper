@@ -20,6 +20,7 @@
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QtConcurrent>
+#include <new>
 
 #include "dialoghexview.h"
 #include "dialogmultidisasm.h"
@@ -315,7 +316,14 @@ void HelperPackingView::onScanCleared()
 
 void HelperPackingView::onEvidenceFinished()
 {
-    HelperEvidence::RESULT result = m_watcher.result();
+    HelperEvidence::RESULT result = {};
+
+    try {
+        result = m_watcher.result();  // passes on what the analysis threw
+    } catch (const std::bad_alloc &) {
+        result.sFileName = m_sFileName;
+        result.sError = tr("not enough memory for this file");
+    }
 
     if (_deferIfBusy([this, result]() {
             if (result.sFileName == m_sFileName) {
