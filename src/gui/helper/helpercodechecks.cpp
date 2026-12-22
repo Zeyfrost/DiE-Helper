@@ -40,6 +40,10 @@ static const qint64 N_RUNS_INTO = 0x200;        // bytes from a branch to its ta
 static const qint32 N_COMPARE_BODY = 40;       // instructions of a function searched for the compare of two texts
 static const qint32 N_SEED_BACK = 0x100;        // bytes before a check read for constants its function already set
 static const qint32 N_UNROLLED = 4;            // compares with 0xCC close together: an unrolled scan loop
+static const qint64 N_TIMER_BODY = 0x30;        // Linux: a function around rdtsc is at most this long
+static const qint64 N_TRACE_EXEC = 0x600;       // Linux: bytes from ptrace(PTRACE_TRACEME) to the exec of a debugger's child
+static const qint64 N_TRACER_RANGE = 0x200;     // Linux: bytes from "TracerPid" to the call that reads its number
+static const qint64 N_STUB_MAX = 0x100;         // Linux: a function around a system call, this small, only passes it on
 static const qint64 N_NEARBY = 0x100;          // bytes around a call searched for what belongs to it (ContextFlags, the ret byte...)
 
 // what the import is used for; for the Nt functions only the call with a debugger class says something.
@@ -68,12 +72,24 @@ enum ROLE {
     ROLE_SNAPSHOT,       // CreateToolhelp32Snapshot (the parent process, analysis tools)
     ROLE_FOUND_NONZERO,  // looks a name up, non-zero when found: GetModuleHandle, FindWindow, LoadLibrary
     ROLE_FOUND_ZERO,     // 0 when found: RegOpenKeyEx, strcmp and the like
-    ROLE_FOUND_ATTRIBUTES // GetFileAttributes: -1 when not found
+    ROLE_FOUND_ATTRIBUTES, // GetFileAttributes: -1 when not found
+    // Linux
+    ROLE_PTRACE,
+    ROLE_EXEC,           // starts another program: a debugger's child asks to be traced just before
+    ROLE_FORK,
+    ROLE_PARENT_ID,      // getppid
+    ROLE_NUMBER,         // atoi, strtol: the number after "TracerPid:"
+    ROLE_SCAN,           // sscanf: the same, in a variable
+    ROLE_PRCTL,
+    ROLE_SIGNAL,
+    ROLE_MPROTECT,
+    ROLE_SYSCALL         // syscall(number, ...): any of them
 };
 
 struct FUNCTIONINFO {
     ROLE role;
     qint32 nArgument;  // ROLE_DEBUGGER_CLASS / ROLE_HIDE_THREAD: the class; ROLE_PROTECT: the new protection (0-based)
+    bool bLinux = false;  // only looked for in Linux programs
 };
 
 static const QHash<QString, FUNCTIONINFO> &_functions()
@@ -156,6 +172,72 @@ static const QHash<QString, FUNCTIONINFO> &_functions()
         {"lstrcmpiW", {ROLE_FOUND_ZERO, -1}},
         {"GetFileAttributesA", {ROLE_FOUND_ATTRIBUTES, -1}},
         {"GetFileAttributesW", {ROLE_FOUND_ATTRIBUTES, -1}},
+        {"ptrace", {ROLE_PTRACE, 0, true}},
+        {"execve", {ROLE_EXEC, -1, true}},
+        {"execv", {ROLE_EXEC, -1, true}},
+        {"execvp", {ROLE_EXEC, -1, true}},
+        {"execvpe", {ROLE_EXEC, -1, true}},
+        {"execl", {ROLE_EXEC, -1, true}},
+        {"execlp", {ROLE_EXEC, -1, true}},
+        {"execle", {ROLE_EXEC, -1, true}},
+        {"fexecve", {ROLE_EXEC, -1, true}},
+        {"posix_spawn", {ROLE_EXEC, -1, true}},
+        {"posix_spawnp", {ROLE_EXEC, -1, true}},
+        {"fork", {ROLE_FORK, -1, true}},
+        {"vfork", {ROLE_FORK, -1, true}},
+        {"clone", {ROLE_FORK, -1, true}},
+        {"getppid", {ROLE_PARENT_ID, -1, true}},
+        {"atoi", {ROLE_NUMBER, 0, true}},
+        {"atol", {ROLE_NUMBER, 0, true}},
+        {"atoll", {ROLE_NUMBER, 0, true}},
+        {"strtol", {ROLE_NUMBER, 0, true}},
+        {"strtoul", {ROLE_NUMBER, 0, true}},
+        {"strtoll", {ROLE_NUMBER, 0, true}},
+        {"strtoull", {ROLE_NUMBER, 0, true}},
+        {"__isoc23_strtol", {ROLE_NUMBER, 0, true}},
+        {"__isoc23_strtoul", {ROLE_NUMBER, 0, true}},
+        {"__isoc23_strtoll", {ROLE_NUMBER, 0, true}},
+        {"__isoc23_strtoull", {ROLE_NUMBER, 0, true}},
+        {"sscanf", {ROLE_SCAN, 0, true}},
+        {"__isoc99_sscanf", {ROLE_SCAN, 0, true}},
+        {"__isoc23_sscanf", {ROLE_SCAN, 0, true}},
+        {"prctl", {ROLE_PRCTL, 0, true}},
+        {"signal", {ROLE_SIGNAL, 0, true}},
+        {"sigaction", {ROLE_SIGNAL, 0, true}},
+        {"bsd_signal", {ROLE_SIGNAL, 0, true}},
+        {"__sysv_signal", {ROLE_SIGNAL, 0, true}},
+        {"sigset", {ROLE_SIGNAL, 0, true}},
+        {"mprotect", {ROLE_MPROTECT, 2, true}},
+        {"mmap", {ROLE_MPROTECT, 2, true}},
+        {"mmap64", {ROLE_MPROTECT, 2, true}},
+        {"syscall", {ROLE_SYSCALL, 0, true}},
+        {"clock_gettime", {ROLE_TIMER, -1, true}},
+        {"gettimeofday", {ROLE_TIMER, -1, true}},
+        {"exit_group", {ROLE_TERMINATE, -1, true}},
+        {"dlsym", {ROLE_RESOLVE, 1, true}},
+        {"getenv", {ROLE_FOUND_NONZERO, -1, true}},
+        {"secure_getenv", {ROLE_FOUND_NONZERO, -1, true}},
+        {"strstr", {ROLE_FOUND_NONZERO, -1, true}},
+        {"strcasestr", {ROLE_FOUND_NONZERO, -1, true}},
+        {"memmem", {ROLE_FOUND_NONZERO, -1, true}},
+        {"strcasecmp", {ROLE_FOUND_ZERO, -1, true}},
+        {"strncasecmp", {ROLE_FOUND_ZERO, -1, true}},
+        {"access", {ROLE_FOUND_ZERO, -1, true}},
+        {"puts", {ROLE_DIAGNOSTIC, -1, true}},
+        {"printf", {ROLE_DIAGNOSTIC, -1, true}},
+        {"fprintf", {ROLE_DIAGNOSTIC, -1, true}},
+        {"dprintf", {ROLE_DIAGNOSTIC, -1, true}},
+        {"perror", {ROLE_DIAGNOSTIC, -1, true}},
+        {"fputs", {ROLE_DIAGNOSTIC, -1, true}},
+        {"fwrite", {ROLE_DIAGNOSTIC, -1, true}},
+        {"putchar", {ROLE_DIAGNOSTIC, -1, true}},
+        {"write", {ROLE_DIAGNOSTIC, -1, true}},
+        {"__printf_chk", {ROLE_DIAGNOSTIC, -1, true}},
+        {"__fprintf_chk", {ROLE_DIAGNOSTIC, -1, true}},
+        {"__dprintf_chk", {ROLE_DIAGNOSTIC, -1, true}},
+        {"syslog", {ROLE_DIAGNOSTIC, -1, true}},
+        {"kill", {ROLE_TERMINATE, -1, true}},
+        {"raise", {ROLE_TERMINATE, -1, true}},
     };
 
     return mapResult;
@@ -377,6 +459,10 @@ struct TRACE {
     XADDR nAt = 0;
     QString sHow;
     bool bQuits = false;       // a side of a branch: it quits sooner or later (also after reporting it)
+    bool bOnlyQuits = false;   // a decision: the debugger side quits (also after reporting it), the other side does not
+    bool bLeavesMain = false;  // a side of a branch: it returns from main() (Linux)
+    qint64 nExitCode = -1;     // ... with this value; -1: not known
+    qint32 nCalls = 0;         // ... after this many calls
     bool bReturned = false;    // the answer reached a return in eax: the function is a getter
     qint32 nReturnedMeaning = 1; // what the returned value means: 1 non-zero = debugger, -1 zero = debugger, 0 not known
 };
@@ -385,7 +471,8 @@ struct TRACE {
 enum ANSWER {
     ANSWER_DEBUGGER = 0,  // non-zero (or the tested flag set) when a debugger is there
     ANSWER_INVERTED,      // zero when a debugger is there (ProcessDebugFlags)
-    ANSWER_TIME           // a time difference: decides only against a threshold
+    ANSWER_TIME,          // a time difference: decides only against a threshold
+    ANSWER_MINUS_ONE      // -1 when a debugger is there, 0 when not (ptrace(PTRACE_TRACEME))
 };
 
 // follows the answer of a check to what the code does with it
@@ -395,7 +482,12 @@ public:
          const QHash<XADDR, QString> &mapCallSites)
         : m_input(input), m_pDecoder(pDecoder), m_mapThunks(mapThunks), m_mapCallers(mapCallers), m_mapCallSites(mapCallSites)
     {
-        m_listEntries = mapCallers.keys();
+        m_listEntries = mapCallers.keys() + input.mapFunctions.keys();
+
+        if (input.nMain) {
+            m_listEntries.append(input.nMain);
+        }
+
         std::sort(m_listEntries.begin(), m_listEntries.end());
     }
 
@@ -405,7 +497,7 @@ public:
     {
         // mixed into data: only a yes / no about a debugger; the result of a name compare or of a compare with a constant is not
         const bool bMix = (answer != ANSWER_TIME) && (origin != ORIGIN_NAME) && !((origin == ORIGIN_FLAGS) && (answer == ANSWER_INVERTED));
-        const qint32 nMeaning = (answer == ANSWER_INVERTED) ? -1 : 1;
+        const qint32 nMeaning = (answer == ANSWER_INVERTED) ? -1 : (answer == ANSWER_MINUS_ONE) ? (qint32)POLARITY_MINUS_ONE : 1;
         TRACE result = (origin == ORIGIN_RETURNED) ? TRACE() : _follow(nBuffer, nPos, origin, setStart, bMix, nMeaning, answer == ANSWER_TIME);
 
         if (origin == ORIGIN_RETURNED) {
@@ -493,11 +585,23 @@ private:
             sResult = m_mapThunks.value(insn.nXrefToRelative);
         }
 
-        if (sResult.isEmpty() && insn.bIsCall) {
+        if (sResult.isEmpty() && (insn.bIsCall || _isSystemCall(insn))) {
             sResult = m_mapCallSites.value(insn.nAddress);
         }
 
         return sResult;
+    }
+
+    // Linux: "syscall" or "int 0x80", a call of the kernel
+    bool _isSystemCall(const XDisasmAbstract::DISASM_RESULT &insn) const
+    {
+        return m_input.bLinux && ((insn.nOpcode == X86_INS_SYSCALL) || ((insn.nOpcode == X86_INS_INT) && (insn.sOperands == QString("0x80"))));
+    }
+
+    // the registers a call does not keep; Linux passes arguments in rdi and rsi too
+    QList<qint32> _volatile() const
+    {
+        return !m_input.bIs64 ? QList<qint32>({0, 1, 2}) : m_input.bLinux ? QList<qint32>({0, 1, 2, 6, 7, 8, 9, 10, 11}) : QList<qint32>({0, 1, 2, 8, 9, 10, 11});
     }
 
     // a call of an import: through its slot ("call [slot]"), or into a thunk "jmp [slot]" (GCC, Clang, x86 MSVC)
@@ -512,6 +616,10 @@ private:
 
         if (nBuffer == -1) {
             return false;
+        }
+
+        if (m_input.bLinux) {
+            return m_input.mapFunctions.contains(insn.nXrefToRelative);
         }
 
         const XDisasmAbstract::DISASM_RESULT target = m_pDecoder->at(nBuffer, nPos);
@@ -615,6 +723,8 @@ private:
         TRACE result;
         qint64 nCurrent = nPos;
         QSet<qint64> setSeen;
+        QHash<QString, qint64> mapValues;  // Linux: constants in registers and variables, for what main() returns
+        bool bCanary = false;              // Linux: the stack cookie was read, the next branch checks it
 
         for (qint32 i = 0; i < N_SIDE; i++) {
             if (setSeen.contains(nCurrent)) {
@@ -624,12 +734,53 @@ private:
             setSeen.insert(nCurrent);
             const XDisasmAbstract::DISASM_RESULT insn = m_pDecoder->at(nBuffer, nCurrent);
 
+            if (insn.bIsValid && insn.bIsRet && (nDepth == 0) && _inMain(_address(nBuffer, nCurrent))) {
+                // both sides return from main sooner or later: _decide compares how
+                result.bLeavesMain = true;
+                result.nExitCode = mapValues.value("eax", -1);
+                result.nAt = (result.reaction == HelperCodeChecks::REACTION_NONE) ? _address(nBuffer, nCurrent) : result.nAt;
+                break;
+            }
+
             if (!insn.bIsValid || insn.bIsRet) {
                 break;
             }
 
             const XADDR nAddress = _address(nBuffer, nCurrent);
             const quint32 nOpcode = insn.nOpcode;
+
+            if (m_input.bLinux) {
+                const QString sInto = _firstOperand(insn);
+                const QString sFrom = _secondOperand(insn);
+
+                if ((nOpcode == X86_INS_MOV) && (insn.nImmSize > 0) && (insn.nImmSize <= 8)) {
+                    mapValues.insert(sInto, _readSigned(m_pDecoder->bytes(nBuffer, nCurrent + insn.nImmOffset), (qint32)insn.nImmSize));
+                } else if ((nOpcode == X86_INS_XOR) && (sInto == sFrom)) {
+                    mapValues.insert(sInto, 0);
+                } else if ((nOpcode == X86_INS_MOV) && mapValues.contains(sFrom)) {
+                    mapValues.insert(sInto, mapValues.value(sFrom));
+                } else if (insn.bIsCall) {
+                    mapValues.remove("eax");
+                    result.nCalls++;
+                } else if ((nOpcode != X86_INS_CMP) && (nOpcode != X86_INS_TEST) && (nOpcode != X86_INS_PUSH)) {
+                    mapValues.remove(sInto);
+                }
+
+                bCanary = bCanary || insn.sOperands.contains(QString("fs:[0x28]")) || insn.sOperands.contains(QString("gs:[0x14]"));
+
+                if (bCanary && (insn.relType == XDisasmAbstract::RELTYPE_JMP_COND)) {
+                    qint64 nTarget = 0;
+                    bCanary = false;
+
+                    if (insn.sMnemonic != QString("je")) {
+                        nCurrent += insn.nSize;
+                        continue;
+                    } else if (m_pDecoder->bufferOf(insn.nXrefToRelative, &nTarget) == nBuffer) {
+                        nCurrent = nTarget;
+                        continue;
+                    }
+                }
+            }
 
             // the first thing that tells decides the side's reaction; after a report the side is still followed to see
             // whether it quits as well (a fatal-error path that reports, then quits, quits on both sides)
@@ -667,7 +818,7 @@ private:
                 break;
             }
 
-            if (insn.bIsCall || insn.bIsJmp) {
+            if (insn.bIsCall || insn.bIsJmp || _isSystemCall(insn)) {
                 const QString sCallee = _callee(insn);
                 const ROLE role = _functions().value(sCallee).role;
 
@@ -751,8 +902,23 @@ private:
             return result;
         }
 
-        const TRACE &present = (nPresent > 0) ? taken : fall;
+        TRACE present = (nPresent > 0) ? taken : fall;
         const TRACE &absent = (nPresent > 0) ? fall : taken;
+
+        // the debugger side leaves main() with an error, or at once, while the other side goes on working
+        if (present.bLeavesMain && !present.bQuits) {
+            const bool bError = (present.nExitCode != -1) && (present.nExitCode != 0) && !(absent.bLeavesMain && (absent.nExitCode == present.nExitCode));
+            const bool bAtOnce = (present.nCalls == 0) && (absent.nCalls > 0);
+
+            if (bError || bAtOnce) {
+                present.bQuits = true;
+
+                if (present.reaction == HelperCodeChecks::REACTION_NONE) {
+                    present.reaction = HelperCodeChecks::REACTION_HOSTILE;
+                    present.sHow = QString("quits (returns from main)");
+                }
+            }
+        }
 
         // hostile: the debugger side quits without a word first, and the other side never quits
         if (present.reaction == HelperCodeChecks::REACTION_HELPER) {
@@ -761,6 +927,8 @@ private:
                    !((nPresent > 0) && (nTakenBuffer == nBuffer) && _runsInto(nBuffer, nPos + jump.nSize, nTaken))) {
             result = present;
         }
+
+        result.bOnlyQuits = present.bQuits && !absent.bQuits;
 
         return result;
     }
@@ -794,6 +962,22 @@ private:
         return true;
     }
 
+    // inside main(): from its start to the next function
+    bool _inMain(XADDR nAddress) const
+    {
+        if (!m_input.bLinux || (m_input.nMain == 0) || (nAddress < m_input.nMain)) {
+            return false;
+        }
+
+        QList<XADDR>::const_iterator iter = std::upper_bound(m_listEntries.constBegin(), m_listEntries.constEnd(), m_input.nMain);
+
+        while ((iter != m_listEntries.constEnd()) && (*iter & 0xF)) {
+            ++iter;  // functions are aligned; other "call targets" are bytes that only look like a call
+        }
+
+        return (iter == m_listEntries.constEnd()) ? (nAddress - m_input.nMain < 0x1000) : (nAddress < *iter);
+    }
+
     static bool _isStackBase(qint32 nFamily)
     {
         return (nFamily == 4) || (nFamily == 5);  // rsp / rbp (esp / ebp)
@@ -814,11 +998,12 @@ private:
 
     // what a value holding the answer means: non-zero when a debugger is there (normal), zero when it is there (inverted:
     // ProcessDebugFlags, "sete" after the question), or not known (a sum, a constant set before a branch)
+    // POLARITY_MINUS_ONE: -1 when a debugger is there, 0 when not (ptrace); its sign tells as well
     // POLARITY_NOT_MINUS_ONE: found unless it is -1 (GetFileAttributes); only a compare with -1 or adding 1 reads it
-    enum POLARITY { POLARITY_UNKNOWN = 0, POLARITY_NORMAL = 1, POLARITY_INVERTED = -1, POLARITY_NOT_MINUS_ONE = 2 };
+    enum POLARITY { POLARITY_UNKNOWN = 0, POLARITY_NORMAL = 1, POLARITY_INVERTED = -1, POLARITY_NOT_MINUS_ONE = 2, POLARITY_MINUS_ONE = 3 };
 
     // what the flags hold: the answer tested against zero, or a time difference compared to a threshold
-    enum FLAGS { FLAGS_NONE = 0, FLAGS_ZERO_TEST, FLAGS_THRESHOLD, FLAGS_OTHER };
+    enum FLAGS { FLAGS_NONE = 0, FLAGS_ZERO_TEST, FLAGS_THRESHOLD, FLAGS_OTHER, FLAGS_SIGN_TEST };  // SIGN_TEST: 0 or -1 tested
 
     // the state of the answer on one path through the code
     struct PATH {
@@ -859,7 +1044,7 @@ private:
     void _seedConstants(qint32 nBuffer, PATH *pPath)
     {
         const QList<XDisasmAbstract::DISASM_RESULT> listBefore = m_pDecoder->before(nBuffer, pPath->nPos, N_SEED_BACK);
-        const QList<qint32> listVolatile = m_input.bIs64 ? QList<qint32>({0, 1, 2, 8, 9, 10, 11}) : QList<qint32>({0, 1, 2});
+        const QList<qint32> listVolatile = _volatile();
         qint64 nPos = pPath->nPos;
 
         for (const XDisasmAbstract::DISASM_RESULT &insn : listBefore) {
@@ -955,6 +1140,14 @@ private:
             if ((s == "e") || (s == "z") || (s == "le") || (s == "be")) {
                 return -path.nFlagsPolarity;
             }
+        } else if (path.flags == FLAGS_SIGN_TEST) {
+            if ((s == "ne") || (s == "nz") || (s == "s") || (s == "l")) {
+                return 1;
+            }
+
+            if ((s == "e") || (s == "z") || (s == "ns") || (s == "ge")) {
+                return -1;
+            }
         } else if (path.flags == FLAGS_THRESHOLD) {
             // more time than the limit: someone stepped through it ("cmp limit, diff" turns the conditions round)
             const qint32 nSign = path.bReversed ? -1 : 1;
@@ -1010,7 +1203,7 @@ private:
 
         QList<PATH> listWork = {first};
         qint32 nTotal = 0;
-        const QList<qint32> listVolatile = m_input.bIs64 ? QList<qint32>({0, 1, 2, 8, 9, 10, 11}) : QList<qint32>({0, 1, 2});
+        const QList<qint32> listVolatile = _volatile();
 
         while (!listWork.isEmpty() && (nTotal < N_FOLLOW_TOTAL) && (result.reaction == HelperCodeChecks::REACTION_NONE)) {
             PATH path = listWork.takeLast();
@@ -1189,6 +1382,17 @@ private:
                     continue;
                 }
 
+                // the kernel changes rax, rcx and r11 only
+                if (_isSystemCall(insn)) {
+                    for (qint32 nFamily : (m_input.bIs64 ? QList<qint32>({0, 1, 11}) : QList<qint32>({0}))) {
+                        path.mapTracked.remove(nFamily);
+                        _forget(&path, nFamily);
+                    }
+
+                    path.nPos = nNext;
+                    continue;
+                }
+
                 if (insn.bIsCall) {
                     for (qint32 nFamily : listVolatile) {
                         path.mapTracked.remove(nFamily);
@@ -1208,7 +1412,7 @@ private:
 
                 if ((insn.relType == XDisasmAbstract::RELTYPE_JMP_COND) || insn.bIsCondJmp) {
                     // a time difference decides only against a threshold; the answer itself whenever it is tested
-                    const bool bDecides = (path.flags == FLAGS_ZERO_TEST && !bTiming) || (path.flags == FLAGS_THRESHOLD);
+                    const bool bDecides = (path.flags == FLAGS_ZERO_TEST && !bTiming) || (path.flags == FLAGS_THRESHOLD) || (path.flags == FLAGS_SIGN_TEST);
 
                     if (bDecides) {
                         const TRACE decision = _decide(nBuffer, path.nPos, insn, _presentSide(insn.sMnemonic, path));
@@ -1301,16 +1505,20 @@ private:
                 const bool bReadsBase = (nOpcode == X86_INS_LEA) && (nBase != -1) && path.mapTracked.contains(nBase);
                 const bool bReads = bReadsSecond || bReadsFirst || bReadsBase;
                 const qint32 nReadRaw = bReadsFirst ? path.mapTracked.value(nFirst) : bReadsSecond ? path.mapTracked.value(nSecond) : bReadsBase ? path.mapTracked.value(nBase) : 0;
-                const qint32 nReadPolarity = (nReadRaw == POLARITY_NOT_MINUS_ONE) ? POLARITY_UNKNOWN : nReadRaw;
+                const qint32 nReadPolarity = ((nReadRaw == POLARITY_NOT_MINUS_ONE) || (nReadRaw == POLARITY_MINUS_ONE)) ? POLARITY_UNKNOWN : nReadRaw;
 
                 // "mov [esp + 0xC], ecx; call ...; mov ecx, [esp + 0xC]": the answer waits on the stack
-                if ((nBase != -1) && _isStackBase(nBase) && (nOpcode == X86_INS_MOV)) {
+                const bool bSlotLoad = m_input.bLinux && ((nOpcode == X86_INS_MOVZX) || (nOpcode == X86_INS_MOVSX) || (nOpcode == X86_INS_MOVSXD));
+
+                if ((nBase != -1) && _isStackBase(nBase) && ((nOpcode == X86_INS_MOV) || bSlotLoad)) {
                     const qint64 nDisp = (insn.nDispSize > 0) ? _readSigned(m_pDecoder->bytes(nBuffer, path.nPos + insn.nDispOffset), (qint32)insn.nDispSize) : 0;
                     const qint64 nSlot = nDisp * 16 + nBase;
 
                     if (sFirst.contains(QChar('['))) {
                         if (bReadsSecond && !path.setAbsent.contains(nSecond)) {
                             path.mapSaved.insert(nSlot, path.mapTracked.value(nSecond));
+                        } else if (m_input.bLinux && (path.nSide != 0) && (insn.nImmSize > 0)) {
+                            path.mapSaved.insert(nSlot, (nImmediate != 0) ? path.nSide : -path.nSide);  // unoptimised: "found = 1;" in a variable
                         } else {
                             path.mapSaved.remove(nSlot);
                         }
@@ -1323,6 +1531,68 @@ private:
                     }
                 } else if ((nOpcode == X86_INS_PUSH) || (nOpcode == X86_INS_POP)) {
                     path.mapSaved.clear();
+                }
+
+                // unoptimised code tests the variable itself: "mov [rbp - 4], eax; cmp dword ptr [rbp - 4], 0"
+                if (m_input.bLinux && !bReads && (nBase != -1) && _isStackBase(nBase) && sFirst.contains(QChar('[')) && (insn.nImmSize > 0) &&
+                    ((nOpcode == X86_INS_CMP) || (nOpcode == X86_INS_TEST))) {
+                    const qint64 nDisp = (insn.nDispSize > 0) ? _readSigned(m_pDecoder->bytes(nBuffer, path.nPos + insn.nDispOffset), (qint32)insn.nDispSize) : 0;
+                    const qint64 nSlot = nDisp * 16 + nBase;
+
+                    if (path.mapSaved.contains(nSlot)) {
+                        const qint32 nSaved = path.mapSaved.value(nSlot);
+
+                        if (nSaved == POLARITY_MINUS_ONE) {
+                            (nImmediate == -1) ? _setFlags(&path, FLAGS_ZERO_TEST, POLARITY_INVERTED, false, 0) : _setFlags(&path, FLAGS_SIGN_TEST, 0, false, 0);
+                        } else if ((nOpcode == X86_INS_TEST) || (nImmediate == 0)) {
+                            _setFlags(&path, FLAGS_ZERO_TEST, nSaved, false, 0);
+                        } else if (bTiming && (nImmediate > 0)) {
+                            _setFlags(&path, FLAGS_THRESHOLD, 0, false, -1);
+                        } else {
+                            _setFlags(&path, FLAGS_OTHER, 0, false, 0);
+                        }
+
+                        path.nPos = nNext;
+                        continue;
+                    }
+                }
+
+                // ptrace: -1 or 0. Compared with -1, tested for zero or its sign, or turned into a yes / no
+                if (nReadRaw == POLARITY_MINUS_ONE) {
+                    const bool bConstantOne = (insn.nImmSize > 0) && (nImmediate == 1);
+                    const qint32 nOther = (nSecond != -1) && (nSecond != nFirst) ? (bReadsFirst ? nSecond : nFirst) : -1;
+                    const bool bMinusOne = ((insn.nImmSize > 0) && (nImmediate == -1)) || ((insn.nImmSize == 0) && (nOther != -1) && (path.mapValues.value(nOther) == -1));
+                    qint32 nInto = POLARITY_UNKNOWN;
+
+                    if (nOpcode == X86_INS_CMP) {
+                        bMinusOne ? _setFlags(&path, FLAGS_ZERO_TEST, POLARITY_INVERTED, false, 0) : _setFlags(&path, FLAGS_SIGN_TEST, 0, false, 0);
+                        path.nPos = nNext;
+                        continue;
+                    } else if ((nOpcode == X86_INS_TEST) || ((nOpcode == X86_INS_OR) && (nFirst == nSecond))) {
+                        _setFlags(&path, FLAGS_SIGN_TEST, 0, false, 0);
+                        path.nPos = nNext;
+                        continue;
+                    } else if ((nOpcode == X86_INS_NOT) || (nOpcode == X86_INS_INC) || ((nOpcode == X86_INS_ADD) && bConstantOne)) {
+                        nInto = POLARITY_INVERTED;
+                    } else if ((nOpcode == X86_INS_NEG) || (nOpcode == X86_INS_SHR) || (nOpcode == X86_INS_SAR) || (nOpcode == X86_INS_AND)) {
+                        nInto = POLARITY_NORMAL;
+                    }
+
+                    // "answer + 0x42": still one value without a debugger and another with one, for data it is mixed into
+                    if (((nOpcode == X86_INS_ADD) || (nOpcode == X86_INS_SUB) || (nOpcode == X86_INS_XOR)) && (insn.nImmSize > 0) && (nInto == POLARITY_UNKNOWN) && bReadsFirst) {
+                        _forget(&path, nFirst);
+                        _setFlags(&path, FLAGS_OTHER, 0, false, 0);
+                        path.nPos = nNext;
+                        continue;
+                    }
+
+                    if ((nInto != POLARITY_UNKNOWN) && bReadsFirst) {
+                        path.mapTracked.insert(nFirst, nInto);
+                        _forget(&path, nFirst);
+                        _setFlags(&path, (nOpcode == X86_INS_NOT) ? FLAGS_NONE : FLAGS_ZERO_TEST, nInto, false, 0);
+                        path.nPos = nNext;
+                        continue;
+                    }
                 }
 
                 // GetFileAttributes: -1 when the file is not there. "cmp eax, -1" tests it, "add eax, 1" / "inc eax" turns it
@@ -1432,7 +1702,7 @@ private:
                             const qint32 nA = path.mapTracked.value(nFirst);
                             const qint32 nB = path.mapTracked.value(nSecond);
                             nPolarity = (nA == nB) ? nA : (nA == POLARITY_UNKNOWN) ? nB : (nB == POLARITY_UNKNOWN) ? nA : POLARITY_UNKNOWN;
-                            nPolarity = (nPolarity == POLARITY_NOT_MINUS_ONE) ? POLARITY_UNKNOWN : nPolarity;
+                            nPolarity = ((nPolarity == POLARITY_NOT_MINUS_ONE) || (nPolarity == POLARITY_MINUS_ONE)) ? POLARITY_UNKNOWN : nPolarity;
                         } else if ((nOpcode == X86_INS_NEG) || (nOpcode == X86_INS_AND) || (nOpcode == X86_INS_SBB) || (nOpcode == X86_INS_SHL) ||
                             (nOpcode == X86_INS_ROL)) {
                             nPolarity = nReadPolarity;
@@ -1489,7 +1759,9 @@ private:
                     if (_setsFlags(nOpcode)) {
                         const qint32 nResult = path.mapTracked.value(nFirst, POLARITY_UNKNOWN);
 
-                        if (!bReads || bSelfClear) {
+                        if (m_input.bLinux && bTiming && bReads && (nOpcode == X86_INS_SBB) && (path.flags == FLAGS_THRESHOLD)) {
+                            // the upper half of a 64-bit limit: the compare goes on
+                        } else if (!bReads || bSelfClear) {
                             _setFlags(&path, FLAGS_NONE, 0, false, 0);
                         } else if ((nOpcode == X86_INS_AND) || (nOpcode == X86_INS_OR)) {
                             _setFlags(&path, FLAGS_ZERO_TEST, nResult, false, 0);
@@ -1537,7 +1809,8 @@ private:
     {
         static const QSet<qint32> setSaved64 = {3, 5, 6, 7, 12, 13, 14, 15};  // rbx, rbp, rsi, rdi, r12-r15
         static const QSet<qint32> setSaved32 = {3, 5, 6, 7};                  // ebx, ebp, esi, edi
-        const QSet<qint32> &setSaved = m_input.bIs64 ? setSaved64 : setSaved32;
+        static const QSet<qint32> setSavedLinux = {3, 5, 12, 13, 14, 15};
+        const QSet<qint32> &setSaved = !m_input.bIs64 ? setSaved32 : m_input.bLinux ? setSavedLinux : setSaved64;
         QSet<qint32> setKept;
         TRACE result;
 
@@ -1615,6 +1888,7 @@ private:
             pResult->reaction = best.reaction;
             pResult->nAt = best.nAt;
             pResult->sHow = best.sHow + QString(" (in the caller)");
+            pResult->bOnlyQuits = best.bOnlyQuits;
         }
     }
 
@@ -1631,11 +1905,13 @@ private:
 // the constant an argument has at the call, -1 when the code does not show one. The instructions before the call are
 // followed forward with the register values they make known: mov reg, n / xor reg, reg / mov reg, reg2 / lea reg, [reg2 + n]
 // (compilers build small constants from a register that holds zero), and what is pushed or written to [esp + n] (x86)
-static qint64 _argument(DECODER *pDecoder, bool bIs64, qint32 nBuffer, qint64 nCallPos, qint32 nArgument)
+// listRegisters: Linux, where the arguments are (x86-64: rdi, rsi, rdx, rcx; the kernel's own registers for a system call)
+static qint64 _argument(DECODER *pDecoder, bool bIs64, qint32 nBuffer, qint64 nCallPos, qint32 nArgument, const QList<qint32> &listRegisters = QList<qint32>())
 {
     static const qint32 anRegisters[4] = {1, 2, 8, 9};  // x64: rcx, rdx, r8, r9
+    const bool bLinux = !listRegisters.isEmpty();
 
-    if ((nArgument < 0) || (bIs64 && (nArgument > 3))) {
+    if ((nArgument < 0) || (bIs64 && (nArgument > 3)) || (bLinux && (nArgument >= listRegisters.count()))) {
         return -1;
     }
 
@@ -1658,7 +1934,7 @@ static qint64 _argument(DECODER *pDecoder, bool bIs64, qint32 nBuffer, qint64 nC
         if (insn.bIsCall || insn.bIsRet || insn.bIsJmp) {
             // a call changes the scratch registers and consumes its arguments (GetCurrentProcess() & co. take none: their
             // result is often the last argument pushed for the call that follows)
-            for (qint32 nFamily : (bIs64 ? QList<qint32>({0, 1, 2, 8, 9, 10, 11}) : QList<qint32>({0, 1, 2}))) {
+            for (qint32 nFamily : ((bIs64 && bLinux) ? QList<qint32>({0, 1, 2, 6, 7, 8, 9, 10, 11}) : bIs64 ? QList<qint32>({0, 1, 2, 8, 9, 10, 11}) : QList<qint32>({0, 1, 2}))) {
                 mapKnown.remove(nFamily);
             }
 
@@ -1692,7 +1968,9 @@ static qint64 _argument(DECODER *pDecoder, bool bIs64, qint32 nBuffer, qint64 nC
         const qint32 nSource = _family(_secondOperand(insn));
         qint64 nValue = -1;
 
-        if ((insn.nOpcode == X86_INS_MOV) && !bMemory) {
+        if (bLinux && (insn.nOpcode == X86_INS_POP)) {
+            nValue = listPushed.isEmpty() ? -1 : listPushed.takeLast();  // push 101; pop rax
+        } else if ((insn.nOpcode == X86_INS_MOV) && !bMemory) {
             nValue = (insn.nImmSize > 0) ? nImmediate : mapKnown.value(nSource, -1);
 
             // "mov ecx, 0xDEADBEEF": a 32-bit register takes the constant as it is (only "mov rcx, -1" stays not known)
@@ -1712,6 +1990,10 @@ static qint64 _argument(DECODER *pDecoder, bool bIs64, qint32 nBuffer, qint64 nC
         } else {
             mapKnown.remove(nDestination);
         }
+    }
+
+    if (bLinux) {
+        return mapKnown.value(listRegisters.at(nArgument), -1);
     }
 
     if (bIs64) {
@@ -1775,6 +2057,114 @@ static bool _testsHeapFlags(DECODER *pDecoder, qint32 nBuffer, qint64 nPos, cons
     return false;
 }
 
+// where the kernel takes the arguments of a system call: rdi, rsi, rdx, r10, r8, r9 (x86: ebx, ecx, edx, esi, edi)
+static QList<qint32> _kernelRegisters(bool bIs64)
+{
+    return bIs64 ? QList<qint32>({7, 6, 2, 10, 8, 9}) : QList<qint32>({3, 1, 2, 6, 7});
+}
+
+// Linux: calls of the kernel ("syscall", "int 0x80"), by their number. A small function around one is that function itself
+// (static programs without symbols), and so is a function that always ends in exit
+static void _addSystemCalls(const HelperCodeChecks::INPUT &input, DECODER *pDecoder, QList<CALL> *pListCalls, QHash<XADDR, QString> *pMapThunks,
+                            const QHash<XADDR, QList<QPair<qint32, qint64>>> &mapCallers)
+{
+    static const QHash<qint64, QString> map64 = {{101, "ptrace"}, {60, "_exit"}, {231, "exit_group"}, {157, "prctl"}, {110, "getppid"}, {57, "fork"}, {58, "vfork"}, {56, "clone"},
+                                                 {59, "execve"}, {228, "clock_gettime"}, {96, "gettimeofday"}, {10, "mprotect"}, {9, "mmap"}, {62, "kill"}};
+    static const QHash<qint64, QString> map32 = {{26, "ptrace"}, {1, "_exit"}, {252, "exit_group"}, {172, "prctl"}, {64, "getppid"}, {2, "fork"}, {190, "vfork"}, {120, "clone"},
+                                                 {11, "execve"}, {265, "clock_gettime"}, {78, "gettimeofday"}, {125, "mprotect"}, {192, "mmap"}, {37, "kill"}};
+    const QHash<qint64, QString> &mapNumbers = input.bIs64 ? map64 : map32;
+    QList<XADDR> listEntries = mapCallers.keys();
+    std::sort(listEntries.begin(), listEntries.end());
+    QHash<XADDR, QString> mapKernel;  // the instruction -> what it asks for
+    QHash<XADDR, QString> mapNamed;
+
+    for (qint32 b = 0; b < input.listCode.count(); b++) {
+        const HelperCodeChecks::CODE &code = input.listCode.at(b);
+        const char *pData = code.baData.constData();
+
+        for (qint64 n = 1; n + 2 <= code.baData.size() - N_PAD; n++) {
+            const bool bCall = input.bIs64 ? (((quint8)pData[n] == 0x0F) && ((quint8)pData[n + 1] == 0x05)) : (((quint8)pData[n] == 0xCD) && ((quint8)pData[n + 1] == 0x80));
+
+            if (!bCall || pDecoder->before(b, n, 32).isEmpty()) {
+                continue;
+            }
+
+            const QString sName = mapNumbers.value(_argument(pDecoder, input.bIs64, b, n, 0, {0}));
+
+            if (sName.isEmpty()) {
+                continue;
+            }
+
+            const XADDR nAddress = code.nAddress + n;
+            mapKernel.insert(nAddress, sName);
+            QList<XADDR>::const_iterator iter = std::upper_bound(listEntries.constBegin(), listEntries.constEnd(), nAddress);
+            const XADDR nEntry = (iter != listEntries.constBegin()) ? *(--iter) : 0;
+            const bool bPassesOn = nEntry && (nAddress - nEntry <= (XADDR)N_STUB_MAX) &&
+                                   (_argument(pDecoder, input.bIs64, b, n, 0, _kernelRegisters(input.bIs64)) == -1);
+
+            if (bPassesOn && !pMapThunks->contains(nEntry)) {
+                mapNamed.insert(nEntry, sName);
+            } else if (!bPassesOn) {
+                pListCalls->append({sName, b, n});
+            }
+        }
+    }
+
+    // functions that never return: straight on to an exit, or to a function that never returns
+    for (qint32 nRound = 0; nRound < 3; nRound++) {
+        QHash<XADDR, QString> mapFound;
+
+        for (XADDR nEntry : listEntries) {
+            qint64 nPos = 0;
+            const qint32 nBuffer = (input.bDynamic || mapNamed.contains(nEntry) || pMapThunks->contains(nEntry)) ? -1 : pDecoder->bufferOf(nEntry, &nPos);
+            XADDR nFurthest = 0;  // the furthest place a branch leads to
+
+            for (qint32 i = 0; (nBuffer != -1) && (i < N_LOOP_LOOKAHEAD); i++) {
+                const XDisasmAbstract::DISASM_RESULT insn = pDecoder->at(nBuffer, nPos);
+                const XADDR nAddress = input.listCode.at(nBuffer).nAddress + nPos;
+
+                if (!insn.bIsValid || insn.bIsRet) {
+                    break;
+                }
+
+                const QString sName = mapKernel.contains(nAddress) ? mapKernel.value(nAddress)
+                                      : (insn.relType != XDisasmAbstract::RELTYPE_NONE) && !insn.bIsCondJmp && (insn.relType != XDisasmAbstract::RELTYPE_JMP_COND)
+                                          ? mapNamed.value(insn.nXrefToRelative, pMapThunks->value(insn.nXrefToRelative))
+                                          : QString();
+
+                if ((nFurthest <= nAddress) && ((sName == QString("exit")) || (sName == QString("_exit")) || (sName == QString("exit_group")))) {
+                    mapFound.insert(nEntry, "exit");
+                    break;
+                }
+
+                if (insn.bIsJmp && !insn.bIsCondJmp && (insn.relType != XDisasmAbstract::RELTYPE_JMP_COND)) {
+                    break;
+                }
+
+                if ((insn.relType == XDisasmAbstract::RELTYPE_JMP_COND) || insn.bIsCondJmp) {
+                    nFurthest = qMax(nFurthest, insn.nXrefToRelative);
+                }
+
+                nPos += insn.nSize;
+            }
+        }
+
+        if (mapFound.isEmpty()) {
+            break;
+        }
+
+        mapNamed.insert(mapFound);
+    }
+
+    for (QHash<XADDR, QString>::const_iterator iter = mapNamed.constBegin(); iter != mapNamed.constEnd(); ++iter) {
+        pMapThunks->insert(iter.key(), iter.value());
+
+        for (const QPair<qint32, qint64> &caller : mapCallers.value(iter.key())) {
+            pListCalls->append({iter.value(), caller.first, caller.second});
+        }
+    }
+}
+
 namespace {
 
 // a name to look for, lower case, as ANSI and as UTF-16
@@ -1805,7 +2195,15 @@ static const QList<NEEDLE> &_needles()
         };
 
         for (const QString &sFunction : _functions().keys()) {
-            add(sFunction, HelperCodeChecks::TEXT_FUNCTION, true);
+            if (!_functions().value(sFunction).bLinux) {
+                add(sFunction, HelperCodeChecks::TEXT_FUNCTION, true);
+            }
+        }
+
+        add("TracerPid", HelperCodeChecks::TEXT_LINUX, false);
+
+        for (const char *psz : {"LD_PRELOAD", "gdb", "gdbserver", "strace", "ltrace", "lldb", "radare2", "frida-server", "ptrace"}) {
+            add(psz, HelperCodeChecks::TEXT_LINUX, true);
         }
 
         for (const char *psz : {"DebugObject", "DebugObj", "DbgUiRemoteBreakin", "DbgBreakPoint"}) {
@@ -1943,6 +2341,141 @@ QList<HelperCodeChecks::STRING> HelperCodeChecks::namesIn(const QString &sText)
     return listResult;
 }
 
+// tables of pointers to the strings (a list of process names to look for): the code points at the table, often at an
+// entry whose name is not one of ours ("notepad.exe", "x64dbg.exe"): the pointers before a known one belong to it too
+static void _addTables(const QList<QPair<XADDR, QByteArray>> &listRead, bool bIs64, QHash<XADDR, HelperCodeChecks::STRING> *pMapStrings)
+{
+    if (pMapStrings->isEmpty()) {
+        return;
+    }
+
+    const qint32 nPointer = bIs64 ? 8 : 4;
+    QHash<XADDR, HelperCodeChecks::STRING> mapEntries;
+
+    auto pointerAt = [&](const char *p) {
+        return bIs64 ? (XADDR)((quint64)_readU32(p) | ((quint64)_readU32(p + 4) << 32)) : (XADDR)_readU32(p);
+    };
+
+    auto isData = [&](XADDR nValue) {
+        for (const QPair<XADDR, QByteArray> &data : listRead) {
+            if ((nValue >= data.first) && (nValue < data.first + (XADDR)data.second.size())) {
+                return true;
+            }
+        }
+
+        return false;
+    };
+
+    for (const QPair<XADDR, QByteArray> &data : listRead) {
+        const char *p = data.second.constData();
+
+        for (qint64 n = 0; n + nPointer <= data.second.size(); n += nPointer) {
+            const QHash<XADDR, HelperCodeChecks::STRING>::const_iterator iter = pMapStrings->constFind(pointerAt(p + n));
+
+            if (iter == pMapStrings->constEnd()) {
+                continue;
+            }
+
+            HelperCodeChecks::STRING entry = iter.value();
+            entry.bTable = true;
+            mapEntries.insert(data.first + n, entry);
+
+            for (qint64 nBack = n - nPointer; (nBack >= 0) && (n - nBack <= N_TABLE_BACK * nPointer) && isData(pointerAt(p + nBack)); nBack -= nPointer) {
+                if (!mapEntries.contains(data.first + nBack)) {
+                    mapEntries.insert(data.first + nBack, entry);
+                }
+            }
+        }
+    }
+
+    pMapStrings->insert(mapEntries);
+}
+
+HelperCodeChecks::INPUT HelperCodeChecks::read(const HelperElf::RESULT &elf, const QByteArray &baFile, qint64 nMaxCode)
+{
+    INPUT result = {};
+    result.bIs64 = elf.bIs64;
+    result.bLinux = true;
+    result.bDynamic = elf.bDynamic;
+    result.nImageBase = elf.nBase;
+    result.mapFunctions = elf.mapFunctions;
+    result.setStubs = elf.setStubs;
+    result.nMain = elf.nMain;
+    result.nGot = elf.nGot;
+
+    if (!elf.bIsValid || !elf.bIsX86) {
+        return result;
+    }
+
+    struct BLOCK {
+        XADDR nAddress;
+        qint64 nOffset;
+        qint64 nSize;
+        bool bCode;
+        bool bData;
+    };
+
+    // the section table when it is honest (the entry point is in one of its code sections), otherwise the segments, where
+    // code and texts are not told apart
+    QList<BLOCK> listBlocks;
+    bool bSections = false;
+
+    for (const HelperElf::SECTION &section : elf.listSections) {
+        bSections = bSections || (section.bLoaded && section.bExecute && (elf.nEntry >= section.nAddress) && (elf.nEntry - section.nAddress < (XADDR)section.nFileSize));
+        listBlocks.append({section.nAddress, section.nOffset, section.bLoaded ? section.nFileSize : 0, section.bExecute, !section.bExecute});
+    }
+
+    if (!bSections && !elf.bLibrary) {
+        listBlocks.clear();
+    }
+
+    if (listBlocks.isEmpty()) {
+        for (const HelperElf::SEGMENT &segment : elf.listSegments) {
+            listBlocks.append({segment.nAddress, segment.nOffset, segment.nFileSize, segment.bExecute, true});
+        }
+    }
+
+    qint64 nTotal = 0;
+    qint64 nTotalData = 0;
+    QList<QPair<XADDR, QByteArray>> listRead;
+
+    for (const BLOCK &block : listBlocks) {
+        const qint64 nCode = block.bCode ? qMin(block.nSize, nMaxCode - nTotal) : 0;
+
+        if (nCode > 0) {
+            CODE code = {};
+            code.nAddress = block.nAddress;
+            code.nOffset = block.nOffset;
+            code.baData = baFile.mid(block.nOffset, nCode);
+            code.baData.append(N_PAD, '\0');
+            nTotal += nCode;
+            result.listCode.append(code);
+        }
+
+        if (block.bData && (block.nSize > 0) && (nTotalData + block.nSize <= N_MESSAGES_SECTION_MAX)) {
+            const QByteArray baData = baFile.mid(block.nOffset, block.nSize);
+            _collectStrings(baData, block.nAddress, &result.mapStrings);
+            listRead.append({block.nAddress, baData});
+            nTotalData += block.nSize;
+        }
+    }
+
+    // the names that mean something on Linux
+    for (QHash<XADDR, STRING>::iterator iter = result.mapStrings.begin(); iter != result.mapStrings.end();) {
+        ((iter.value().text == TEXT_LINUX) || (iter.value().text == TEXT_VM)) ? (void)++iter : (void)(iter = result.mapStrings.erase(iter));
+    }
+
+    _addTables(listRead, result.bIs64, &result.mapStrings);
+
+    for (QHash<XADDR, QString>::const_iterator iter = elf.mapSlots.constBegin(); iter != elf.mapSlots.constEnd(); ++iter) {
+        if (_functions().contains(iter.value())) {
+            result.mapImports.insert(iter.key(), iter.value());
+        }
+    }
+
+    return result;
+}
+
 HelperCodeChecks::INPUT HelperCodeChecks::read(XPE *pPE, qint64 nMaxCode)
 {
     INPUT result = {};
@@ -2006,7 +2539,7 @@ HelperCodeChecks::INPUT HelperCodeChecks::read(XPE *pPE, qint64 nMaxCode)
 
     for (const XPE::IMPORT_HEADER &importHeader : listImports) {
         for (const XPE::IMPORT_POSITION &position : importHeader.listPositions) {
-            if (_functions().contains(position.sFunction)) {
+            if (_functions().contains(position.sFunction) && !_functions().value(position.sFunction).bLinux) {
                 result.mapImports.insert(result.nImageBase + position.nThunkRVA, position.sFunction);
             }
         }
@@ -2040,50 +2573,7 @@ HelperCodeChecks::INPUT HelperCodeChecks::read(XPE *pPE, qint64 nMaxCode)
         listRead.append({section.nAddress, baData});
     }
 
-    // tables of pointers to the strings (a list of process names to look for): the code points at the table, often at an
-    // entry whose name is not one of ours ("notepad.exe", "x64dbg.exe"): the pointers before a known one belong to it too
-    if (!result.mapStrings.isEmpty()) {
-        const qint32 nPointer = result.bIs64 ? 8 : 4;
-        QHash<XADDR, STRING> mapEntries;
-
-        auto pointerAt = [&](const char *p) {
-            return result.bIs64 ? (XADDR)((quint64)_readU32(p) | ((quint64)_readU32(p + 4) << 32)) : (XADDR)_readU32(p);
-        };
-
-        auto isData = [&](XADDR nValue) {
-            for (const QPair<XADDR, QByteArray> &data : listRead) {
-                if ((nValue >= data.first) && (nValue < data.first + (XADDR)data.second.size())) {
-                    return true;
-                }
-            }
-
-            return false;
-        };
-
-        for (const QPair<XADDR, QByteArray> &data : listRead) {
-            const char *p = data.second.constData();
-
-            for (qint64 n = 0; n + nPointer <= data.second.size(); n += nPointer) {
-                const QHash<XADDR, STRING>::const_iterator iter = result.mapStrings.constFind(pointerAt(p + n));
-
-                if (iter == result.mapStrings.constEnd()) {
-                    continue;
-                }
-
-                STRING entry = iter.value();
-                entry.bTable = true;
-                mapEntries.insert(data.first + n, entry);
-
-                for (qint64 nBack = n - nPointer; (nBack >= 0) && (n - nBack <= N_TABLE_BACK * nPointer) && isData(pointerAt(p + nBack)); nBack -= nPointer) {
-                    if (!mapEntries.contains(data.first + nBack)) {
-                        mapEntries.insert(data.first + nBack, entry);
-                    }
-                }
-            }
-        }
-
-        result.mapStrings.insert(mapEntries);
-    }
+    _addTables(listRead, result.bIs64, &result.mapStrings);
 
     return result;
 }
@@ -2172,7 +2662,14 @@ QList<HelperCodeChecks::SITE> HelperCodeChecks::find(const INPUT &inputGiven)
                         const bool bTailCall = !listBefore.isEmpty() && !listBefore.last().bIsRet && !listBefore.last().bIsJmp &&
                                                (listBefore.last().nOpcode != X86_INS_INT3) && (listBefore.last().nOpcode != X86_INS_NOP);
 
-                        if (bTailCall) {
+                        // Linux: "endbr64; bnd jmp [slot]" is a stub, not a tail call
+                        bool bStub = false;
+
+                        for (qint32 i = 0; input.bLinux && (i <= 5); i++) {
+                            bStub = bStub || input.mapFunctions.contains(code.nAddress + nStart - i);
+                        }
+
+                        if (bTailCall && !bStub) {
                             listCalls.append({iter.value(), b, nStart});
                         } else {
                             mapThunks.insert(code.nAddress + nStart, iter.value());
@@ -2228,6 +2725,12 @@ QList<HelperCodeChecks::SITE> HelperCodeChecks::find(const INPUT &inputGiven)
         }
     };
 
+    for (QHash<XADDR, QString>::const_iterator iter = input.mapFunctions.constBegin(); iter != input.mapFunctions.constEnd(); ++iter) {
+        if (_functions().contains(iter.value())) {
+            mapThunks.insert(iter.key(), iter.value());  // Linux: library stubs, and functions a static program has symbols for
+        }
+    }
+
     scanSlots(input.mapImports);
 
     // ---- 2. direct calls: into the thunks (calls of imports), and every call target in the code (the callers of a getter
@@ -2249,10 +2752,16 @@ QList<HelperCodeChecks::SITE> HelperCodeChecks::find(const INPUT &inputGiven)
 
             if (iter != mapThunks.constEnd()) {
                 listCalls.append({iter.value(), b, n});
+            } else if (input.bLinux && (nTarget == code.nAddress + (XADDR)n + 5)) {
+                continue;  // "call next; pop ebx": 32-bit position independent code asks where it is
             } else if ((nTarget >= code.nAddress) && (nTarget < code.nAddress + (XADDR)nSize)) {
                 mapCallers[nTarget].append({b, n});
             }
         }
+    }
+
+    if (input.bLinux) {
+        _addSystemCalls(input, &decoder, &listCalls, &mapThunks, mapCallers);
     }
 
     auto makeSite = [&](KIND kind, qint32 nBuffer, qint64 nPos, const QString &sWhat, WAY way, bool bDistinctive) {
@@ -2286,7 +2795,7 @@ QList<HelperCodeChecks::SITE> HelperCodeChecks::find(const INPUT &inputGiven)
             sResult = mapThunks.value(insn.nXrefToRelative);
         }
 
-        if (sResult.isEmpty() && insn.bIsCall) {
+        if (sResult.isEmpty() && (insn.bIsCall || input.bLinux)) {
             sResult = mapCallSites.value(insn.nAddress);
         }
 
@@ -2318,7 +2827,14 @@ QList<HelperCodeChecks::SITE> HelperCodeChecks::find(const INPUT &inputGiven)
 
             for (qint64 n = 1; n + 4 <= nSize; n++) {
                 const quint32 nValue = _readU32(pData + n);
-                const XADDR nTarget = bIs64 ? (XADDR)((qint64)code.nAddress + n + 4 + (qint32)nValue) : (XADDR)nValue;
+                XADDR nTarget = bIs64 ? (XADDR)((qint64)code.nAddress + n + 4 + (qint32)nValue) : (XADDR)nValue;
+                bool bAbsolute = !bIs64;  // the value itself is the address
+
+                // Linux: "mov edi, name" in x86-64 programs at a fixed address; "lea eax, [ebx + n]" from the GOT in x86
+                if (input.bLinux && !input.mapStrings.contains(nTarget)) {
+                    nTarget = bIs64 ? (XADDR)nValue : ((input.nGot + nValue) & 0xFFFFFFFF);
+                    bAbsolute = bIs64;
+                }
 
                 if ((nTarget < nTextMin) || (nTarget > nTextMax) || !input.mapStrings.contains(nTarget)) {
                     continue;
@@ -2328,7 +2844,7 @@ QList<HelperCodeChecks::SITE> HelperCodeChecks::find(const INPUT &inputGiven)
                 for (qint32 nBack = 1; (nBack <= 8) && (n - nBack >= 0); nBack++) {
                     XDisasmAbstract::DISASM_RESULT insn = decoder.at(b, n - nBack);
                     const bool bDisp = (insn.nDispSize == 4) && ((qint32)insn.nDispOffset == nBack) && (!bIs64 || (insn.nXrefToMemory == nTarget));
-                    const bool bImm = !bIs64 && (insn.nImmSize == 4) && ((qint32)insn.nImmOffset == nBack);
+                    const bool bImm = bAbsolute && (insn.nImmSize == 4) && ((qint32)insn.nImmOffset == nBack);
 
                     // a REX prefix before it is part of it ("48 8D 15": lea rdx, "4C 8D 35": lea r14)
                     if (insn.bIsValid && bDisp && bIs64 && (n - nBack - 1 >= 0) && (((quint8)pData[n - nBack - 1] & 0xF0) == 0x40)) {
@@ -2382,7 +2898,7 @@ QList<HelperCodeChecks::SITE> HelperCodeChecks::find(const INPUT &inputGiven)
         QHash<XADDR, QString> mapLookedUp;  // the variable -> the function
 
         for (const NAMEREF &name : listNames) {
-            if ((name.string.text != TEXT_FUNCTION) || name.string.bTable) {
+            if (((name.string.text != TEXT_FUNCTION) && (name.string.sText != QString("ptrace"))) || name.string.bTable) {
                 continue;
             }
 
@@ -2515,7 +3031,49 @@ QList<HelperCodeChecks::SITE> HelperCodeChecks::find(const INPUT &inputGiven)
             if ((listTimer.at(i).first == listTimer.at(i + 1).first) && (listTimer.at(i + 1).second - listTimer.at(i).second <= N_TIMING_PAIR)) {
                 listResult.append(makeSite(KIND_TIMING, listTimer.at(i).first, listTimer.at(i).second, QString("%1 twice").arg(iter.key()), WAY_NONE, false));
                 // the measurement is complete after the second read (QueryPerformanceCounter writes a variable)
-                pendingCall(listResult.count() - 1, listTimer.at(i + 1).first, listTimer.at(i + 1).second, iter.key() == QString("QueryPerformanceCounter"), ANSWER_TIME);
+                pendingCall(listResult.count() - 1, listTimer.at(i + 1).first, listTimer.at(i + 1).second, (iter.key() == QString("QueryPerformanceCounter")) || _functions().value(iter.key()).bLinux, ANSWER_TIME);
+                i++;
+            }
+        }
+    }
+
+    // Linux: a small function around rdtsc is a timer, its calls are the readings (unoptimised code)
+    if (input.bLinux) {
+        QList<QPair<qint32, qint64>> listReadings;
+
+        for (QHash<XADDR, QList<QPair<qint32, qint64>>>::const_iterator iter = mapCallers.constBegin(); iter != mapCallers.constEnd(); ++iter) {
+            qint64 nPos = 0;
+            const qint32 nBuffer = (iter.value().count() >= 2) ? decoder.bufferOf(iter.key(), &nPos) : -1;
+            const QByteArray baBody = (nBuffer != -1) ? input.listCode.at(nBuffer).baData.mid(nPos, N_TIMER_BODY) : QByteArray();
+            bool bReads = false;
+
+            for (qint32 i = 0; baBody.contains("\x0F\x31") && (i < 16); i++) {
+                const XDisasmAbstract::DISASM_RESULT insn = decoder.at(nBuffer, nPos);
+
+                if (!insn.bIsValid || insn.bIsCall || insn.bIsJmp || insn.bIsCondJmp) {
+                    break;
+                }
+
+                bReads = bReads || (insn.sMnemonic == QString("rdtsc"));
+
+                if (insn.bIsRet) {
+                    if (bReads) {
+                        listReadings.append(iter.value());
+                    }
+
+                    break;
+                }
+
+                nPos += insn.nSize;
+            }
+        }
+
+        std::sort(listReadings.begin(), listReadings.end());
+
+        for (qint32 i = 0; i + 1 < listReadings.count(); i++) {
+            if ((listReadings.at(i).first == listReadings.at(i + 1).first) && (listReadings.at(i + 1).second - listReadings.at(i).second <= N_RDTSC_PAIR)) {
+                listResult.append(makeSite(KIND_TIMING, listReadings.at(i).first, listReadings.at(i).second, "rdtsc twice", WAY_NONE, false));
+                pendingCall(listResult.count() - 1, listReadings.at(i + 1).first, listReadings.at(i + 1).second, false, ANSWER_TIME);
                 i++;
             }
         }
@@ -2569,7 +3127,7 @@ QList<HelperCodeChecks::SITE> HelperCodeChecks::find(const INPUT &inputGiven)
     const qint64 nProcessHeap = bIs64 ? 0x30 : 0x18;  // PEB.ProcessHeap
     const qint64 nHeapFlags = bIs64 ? 0x70 : 0x40;    // the heap's Flags, then ForceFlags (Windows Vista and later)
 
-    for (qint32 b = 0; b < input.listCode.count(); b++) {
+    for (qint32 b = 0; (b < input.listCode.count()) && !input.bLinux; b++) {
         const CODE &code = input.listCode.at(b);
         const qint64 nSize = code.baData.size() - N_PAD;
         const char *pData = code.baData.constData();
@@ -2683,6 +3241,9 @@ QList<HelperCodeChecks::SITE> HelperCodeChecks::find(const INPUT &inputGiven)
         listResult.append(makeSite(kind, nBuffer, nPos, sWhat, WAY_NONE, false));
         listPending.append({(qint32)listResult.count() - 1, nBuffer, nAnswer, origin, setStart, answer});
     };
+
+    QSet<qint32> setOnlyConfirmed;  // sites named only when what follows confirms them
+    QSet<qint32> setMethod;         // sites confirmed by the method when what follows does not tell
 
     fillCallSites();  // with the functions looked up by name
     FLOW flow(input, &decoder, mapThunks, mapCallers, mapCallSites);
@@ -2851,6 +3412,132 @@ QList<HelperCodeChecks::SITE> HelperCodeChecks::find(const INPUT &inputGiven)
         }
     }
 
+    // ---- Linux: ptrace and what goes with it
+    if (input.bLinux) {
+        // an argument of a call: in the registers (or on the stack, x86) of a function call, or in the kernel's registers
+        auto argumentOf = [&](const CALL &call, qint32 nArgument) {
+            const quint8 n0 = (quint8)decoder.bytes(call.nBuffer, call.nPos)[0];
+            const bool bKernel = (n0 == 0x0F) || (n0 == 0xCD);
+            const QList<qint32> listRegisters = bKernel ? _kernelRegisters(bIs64) : bIs64 ? QList<qint32>({7, 6, 2, 1, 8, 9}) : QList<qint32>();
+            return _argument(&decoder, bIs64, call.nBuffer, call.nPos, nArgument, listRegisters);
+        };
+
+        auto after = [&](const CALL &call) { return call.nPos + decoder.at(call.nBuffer, call.nPos).nSize; };
+
+        // a call of that kind within nRange bytes after (or, when nRange is negative, before) this one
+        auto callNear = [&](const CALL &from, ROLE role, qint64 nRange) {
+            for (const CALL &call : listCalls) {
+                const qint64 nDistance = (nRange < 0) ? (from.nPos - call.nPos) : (call.nPos - from.nPos);
+
+                if ((call.nBuffer == from.nBuffer) && (nDistance > 0) && (nDistance <= qAbs(nRange)) && (_functions().value(call.sFunction).role == role)) {
+                    return true;
+                }
+            }
+
+            return false;
+        };
+
+        bool bFork = false;
+        bool bExec = false;
+        bool bTracedChild = false;          // asks to be traced and does not start another program
+        const CALL *pChanges = nullptr;     // writes the registers or the memory of the program it debugs
+
+        for (const CALL &call : listCalls) {
+            const ROLE role = _functions().value(call.sFunction).role;
+            bFork = bFork || (role == ROLE_FORK);
+            bExec = bExec || (role == ROLE_EXEC);
+        }
+
+        const qint64 nPtraceNumber = bIs64 ? 101 : 26;
+        bool bDebugger = false;  // starts other programs and controls them (gdb, strace)
+
+        for (const CALL &call : listCalls) {
+            const qint64 nRequest = (bExec && (_functions().value(call.sFunction).role == ROLE_PTRACE)) ? argumentOf(call, 0) : -1;
+            bDebugger = bDebugger || ((nRequest >= 4) && (nRequest <= 16)) || (nRequest == 0x4205) || (nRequest == 0x4206);
+        }
+
+        for (const CALL &call : listCalls) {
+            const ROLE role = _functions().value(call.sFunction).role;
+            const bool bThroughSyscall = (role == ROLE_SYSCALL) && (argumentOf(call, 0) == nPtraceNumber);  // syscall(SYS_ptrace, ...)
+
+            if ((role == ROLE_PTRACE) || bThroughSyscall) {
+                const qint64 nRequest = argumentOf(call, bThroughSyscall ? 1 : 0);
+
+                if (nRequest == 0) {
+                    // a debugger's child asks to be traced, then starts the program to debug
+                    if (bDebugger) {
+                        listResult.append(makeSite(KIND_DEBUGGER_TRICK, call.nBuffer, call.nPos, "ptrace(PTRACE_TRACEME)", WAY_NONE, false));
+                    } else if (!callNear(call, ROLE_EXEC, N_TRACE_EXEC)) {
+                        check(KIND_DEBUGGER_TRICK, call.nBuffer, call.nPos, "ptrace(PTRACE_TRACEME)", after(call), ORIGIN_REGISTER, {0}, ANSWER_MINUS_ONE);
+                        bTracedChild = true;
+
+                        if (!bFork && !bExec) {
+                            setMethod.insert(listResult.count() - 1);  // nobody but itself to be traced: no ordinary use
+                        }
+                    }
+                } else if ((nRequest == 16) || (nRequest == 0x4206)) {
+                    bTracedChild = bTracedChild || !bExec;  // its own child: it starts no other program
+
+                    if (callNear(call, ROLE_PARENT_ID, -0x80)) {
+                        trick(KIND_DEBUGGER_TRICK, call.nBuffer, call.nPos, "debugs its own parent (ptrace)");
+                    }
+                } else if ((nRequest == 4) || (nRequest == 5) || (nRequest == 6) || (nRequest == 13) || (nRequest == 0x4205)) {
+                    pChanges = pChanges ? pChanges : &call;
+                }
+            } else if ((role == ROLE_PRCTL) && (argumentOf(call, 0) == 4) && (argumentOf(call, 1) == 0)) {
+                // no debugger can attach any more; programs that hold keys do it too
+                listResult.append(makeSite(KIND_DEBUGGER_TRICK, call.nBuffer, call.nPos, "prctl(PR_SET_DUMPABLE, 0)", WAY_NONE, false));
+            } else if ((role == ROLE_SIGNAL) && (argumentOf(call, 0) == 5)) {
+                // a handler for SIGTRAP and an int3 right after it: a debugger takes the signal, the handler never runs
+                qint64 nPos = after(call);
+
+                for (qint32 i = 0; i < 16; i++) {
+                    const XDisasmAbstract::DISASM_RESULT insn = decoder.at(call.nBuffer, nPos);
+
+                    if (!insn.bIsValid || insn.bIsRet || insn.bIsJmp) {
+                        break;
+                    }
+
+                    if ((insn.nOpcode == X86_INS_INT3) || (insn.bIsCall && (calleeOf(insn) == QString("raise")))) {
+                        trick(KIND_DEBUGGER_TRICK, call.nBuffer, call.nPos, "SIGTRAP handler + int3");
+                        break;
+                    }
+
+                    nPos += insn.nSize;
+                }
+            } else if (role == ROLE_MPROTECT) {
+                SITE site = makeSite(KIND_PROTECT, call.nBuffer, call.nPos, call.sFunction, WAY_NONE, false);
+                site.nProtect = argumentOf(call, 2);
+                listResult.append(site);
+            }
+        }
+
+        // the program debugs its own child and answers for its breakpoints: without the parent the child cannot run
+        if (bFork && bTracedChild && pChanges) {
+            trick(KIND_DEBUGGER_TRICK, pChanges->nBuffer, pChanges->nPos, "nanomites (debugs its own child)");
+        }
+
+        // "TracerPid" as a constant: compilers compare short texts in pieces ("TracerPi" at once in x86-64, "Trac" and "erPi")
+        for (qint32 b = 0; b < input.listCode.count(); b++) {
+            const QByteArray &baData = input.listCode.at(b).baData;
+
+            for (qint64 n = baData.indexOf("Trac"); n != -1; n = baData.indexOf("Trac", n + 4)) {
+                if (!baData.mid(qMax<qint64>(0, n - 32), 68).contains("erPi")) {
+                    continue;
+                }
+
+                for (qint64 nBack = 1; (nBack <= 8) && (nBack <= n); nBack++) {
+                    const XDisasmAbstract::DISASM_RESULT insn = decoder.at(b, n - nBack);
+
+                    if (insn.bIsValid && (insn.nImmSize >= 4) && ((qint64)insn.nImmOffset == nBack)) {
+                        listNames.append({b, n - nBack, {QString("TracerPid"), TEXT_LINUX, false}});
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     // names the code points at
     for (const NAMEREF &name : listNames) {
         const XDisasmAbstract::DISASM_RESULT nameInsn = decoder.at(name.nBuffer, name.nPos);
@@ -2873,6 +3560,61 @@ QList<HelperCodeChecks::SITE> HelperCodeChecks::find(const INPUT &inputGiven)
             }
         } else if (name.string.text == TEXT_PARENT) {
             check(KIND_DEBUGGER_TRICK, name.nBuffer, name.nPos, QString("parent process (%1)").arg(name.string.sText), nAfter, ORIGIN_NAME, setName, ANSWER_INVERTED);
+        } else if ((name.string.text == TEXT_LINUX) && (name.string.sText.compare(QString("TracerPid"), Qt::CaseInsensitive) == 0)) {
+            // the number after "TracerPid:" in /proc/self/status: the debugger's process, 0 without one. It comes from the
+            // function the name is passed to, from atoi / sscanf after it, or it is what this function returns
+            listResult.append(makeSite(KIND_DEBUGGER_TRICK, name.nBuffer, name.nPos, "TracerPid (/proc/self/status)", WAY_NONE, false));
+            const qint32 nIndex = listResult.count() - 1;
+
+            // GLib's fatal error handler stops for a debugger (int3) and aborts without one: made for developers
+            const bool bStops = nearby(name.nBuffer, name.nPos, [&](const XDisasmAbstract::DISASM_RESULT &insn, qint64 nPos) {
+                return (insn.nOpcode == X86_INS_INT3) && (nPos > 0) && ((quint8)decoder.bytes(name.nBuffer, nPos - 1)[0] != 0xCC) &&
+                       ((quint8)decoder.bytes(name.nBuffer, nPos + 1)[0] != 0xCC);
+            });
+
+            if (bStops) {
+                listResult[nIndex].reaction = REACTION_HELPER;
+                listResult[nIndex].sReaction = QString("breaks into the debugger (int3)");
+                continue;
+            }
+
+            listPending.append({nIndex, name.nBuffer, nAfter, ORIGIN_RETURNED, {}, ANSWER_DEBUGGER});
+            bool bFirst = true;
+
+            for (qint64 nPos = nAfter; nPos < nAfter + N_TRACER_RANGE;) {
+                const XDisasmAbstract::DISASM_RESULT insn = decoder.at(name.nBuffer, nPos);
+
+                if (!insn.bIsValid || (insn.nOpcode == X86_INS_INT3)) {
+                    break;
+                }
+
+                nPos += insn.nSize;
+
+                if (!insn.bIsCall) {
+                    continue;
+                }
+
+                const ROLE role = _functions().value(calleeOf(insn)).role;
+                const bool bOwn = (insn.relType == XDisasmAbstract::RELTYPE_CALL) && calleeOf(insn).isEmpty() && !input.setStubs.contains(insn.nXrefToRelative);
+
+                if ((role == ROLE_NUMBER) || (role == ROLE_SCAN) || (bFirst && bOwn)) {
+                    listPending.append({nIndex, name.nBuffer, nPos, (role == ROLE_SCAN) ? ORIGIN_OUTPUT : ORIGIN_REGISTER, {0}, ANSWER_DEBUGGER});
+                    break;
+                }
+
+                bFirst = false;
+            }
+        } else if ((name.string.text == TEXT_LINUX) && (name.string.sText != QString("ptrace"))) {
+            const bool bPreload = (name.string.sText.compare(QString("LD_PRELOAD"), Qt::CaseInsensitive) == 0);
+            bool bParent = false;  // the parent's name is asked for in the same function
+
+            for (const CALL &call : listCalls) {
+                bParent = bParent || ((call.nBuffer == name.nBuffer) && (qAbs(call.nPos - name.nPos) <= 4 * N_NEARBY) && (_functions().value(call.sFunction).role == ROLE_PARENT_ID));
+            }
+
+            const QString sWhat = bPreload ? QString("LD_PRELOAD") : bParent ? QString("parent process (%1)").arg(name.string.sText) : QString("tool name \"%1\"").arg(name.string.sText);
+            check((bPreload || bParent) ? KIND_DEBUGGER_TRICK : KIND_TOOL, name.nBuffer, name.nPos, sWhat, nAfter, ORIGIN_NAME, setName, ANSWER_DEBUGGER);
+            setOnlyConfirmed.insert(listResult.count() - 1);
         } else if (name.string.text == TEXT_VM) {
             static const QStringList listVendors = {"VMwareVMware", "VBoxVBoxVBox", "KVMKVMKVM", "XenVMMXenVMM", "prl hyperv"};
             const bool bVendor = !name.string.bTable && listVendors.contains(name.string.sText, Qt::CaseInsensitive);
@@ -2975,7 +3717,7 @@ QList<HelperCodeChecks::SITE> HelperCodeChecks::find(const INPUT &inputGiven)
             const quint8 n0 = (quint8)pData[n];
             const quint8 n1 = (quint8)pData[n + 1];
 
-            if ((n0 == 0xCD) && (n1 == 0x2D) && ((quint8)pData[n + 2] != 0xCC) && inCode(n) && flow.reached(b, n)) {
+            if ((n0 == 0xCD) && (n1 == 0x2D) && !input.bLinux && ((quint8)pData[n + 2] != 0xCC) && inCode(n) && flow.reached(b, n)) {
                 // not "int 2Dh; int3": that is how Windows' own DbgPrint and DebugService talk to a kernel debugger
                 trick(KIND_DEBUGGER_TRICK, b, n, "int 2Dh");
             } else if ((n0 == 0xF1) && (n > 0) && ((quint8)pData[n - 1] != 0xCC) && inCode(n) && (decoder.at(b, n).sMnemonic == QString("int1")) && flow.reached(b, n)) {
@@ -3079,7 +3821,7 @@ QList<HelperCodeChecks::SITE> HelperCodeChecks::find(const INPUT &inputGiven)
 
                     nPos += insn.nSize;
                 }
-            } else if ((n0 == 0xD4) && (n1 == 0x02) && (n + 4 <= nSize) && ((quint8)pData[n + 2] == 0xFE) && ((quint8)pData[n + 3] == 0x7F)) {
+            } else if (!input.bLinux && (n0 == 0xD4) && (n1 == 0x02) && (n + 4 <= nSize) && ((quint8)pData[n + 2] == 0xFE) && ((quint8)pData[n + 3] == 0x7F)) {
                 // KUSER_SHARED_DATA.KdDebuggerEnabled at 0x7FFE02D4: read directly, or through a register set to it
                 for (qint32 nBack = 1; (nBack <= 8) && (n - nBack >= 0); nBack++) {
                     const XDisasmAbstract::DISASM_RESULT insn = decoder.at(b, n - nBack);
@@ -3147,11 +3889,33 @@ QList<HelperCodeChecks::SITE> HelperCodeChecks::find(const INPUT &inputGiven)
     // ---- 6. what the code does with each answer
     for (const PENDING &pending : listPending) {
         SITE &site = listResult[pending.nIndex];
-        const TRACE trace = flow.trace(pending.nBuffer, pending.nPos, pending.origin, pending.setStart, pending.answer, site.nAddress);
+        TRACE trace = flow.trace(pending.nBuffer, pending.nPos, pending.origin, pending.setStart, pending.answer, site.nAddress);
+
+        // Linux programs say it before they quit ("Debugger detected!"). A time limit is left out: ordinary programs give up
+        // with a message too
+        if (input.bLinux && (trace.reaction == REACTION_HELPER) && trace.bOnlyQuits && (site.kind != KIND_TIMING)) {
+            trace.reaction = REACTION_HOSTILE;
+            trace.sHow += QString(", then quits");
+        }
+
+        if (trace.reaction < site.reaction) {
+            continue;  // the answer was found in another place already
+        }
 
         site.reaction = trace.reaction;
         site.nReaction = trace.nAt;
         site.sReaction = trace.sHow;
+    }
+
+    for (qint32 nIndex : setMethod) {
+        listResult[nIndex].bDistinctive = (listResult.at(nIndex).reaction != REACTION_HOSTILE);
+    }
+
+    // Linux: "gdb" or "LD_PRELOAD" alone is in too many ordinary programs to name it
+    for (qint32 i = listResult.count() - 1; i >= 0; i--) {
+        if (setOnlyConfirmed.contains(i) && (listResult.at(i).reaction != REACTION_HOSTILE)) {
+            listResult.removeAt(i);
+        }
     }
 
     std::sort(listResult.begin(), listResult.end(), [](const SITE &a, const SITE &b) { return a.nAddress < b.nAddress; });

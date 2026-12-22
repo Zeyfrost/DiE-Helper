@@ -361,7 +361,7 @@ void HelperPackingView::_refresh()
     };
 
     if (m_sFileName.isEmpty()) {
-        showEmpty(tr("Open an EXE or DLL to see how it is packed or obfuscated."), tr("The plan to unpack and clean the file appears here."), tr("Packing"));
+        showEmpty(tr("Open a Windows or Linux program to see how it is packed or obfuscated."), tr("The plan to unpack and clean the file appears here."), tr("Packing"));
         return;
     }
 
@@ -371,9 +371,9 @@ void HelperPackingView::_refresh()
     }
 
     if (!m_evidence.bIsValid) {
-        showEmpty(tr("Packing analysis is available for PE files (EXE/DLL) only.") +
+        showEmpty(tr("Packing analysis is available for Windows (EXE/DLL) and Linux (ELF) programs only.") +
                       (m_evidence.sError.isEmpty() ? QString() : QString(" <small>(%1)</small>").arg(m_evidence.sError.toHtmlEscaped())),
-                  tr("The Unpack Assistant works on PE files (EXE/DLL) only."), tr("Packing: n/a"));
+                  tr("The Unpack Assistant works on Windows (EXE/DLL) and Linux (ELF) programs only."), tr("Packing: n/a"));
         return;
     }
 
@@ -384,8 +384,7 @@ void HelperPackingView::_refresh()
     m_pActions->setContext(m_evidence, m_listRecords);  // enables the tools that apply to this file
 
     QStringList listFacts;
-    listFacts.append(m_evidence.bIs64 ? "PE64" : "PE32");
-    listFacts.append(m_evidence.bIsDll ? "DLL" : "EXE");
+    listFacts.append(HelperEvidence::formatToString(m_evidence));
 
     if (m_evidence.bIsNET) {
         listFacts.append(".NET");
@@ -895,7 +894,7 @@ void HelperPackingView::_openDisasm(XADDR nAddress)
     }
 
     XMultiDisasmWidget::OPTIONS options = {};
-    options.fileType = m_evidence.bIs64 ? XBinary::FT_PE64 : XBinary::FT_PE32;
+    options.fileType = m_evidence.bIsElf ? (m_evidence.bIs64 ? XBinary::FT_ELF64 : XBinary::FT_ELF32) : m_evidence.bIs64 ? XBinary::FT_PE64 : XBinary::FT_PE32;
     options.nInitAddress = nAddress;
     options.sTitle = QFileInfo(m_sFileName).fileName();
     options.bMenu_Hex = true;

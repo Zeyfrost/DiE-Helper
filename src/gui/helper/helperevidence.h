@@ -1,4 +1,4 @@
-// DiE Helper (fork addition): collects concrete evidence of packing/obfuscation from a PE file
+// DiE Helper (fork addition): collects concrete evidence of packing/obfuscation from a Windows (PE) or Linux (ELF) file
 // (sections, entropy, entry point, imports, TLS, overlay) and ranks it into indicators.
 // No GUI code here; it runs on a worker thread.
 #ifndef HELPEREVIDENCE_H
@@ -6,12 +6,16 @@
 
 #include <QList>
 #include <QMetaType>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 
+#include "helpercodechecks.h"
 #include "helperpayload.h"
 #include "helperwrapper.h"
 #include "xbinary.h"
+
+class QFile;
 
 class HelperEvidence {
 public:
@@ -72,6 +76,9 @@ public:
         bool bIs64;
         bool bIsDll;
         bool bIsNET;
+        bool bIsElf;            // a Linux program or library; then bIsDll means a shared library
+        QString sMachine;       // Linux: "x86-64", "ARM"...
+        bool bFollowsCode;      // Linux: x86 code, which the checks can read
         QStringList listToolchains;  // what built it, as far as the file tells ("msvc", "clang64"...); empty: unknown
         XADDR nImageBase;
         qint64 nHeadersSize;    // SizeOfHeaders
@@ -128,6 +135,14 @@ public:
 
     static QString severityToString(SEVERITY severity);
     static QString categoryToString(CATEGORY category);
+    // "PE64 EXE", "PE32 DLL", "ELF64 program (x86-64)"
+    static QString formatToString(const RESULT &evidence);
+
+private:
+    static RESULT _analyzeElf(QFile *pFile, RESULT result);
+    // the signs for debugger, virtual machine and tool checks; true when the code holds a debugger check at all
+    static bool _addCodeChecks(RESULT *pResult, const QList<HelperCodeChecks::SITE> &listCodeSites, const QSet<XADDR> &setEntryReach);
+    static void _rankAndScore(RESULT *pResult);
 };
 
 Q_DECLARE_METATYPE(HelperEvidence::INDICATOR)  // row locations stored in QTreeWidgetItem data

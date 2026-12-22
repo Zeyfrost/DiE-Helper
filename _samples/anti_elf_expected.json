@@ -1,0 +1,126 @@
+{
+  "about": "What DiE-Helper must report for the programs built by build_anti_elf_samples.cmd (anti_elf\\<program>_<build>.elf). confirmed: the name appears in antidebug_code. questions: it appears only in antidebug_code_questions. may_question: allowed there, never confirmed. silent: no anti-debug sign at all. In every program anything not listed must not be confirmed. packed: UPX must be recognised; its code cannot be read.",
+  "family": "antidebug_code",
+  "programs": {
+    "h_ptrace_libc": {
+      "builds": ["gnu64", "dbg64", "gnu32", "musl64"],
+      "confirmed": [
+        {"name": "ptrace"}
+      ]
+    },
+    "h_ptrace_raw": {
+      "builds": ["gnu64", "dbg64", "gnu32", "musl64"],
+      "confirmed": [
+        {"name": "ptrace"}
+      ]
+    },
+    "h_ptrace_mix": {
+      "builds": ["gnu64", "dbg64", "gnu32"],
+      "confirmed": [
+        {"name": "ptrace"}
+      ]
+    },
+    "h_tracerpid": {
+      "builds": ["gnu64", "dbg64", "gnu32", "musl64"],
+      "confirmed": [
+        {"name": "TracerPid"}
+      ]
+    },
+    "h_parent": {
+      "builds": ["gnu64", "dbg64", "gnu32"],
+      "confirmed": [
+        {"name": "parent process"}
+      ]
+    },
+    "h_nanomite": {
+      "builds": ["gnu64", "dbg64", "gnu32", "musl64"],
+      "confirmed": [
+        {"name": "nanomites"}
+      ]
+    },
+    "h_scan_cc": {
+      "builds": ["gnu64", "dbg64", "gnu32"],
+      "confirmed": [
+        {"name": "0xCC scan"}
+      ]
+    },
+    "h_sigtrap": {
+      "builds": ["gnu64", "dbg64", "gnu32"],
+      "confirmed": [
+        {"name": "SIGTRAP"}
+      ]
+    },
+    "h_rdtsc": {
+      "builds": ["gnu64", "dbg64", "gnu32"],
+      "confirmed": [
+        {"name": "twice"}
+      ]
+    },
+    "h_clock": {
+      "builds": ["gnu64", "dbg64", "gnu32"],
+      "confirmed": [
+        {"name": "twice"}
+      ]
+    },
+    "h_preload": {
+      "builds": ["gnu64", "dbg64", "gnu32"],
+      "confirmed": [
+        {"name": "LD_PRELOAD"}
+      ]
+    },
+    "h_dumpable": {
+      "builds": ["gnu64", "dbg64", "gnu32"],
+      "questions": [
+        {"name": "PR_SET_DUMPABLE"}
+      ],
+      "note": "key agents do this too: never confirmed alone"
+    },
+    "b_tracer": {
+      "builds": ["gnu64", "dbg64", "gnu32"],
+      "may_question": [
+        {"name": "ptrace"}
+      ]
+    },
+    "b_crash": {
+      "builds": ["gnu64", "dbg64", "gnu32", "musl64"],
+      "questions": [
+        {"name": "TracerPid"}
+      ]
+    },
+    "h_ptrace_msg": {
+      "builds": ["gnu64", "dbg64", "gnu32"],
+      "confirmed": [
+        {"name": "ptrace"}
+      ]
+    },
+    "b_bench": {
+      "builds": ["gnu64", "dbg64", "gnu32"],
+      "may_question": [
+        {"name": "twice"}
+      ]
+    },
+    "b_preload": {
+      "builds": ["gnu64", "dbg64", "gnu32"],
+      "may_question": [
+        {"name": "LD_PRELOAD"}
+      ]
+    },
+    "b_setname": {
+      "builds": ["gnu64", "dbg64", "gnu32"],
+      "silent": true
+    },
+    "b_vmrss": {
+      "builds": ["gnu64", "dbg64", "gnu32"],
+      "silent": true
+    },
+    "b_hello": {
+      "builds": ["gnu64", "dbg64", "gnu32", "musl64"],
+      "silent": true
+    },
+    "b_forkexec": {
+      "builds": ["gnu64", "dbg64", "gnu32", "musl64"],
+      "silent": true
+    }
+  },
+  "packed": ["h_ptrace_libc_upx64", "b_hello_upx64"]
+}

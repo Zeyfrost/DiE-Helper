@@ -15,6 +15,7 @@
 #include "helpercil.h"
 #include "helpercodechecks.h"
 #include "helperdecompressor.h"
+#include "helperelf.h"
 #include "helperlibsigs.h"
 #include "helpernetchecks.h"
 #include "helpernetclean.h"
@@ -28,6 +29,7 @@ static const double D_ENTROPY_MEDIUM = 6.5;
 static const double D_ENTROPY_HIGH = 7.0;
 static const double D_ENTROPY_RESOURCES = 7.5;
 static const qint64 N_ENTROPY_SAMPLE_MAX = 32 * 1024 * 1024;  // per section / overlay
+static const qint64 N_CODE_CHECKS_MAX = 32 * 1024 * 1024;     // Linux: code read for the checks
 static const qint64 N_STRINGS_SCAN_MAX = 64 * 1024 * 1024;    // over all raw section data
 static const qint64 N_READ_CHUNK = 1024 * 1024;
 static const qint64 N_ENTROPY_MIN_SIZE = 0x400;  // entropy of tiny blocks is meaningless
@@ -301,7 +303,7 @@ static void _addIndicator(HelperEvidence::RESULT *pResult, const QString &sId, H
     pResult->listIndicators.append(indicator);
 }
 
-static double _getEntropy(XPE *pPE, qint64 nOffset, qint64 nSize)
+static double _getEntropy(XBinary *pPE, qint64 nOffset, qint64 nSize)
 {
     double dResult = -1;
 
@@ -1018,7 +1020,8 @@ static void _findCodeKey(const QByteArray &baCode, qint64 nRVA, const QList<Help
     }
 }
 
-static CODETEST _testCode(XPE *pPE, const HelperEvidence::SECTION &section, const QList<HelperEvidence::SECTION> &listSections)
+// bLinux: x86-64 Linux code keeps data below the stack pointer, so E8 is often an offset ([rsp - 18h]), not a call
+static CODETEST _testCode(XBinary *pPE, const HelperEvidence::SECTION &section, const QList<HelperEvidence::SECTION> &listSections, bool bLinux = false)
 {
     CODETEST result = {};
     qint64 nSize = qMin<qint64>(section.nRawSize, N_CODE_SAMPLE);
@@ -1033,8 +1036,11 @@ static CODETEST _testCode(XPE *pPE, const HelperEvidence::SECTION &section, cons
     qint32 nPieceCalls = 0;
     qint32 nPieceGood = 0;
     auto endPiece = [&]() {
+        const bool bRandom = (nPieceCalls >= N_CODE_PIECE_MIN_CALLS) && (nPieceGood * 20 <= nPieceCalls);
+        // Linux: calls through tables and long functions without calls are common; encrypted code is dense as well
+        const bool bDense = !bLinux || (bRandom && (_getEntropy(pPE, section.nRawOffset + (qint64)result.nPieces * N_CODE_PIECE, qMin<qint64>(N_CODE_PIECE, nSize - (qint64)result.nPieces * N_CODE_PIECE)) >= D_ENTROPY_HIGH));
         result.nPieces++;
-        result.nRandomPieces += ((nPieceCalls >= N_CODE_PIECE_MIN_CALLS) && (nPieceGood * 20 <= nPieceCalls)) ? 1 : 0;
+        result.nRandomPieces += (bRandom && bDense) ? 1 : 0;
         nPieceCalls = 0;
         nPieceGood = 0;
     };
@@ -1046,6 +1052,10 @@ static CODETEST _testCode(XPE *pPE, const HelperEvidence::SECTION &section, cons
 
         if (p[n] != 0xE8) {
             continue;
+        }
+
+        if (bLinux && (((n >= 1) && ((p[n - 1] & 0xC0) == 0x40)) || ((n >= 2) && ((p[n - 2] & 0xC7) == 0x44)))) {
+            continue;  // may be the offset of the instruction before
         }
 
         const qint64 nTarget = section.nRVA + n + 5 + (qint32)((quint32)p[n + 1] | ((quint32)p[n + 2] << 8) | ((quint32)p[n + 3] << 16) | ((quint32)p[n + 4] << 24));
@@ -1093,6 +1103,10 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
     if (!file.open(QIODevice::ReadOnly)) {
         result.sError = QString("Cannot open file: %1").arg(file.errorString());
         return result;
+    }
+
+    if (HelperElf::isElf(file.peek(4))) {
+        return _analyzeElf(&file, result);
     }
 
     XPE pe(&file);
@@ -2256,114 +2270,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         }
     }
 
-    // ---- ANTIANALYSIS: debugger, virtual machine and analysis-tool checks in the code, place by place (see
-    // HelperCodeChecks::confirm). Counted only when a second fact confirms the question: the code quits silently or mixes the
-    // answer into data, or the method has no ordinary use. Otherwise a debug helper (asks, then breaks into the debugger or
-    // reports it) or an unconfirmed question: listed, never counted (Windows' own DLLs read PEB.BeingDebugged to break into
-    // a debugger; installers ask whether they run in a virtual machine)
-    bool bCodeChecks = false;
-    {
-        // three families, each said on its own: a debugger, a virtual machine or sandbox, analysis tools
-        struct FAMILY {
-            QList<HelperCodeChecks::KIND> listKinds;
-            QString sId;
-            QString sTitle;
-            qint32 nWeight;
-            QString sQuestionsId;
-            QString sQuestionsTitle;
-        };
-
-        const QList<FAMILY> listFamilies = {
-            {{HelperCodeChecks::KIND_DEBUGGER_API, HelperCodeChecks::KIND_PEB_FLAG, HelperCodeChecks::KIND_TIMING, HelperCodeChecks::KIND_DEBUGGER_TRICK},
-             "antidebug_code", "Debugger checks in the code", 10, "antidebug_questions", "Debugger questions (not anti-debug)"},
-            {{HelperCodeChecks::KIND_VM}, "antivm_code", "Virtual machine checks in the code", 8, "antivm_questions", "Virtual machine questions (not anti-VM)"},
-            {{HelperCodeChecks::KIND_TOOL}, "analysis_tools", "Looks for analysis tools", 8, "analysis_tools_questions", "Analysis tool names (not confirmed)"},
-        };
-
-        for (const FAMILY &family : listFamilies) {
-            QList<HelperCodeChecks::SITE> listFamilySites;
-
-            for (const HelperCodeChecks::SITE &site : listCodeSites) {
-                if (family.listKinds.contains(site.kind)) {
-                    listFamilySites.append(site);
-                }
-            }
-
-            QStringList listConfirmed;
-            QStringList listHelpers;
-            QStringList listUnconfirmed;
-            HelperCodeChecks::SITE firstConfirmed = {};
-            HelperCodeChecks::SITE firstOther = {};
-
-            for (const QList<HelperCodeChecks::SITE> &listPlace : HelperCodeChecks::places(listFamilySites, N_CHECK_GROUP)) {
-                const HelperCodeChecks::CONFIRMATION confirmation = HelperCodeChecks::confirm(listPlace);
-
-                if (confirmation.level == HelperCodeChecks::LEVEL_NONE) {
-                    continue;
-                }
-
-                QStringList listWhat;
-
-                for (const HelperCodeChecks::SITE &site : listPlace) {
-                    if (!listWhat.contains(site.sWhat)) {
-                        listWhat.append(site.sWhat);
-                    }
-                }
-
-                const QString sAddress = _hex(listPlace.first().nAddress);
-
-                if (confirmation.level == HelperCodeChecks::LEVEL_CONFIRMED) {
-                    bool bOnLoad = false;
-
-                    for (const HelperCodeChecks::SITE &site : listPlace) {
-                        bOnLoad = bOnLoad || setEntryReach.contains(site.nAddress);
-                    }
-
-                    // a program's main always runs from the entry point; for a DLL it says the check runs on LoadLibrary
-                    firstConfirmed = listConfirmed.isEmpty() ? listPlace.first() : firstConfirmed;
-                    listConfirmed.append(QString("%1: %2%3").arg(sAddress, confirmation.listConfirmed.join(", "),
-                                                                  !bOnLoad ? QString() : result.bIsNET ? QString(" (runs first)") : result.bIsDll ? QString(" (runs when the DLL is loaded)") : QString()));
-                } else {
-                    firstOther = (listHelpers.isEmpty() && listUnconfirmed.isEmpty()) ? listPlace.first() : firstOther;
-
-                    if (confirmation.level == HelperCodeChecks::LEVEL_HELPER) {
-                        listHelpers.append(QString("%1: %2").arg(sAddress, confirmation.sHelper));
-                    } else {
-                        listUnconfirmed.append(QString("%1: %2").arg(sAddress, listWhat.join(", ")));
-                    }
-                }
-            }
-
-            auto places = [](const QStringList &listPlaces) {
-                return listPlaces.mid(0, 4).join("; ") + ((listPlaces.count() > 4) ? QString("; ... (%1 places)").arg(listPlaces.count()) : QString());
-            };
-
-            // the import-based anti-debug guess is left out once the code itself has been judged
-            if (family.sId == QString("antidebug_code")) {
-                bCodeChecks = !listConfirmed.isEmpty() || !listHelpers.isEmpty() || !listUnconfirmed.isEmpty();
-            }
-
-            if (!listConfirmed.isEmpty()) {
-                _addIndicator(&result, family.sId, CATEGORY_ANTIANALYSIS, SEVERITY_MEDIUM, family.nWeight, family.sTitle, places(listConfirmed), LOCATION_DISASM,
-                              firstConfirmed.nOffset, 0, firstConfirmed.nAddress);
-            }
-
-            if (!listHelpers.isEmpty() || !listUnconfirmed.isEmpty()) {
-                QStringList listParts;
-
-                if (!listHelpers.isEmpty()) {
-                    listParts.append(QString("debug helpers: %1").arg(places(listHelpers)));
-                }
-
-                if (!listUnconfirmed.isEmpty()) {
-                    listParts.append(QString("not confirmed: %1").arg(places(listUnconfirmed)));
-                }
-
-                _addIndicator(&result, family.sQuestionsId, CATEGORY_INFO, SEVERITY_INFO, 0, family.sQuestionsTitle, listParts.join(" | "), LOCATION_DISASM,
-                              firstOther.nOffset, 0, firstOther.nAddress);
-            }
-        }
-    }
+    const bool bCodeChecks = _addCodeChecks(&result, listCodeSites, setEntryReach);
 
     // ---- OBFUSCATION: functions looked up by a number instead of their name (nothing in the imports, no name in the file)
     if (byNumber.nNumbers >= 3) {
@@ -2753,16 +2660,136 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         }
     }
 
-    // ---- rank and score
-    std::stable_sort(result.listIndicators.begin(), result.listIndicators.end(), [](const INDICATOR &indicator1, const INDICATOR &indicator2) {
+    _rankAndScore(&result);
+
+    return result;
+}
+
+bool HelperEvidence::_addCodeChecks(RESULT *pResult, const QList<HelperCodeChecks::SITE> &listCodeSites, const QSet<XADDR> &setEntryReach)
+{
+    // ---- ANTIANALYSIS: debugger, virtual machine and analysis-tool checks in the code, place by place (see
+    // HelperCodeChecks::confirm). Counted only when a second fact confirms the question: the code quits silently or mixes the
+    // answer into data, or the method has no ordinary use. Otherwise a debug helper (asks, then breaks into the debugger or
+    // reports it) or an unconfirmed question: listed, never counted (Windows' own DLLs read PEB.BeingDebugged to break into
+    // a debugger; installers ask whether they run in a virtual machine)
+    bool bCodeChecks = false;
+    {
+        // three families, each said on its own: a debugger, a virtual machine or sandbox, analysis tools
+        struct FAMILY {
+            QList<HelperCodeChecks::KIND> listKinds;
+            QString sId;
+            QString sTitle;
+            qint32 nWeight;
+            QString sQuestionsId;
+            QString sQuestionsTitle;
+        };
+
+        const QList<FAMILY> listFamilies = {
+            {{HelperCodeChecks::KIND_DEBUGGER_API, HelperCodeChecks::KIND_PEB_FLAG, HelperCodeChecks::KIND_TIMING, HelperCodeChecks::KIND_DEBUGGER_TRICK},
+             "antidebug_code", "Debugger checks in the code", 10, "antidebug_questions", "Debugger questions (not anti-debug)"},
+            {{HelperCodeChecks::KIND_VM}, "antivm_code", "Virtual machine checks in the code", 8, "antivm_questions", "Virtual machine questions (not anti-VM)"},
+            {{HelperCodeChecks::KIND_TOOL}, "analysis_tools", "Looks for analysis tools", 8, "analysis_tools_questions", "Analysis tool names (not confirmed)"},
+        };
+
+        for (const FAMILY &family : listFamilies) {
+            QList<HelperCodeChecks::SITE> listFamilySites;
+
+            for (const HelperCodeChecks::SITE &site : listCodeSites) {
+                if (family.listKinds.contains(site.kind)) {
+                    listFamilySites.append(site);
+                }
+            }
+
+            QStringList listConfirmed;
+            QStringList listHelpers;
+            QStringList listUnconfirmed;
+            HelperCodeChecks::SITE firstConfirmed = {};
+            HelperCodeChecks::SITE firstOther = {};
+
+            for (const QList<HelperCodeChecks::SITE> &listPlace : HelperCodeChecks::places(listFamilySites, N_CHECK_GROUP)) {
+                const HelperCodeChecks::CONFIRMATION confirmation = HelperCodeChecks::confirm(listPlace);
+
+                if (confirmation.level == HelperCodeChecks::LEVEL_NONE) {
+                    continue;
+                }
+
+                QStringList listWhat;
+
+                for (const HelperCodeChecks::SITE &site : listPlace) {
+                    if (!listWhat.contains(site.sWhat)) {
+                        listWhat.append(site.sWhat);
+                    }
+                }
+
+                const QString sAddress = _hex(listPlace.first().nAddress);
+
+                if (confirmation.level == HelperCodeChecks::LEVEL_CONFIRMED) {
+                    bool bOnLoad = false;
+
+                    for (const HelperCodeChecks::SITE &site : listPlace) {
+                        bOnLoad = bOnLoad || setEntryReach.contains(site.nAddress);
+                    }
+
+                    // a program's main always runs from the entry point; for a DLL it says the check runs on LoadLibrary
+                    firstConfirmed = listConfirmed.isEmpty() ? listPlace.first() : firstConfirmed;
+                    listConfirmed.append(QString("%1: %2%3").arg(sAddress, confirmation.listConfirmed.join(", "),
+                                                                  !bOnLoad ? QString() : pResult->bIsNET ? QString(" (runs first)") : pResult->bIsDll ? QString(" (runs when the DLL is loaded)") : QString()));
+                } else {
+                    firstOther = (listHelpers.isEmpty() && listUnconfirmed.isEmpty()) ? listPlace.first() : firstOther;
+
+                    if (confirmation.level == HelperCodeChecks::LEVEL_HELPER) {
+                        listHelpers.append(QString("%1: %2").arg(sAddress, confirmation.sHelper));
+                    } else {
+                        listUnconfirmed.append(QString("%1: %2").arg(sAddress, listWhat.join(", ")));
+                    }
+                }
+            }
+
+            auto places = [](const QStringList &listPlaces) {
+                return listPlaces.mid(0, 4).join("; ") + ((listPlaces.count() > 4) ? QString("; ... (%1 places)").arg(listPlaces.count()) : QString());
+            };
+
+            // the import-based anti-debug guess is left out once the code itself has been judged
+            if (family.sId == QString("antidebug_code")) {
+                bCodeChecks = !listConfirmed.isEmpty() || !listHelpers.isEmpty() || !listUnconfirmed.isEmpty();
+            }
+
+            if (!listConfirmed.isEmpty()) {
+                _addIndicator(pResult, family.sId, CATEGORY_ANTIANALYSIS, SEVERITY_MEDIUM, family.nWeight, family.sTitle, places(listConfirmed), LOCATION_DISASM,
+                              firstConfirmed.nOffset, 0, firstConfirmed.nAddress);
+            }
+
+            if (!listHelpers.isEmpty() || !listUnconfirmed.isEmpty()) {
+                QStringList listParts;
+
+                if (!listHelpers.isEmpty()) {
+                    listParts.append(QString("debug helpers: %1").arg(places(listHelpers)));
+                }
+
+                if (!listUnconfirmed.isEmpty()) {
+                    listParts.append(QString("not confirmed: %1").arg(places(listUnconfirmed)));
+                }
+
+                _addIndicator(pResult, family.sQuestionsId, CATEGORY_INFO, SEVERITY_INFO, 0, family.sQuestionsTitle, listParts.join(" | "), LOCATION_DISASM,
+                              firstOther.nOffset, 0, firstOther.nAddress);
+            }
+        }
+    }
+
+    return bCodeChecks;
+}
+
+void HelperEvidence::_rankAndScore(RESULT *pResult)
+{
+    std::stable_sort(pResult->listIndicators.begin(), pResult->listIndicators.end(), [](const INDICATOR &indicator1, const INDICATOR &indicator2) {
         return indicator1.nWeight > indicator2.nWeight;
     });
 
     qint32 nPacking = 0;
     qint32 nObfuscation = 0;
 
-    for (qint32 i = 0; i < result.listIndicators.count(); i++) {
-        const INDICATOR &indicator = result.listIndicators.at(i);
+    for (qint32 i = 0; i < pResult->listIndicators.count(); i++) {
+        const INDICATOR &indicator = pResult->listIndicators.at(i);
 
         if (indicator.category == CATEGORY_PACKING) {
             nPacking += indicator.nWeight;
@@ -2771,10 +2798,325 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         }
     }
 
-    result.nPackingScore = qMin(nPacking, 100);
-    result.nObfuscationScore = qMin(nObfuscation, 100);
+    pResult->nPackingScore = qMin(nPacking, 100);
+    pResult->nObfuscationScore = qMin(nObfuscation, 100);
+}
+
+HelperEvidence::RESULT HelperEvidence::_analyzeElf(QFile *pFile, RESULT result)
+{
+    const qint64 nFileSize = pFile->size();
+    uchar *pMap = pFile->map(0, nFileSize);
+
+    if (!pMap) {
+        result.sError = "Cannot read the file";
+        return result;
+    }
+
+    const QByteArray baFile = QByteArray::fromRawData((const char *)pMap, nFileSize);
+    const HelperElf::RESULT elf = HelperElf::parse(baFile);
+
+    if (!elf.bIsValid) {
+        result.sError = elf.sError;
+        pFile->unmap(pMap);
+        return result;
+    }
+
+    XBinary binary(pFile);
+    result.bIsValid = true;
+    result.bIsElf = true;
+    result.nFileSize = nFileSize;
+    result.bIs64 = elf.bIs64;
+    result.bIsDll = elf.bLibrary;
+    result.sMachine = elf.sMachine;
+    result.bFollowsCode = elf.bIsX86;
+    result.nImageBase = elf.nBase;
+    result.nHeadersSize = elf.bIs64 ? 64 : 52;
+    result.nImportLibraries = elf.listLibraries.count();
+    result.nImportFunctions = elf.setImports.count();
+    result.listNotableImports = _presentFunctions(elf.setImports, {"ptrace", "prctl", "mprotect", "dlopen", "dlsym", "memfd_create", "execve", "system", "getppid"});
+
+    // ---- entry point
+    if (elf.nEntry) {
+        result.nEntryPointAddress = elf.nEntry;
+        result.nEntryPointRVA = (qint64)(elf.nEntry - elf.nBase);
+        result.nEntryPointOffset = HelperElf::toOffset(elf, elf.nEntry);
+
+        if (result.nEntryPointOffset != -1) {
+            result.baEntryPointBytes = QByteArray(baFile.constData() + result.nEntryPointOffset, (qsizetype)qMin<qint64>(N_EP_BYTES, nFileSize - result.nEntryPointOffset));
+        }
+    }
+
+    // ---- layout: the sections, or the loaded segments when the section table is missing or does not cover the entry point
+    QList<SECTION> listReal;
+
+    auto add = [&](const QString &sName, qint64 nOffset, qint64 nFile, XADDR nAddress, qint64 nMemory, bool bLoaded, bool bRead, bool bWrite, bool bExecute) {
+        SECTION section = {};
+        section.nIndex = listReal.count();
+        section.sName = sName;
+        section.nRawOffset = nOffset;
+        section.nRawSize = nFile;
+        section.nRVA = bLoaded ? (qint64)(nAddress - elf.nBase) : -1;
+        section.nVirtualSize = bLoaded ? nMemory : -1;
+        section.bRead = bRead;
+        section.bWrite = bWrite;
+        section.bExecute = bExecute;
+        section.bContainsEntryPoint = bLoaded && elf.nEntry && (elf.nEntry >= nAddress) && (elf.nEntry - nAddress < (XADDR)qMax(nMemory, nFile));
+        section.dEntropy = _getEntropy(&binary, nOffset, nFile);
+
+        if (section.bContainsEntryPoint && (result.nEntryPointSection == -1)) {
+            result.nEntryPointSection = section.nIndex;
+        }
+
+        listReal.append(section);
+    };
+
+    bool bSections = false;
+
+    for (const HelperElf::SECTION &section : elf.listSections) {
+        bSections = bSections || (section.bLoaded && section.bExecute && (elf.bLibrary || ((elf.nEntry >= section.nAddress) && (elf.nEntry - section.nAddress < (XADDR)section.nFileSize))));
+    }
+
+    if (bSections) {
+        for (const HelperElf::SECTION &section : elf.listSections) {
+            if (section.nSize > 0) {
+                add(section.sName, section.nOffset, section.nFileSize, section.nAddress, section.nSize, section.bLoaded, section.bLoaded, section.bWrite, section.bExecute);
+            }
+        }
+    } else {
+        for (const HelperElf::SEGMENT &segment : elf.listSegments) {
+            add(QString("Segment %1").arg(listReal.count() + 1), segment.nOffset, segment.nFileSize, segment.nAddress, segment.nMemorySize, true, segment.bRead, segment.bWrite,
+                segment.bExecute);
+        }
+    }
+
+    if ((elf.nEnd > 0) && (nFileSize - elf.nEnd > 0)) {
+        result.nOverlayOffset = elf.nEnd;
+        result.nOverlaySize = nFileSize - elf.nEnd;
+    }
+
+    {
+        SECTION headers = {};
+        headers.nIndex = -1;
+        headers.sName = "Headers";
+        headers.nRawSize = result.nHeadersSize;
+        headers.nRVA = -1;
+        headers.nVirtualSize = -1;
+        headers.dEntropy = _getEntropy(&binary, 0, result.nHeadersSize);
+
+        QList<SECTION> listOrdered = listReal;
+        std::stable_sort(listOrdered.begin(), listOrdered.end(), [](const SECTION &a, const SECTION &b) { return a.nRawOffset < b.nRawOffset; });
+        result.listSections.append(headers);
+        result.listSections.append(listOrdered);
+
+        if (result.nOverlayOffset != -1) {
+            SECTION overlay = {};
+            overlay.nIndex = -1;
+            overlay.sName = "Overlay";
+            overlay.nRawOffset = result.nOverlayOffset;
+            overlay.nRawSize = result.nOverlaySize;
+            overlay.nRVA = -1;
+            overlay.nVirtualSize = -1;
+            overlay.dEntropy = _getEntropy(&binary, result.nOverlayOffset, result.nOverlaySize);
+            result.listSections.append(overlay);
+        }
+    }
+
+    result.dFileEntropy = binary.getBinaryStatus(XBinary::BSTATUS_ENTROPY, 0, -1, nullptr);
+
+    // ---- strings: as for PE files (terminated runs of 5 characters, or runs of 16)
+    {
+        qint64 nScanned = 0;
+
+        for (const SECTION &section : listReal) {
+            const qint64 nSize = qMin(section.nRawSize, N_STRINGS_SCAN_MAX - nScanned);
+            const char *pData = baFile.constData() + section.nRawOffset;
+            qint32 nRun = 0;
+
+            for (qint64 i = 0; i < nSize; i++) {
+                if (((quint8)pData[i] >= 0x20) && ((quint8)pData[i] <= 0x7E)) {
+                    nRun++;
+                } else {
+                    result.nStringCount += ((nRun >= 16) || ((nRun >= 5) && (pData[i] == 0))) ? 1 : 0;
+                    nRun = 0;
+                }
+            }
+
+            nScanned += nSize;
+        }
+
+        result.dStringDensity = (nScanned > 0) ? ((double)result.nStringCount / ((double)nScanned / 1024.0)) : 0;
+    }
+
+    // ---- is the code readable (x86 and x86-64)
+    qint32 nTested = 0;
+    bool bAllReadable = true;
+    QStringList listTests;
+
+    for (const SECTION &section : listReal) {
+        if (!section.bExecute || (section.nRawSize < N_ENTROPY_MIN_SIZE)) {
+            continue;
+        }
+
+        const QString sWhere = QString("%1: %2, entropy %3").arg(_sectionLabel(section), _rawRangeToString(section), _entropyToString(section.dEntropy));
+
+        if (!elf.bIsX86) {
+            if (section.dEntropy >= D_ENTROPY_RESOURCES) {
+                result.bCodeUnreadable = true;
+                _addIndicator(&result, "high_entropy_section", CATEGORY_PACKING, SEVERITY_HIGH, 50, QString("Code is not readable: %1").arg(_sectionLabel(section)),
+                              sWhere + ": compressed or encrypted code", LOCATION_HEX, section.nRawOffset, section.nRawSize);
+            }
+
+            continue;
+        }
+
+        const CODETEST test = _testCode(&binary, section, listReal, true);
+        listTests.append(QString("%1: %2 of %3").arg(_sectionLabel(section)).arg(test.nGood).arg(test.nCalls));
+        const bool bKey = test.nKey || !test.baLongKey.isEmpty();
+        const bool bPartly = ((test.nRandomPieces >= 3) && (test.nRandomPieces >= D_CODE_PARTLY_UNREADABLE * test.nPieces)) ||
+                             ((test.nDensePieces >= 4) && (test.denseShare() >= D_CODE_PARTLY_RANDOM)) ||
+                             ((test.nDensePieces >= 2) && (test.denseShare() >= D_CODE_PARTLY_UNREADABLE));
+
+        if (bKey) {
+            result.bCodeUnreadable = true;
+            _addIndicator(&result, "code_one_byte_key", CATEGORY_PACKING, SEVERITY_HIGH, 50, QString("Code is encrypted with a %1-byte key").arg(test.nKey ? 1 : test.baLongKey.size()),
+                          QString("%1: %2 %3").arg(_sectionLabel(section), (test.nKey && test.bKeyIsAdd) ? QString("sub") : QString("xor"),
+                                                 test.nKey ? QString::number(test.nKey, 16).toUpper().rightJustified(2, QChar('0')) : QString(test.baLongKey.toHex(' ').toUpper())),
+                          LOCATION_HEX, section.nRawOffset, section.nRawSize);
+        } else if ((test.nCalls >= N_CODE_MIN_CALLS) && (test.share() < D_CODE_UNREADABLE) && (section.dEntropy >= D_ENTROPY_HIGH)) {
+            result.bCodeUnreadable = true;
+            _addIndicator(&result, "code_not_readable", CATEGORY_PACKING, SEVERITY_HIGH, (test.nCalls >= 40) ? 50 : 30, "Code is not readable",
+                          QString("%1; %2 of %3 call instructions lead into the program's own code").arg(sWhere).arg(test.nGood).arg(test.nCalls), LOCATION_HEX, section.nRawOffset,
+                          section.nRawSize);
+        } else if (bPartly) {
+            bAllReadable = false;
+            _addIndicator(&result, "code_partly_not_readable", CATEGORY_PACKING, SEVERITY_HIGH, 30, "Part of the code is not readable", sWhere, LOCATION_HEX, section.nRawOffset,
+                          section.nRawSize);
+        } else if (section.dEntropy >= D_ENTROPY_HIGH) {
+            bAllReadable = false;
+            _addIndicator(&result, "high_entropy_section", CATEGORY_PACKING, SEVERITY_HIGH, 20, QString("High entropy: %1").arg(_sectionLabel(section)), sWhere, LOCATION_HEX,
+                          section.nRawOffset, section.nRawSize);
+        }
+
+        if (test.nCalls >= N_CODE_MIN_CALLS) {
+            nTested++;
+            bAllReadable = bAllReadable && (test.share() >= D_CODE_READABLE);
+        }
+    }
+
+    result.bCodeReadable = (nTested > 0) && bAllReadable && !result.bCodeUnreadable;
+
+    if (!listTests.isEmpty()) {
+        _addIndicator(&result, "code_test", CATEGORY_INFO, SEVERITY_INFO, 0,
+                      result.bCodeUnreadable ? "Code test: not readable" : (result.bCodeReadable ? "Code test: readable" : "Code test: unclear"),
+                      QString("Call instructions that lead into the program's own code: %1").arg(listTests.join(", ")));
+    }
+
+    // ---- UPX leaves its mark behind the ELF header and at the end of the file
+    {
+        const qint64 nFirst = baFile.left(0x400).indexOf("UPX!");
+        const qint64 nLast = baFile.right(0x40).indexOf("UPX!");
+
+        if ((nFirst != -1) || (nLast != -1)) {
+            const qint64 nMark = (nFirst != -1) ? nFirst : (nFileSize - qMin<qint64>(0x40, nFileSize) + nLast);
+            _addIndicator(&result, "upx_mark", CATEGORY_PACKING, SEVERITY_HIGH, 30, "UPX mark", QString("\"UPX!\" at %1").arg(_hex(nMark)), LOCATION_HEX, nMark, 4);
+        }
+    }
+
+    // ---- data that looks encrypted
+    for (const SECTION &section : listReal) {
+        // debug information and .gnu_debugdata are compressed in many ordinary programs, and never loaded; the lookup
+        // table for function names (.gnu.hash) is made of hashes
+        if (section.bExecute || (section.nRVA == -1) || (section.nRawSize < N_ENTROPY_MIN_SIZE) || (section.sName == QString(".gnu.hash"))) {
+            continue;
+        }
+
+        const QByteArray baData(baFile.constData() + section.nRawOffset, (qsizetype)qMin(section.nRawSize, N_RANDOM_SCAN_MAX));
+        qint64 nBlobOffset = 0;
+        const qint64 nBlob = _largestBlob(_randomBlobs(baData), &nBlobOffset);
+
+        if (nBlob >= N_NATIVE_RANDOM_BLOB) {
+            _addIndicator(&result, "encrypted_data", CATEGORY_OBFUSCATION, SEVERITY_MEDIUM, 10, "Encrypted or compressed data",
+                          QString("%1: %2 KB at %3").arg(_sectionLabel(section)).arg(nBlob / 1024).arg(_hex(section.nRawOffset + nBlobOffset)), LOCATION_HEX,
+                          section.nRawOffset + nBlobOffset, nBlob);
+            break;
+        }
+    }
+
+    // ---- layout signs
+    for (const HelperElf::SEGMENT &segment : elf.listSegments) {
+        if (segment.bWrite && segment.bExecute) {
+            const bool bEntry = elf.nEntry && (elf.nEntry >= segment.nAddress) && (elf.nEntry - segment.nAddress < (XADDR)segment.nMemorySize);
+            _addIndicator(&result, "rwx_section", CATEGORY_PACKING, SEVERITY_MEDIUM, 10, "Writable and executable memory",
+                          QString("Segment at %1%2").arg(_hex(segment.nAddress), bEntry ? QString(", with the entry point") : QString()), LOCATION_HEX, segment.nOffset, segment.nFileSize);
+            break;
+        }
+    }
+
+    if (elf.nEntry && (result.nEntryPointOffset == -1)) {
+        _addIndicator(&result, "ep_not_in_file", CATEGORY_PACKING, SEVERITY_HIGH, 15, "Entry point is not in the file", QString("Entry point %1").arg(_hex(elf.nEntry)));
+    }
+
+    if (elf.bSectionsBroken) {
+        _addIndicator(&result, "sections_broken", CATEGORY_ANTIANALYSIS, SEVERITY_MEDIUM, 10, "Broken section table", "It points outside the file: disassemblers stumble over it, Linux ignores it");
+    } else if (elf.bSectionsMissing) {
+        _addIndicator(&result, "sections_missing", CATEGORY_PACKING, SEVERITY_LOW, 5, "No section table", "Removed, or never written (packers, small hand-made programs)");
+    }
+
+    if (result.nOverlayOffset != -1) {
+        const double dOverlay = result.listSections.last().dEntropy;
+        const bool bDense = (dOverlay >= D_ENTROPY_RESOURCES) && (result.nOverlaySize >= 0x1000);
+        _addIndicator(&result, bDense ? "overlay_high_entropy" : "overlay", bDense ? CATEGORY_PACKING : CATEGORY_INFO, bDense ? SEVERITY_LOW : SEVERITY_INFO, bDense ? 5 : 0,
+                      "Data after the image", QString("%1 bytes at %2, entropy %3").arg(result.nOverlaySize).arg(_hex(result.nOverlayOffset), _entropyToString(dOverlay)), LOCATION_HEX,
+                      result.nOverlayOffset, result.nOverlaySize);
+    }
+
+    if (!elf.bDynamic) {
+        _addIndicator(&result, "static_program", CATEGORY_INFO, SEVERITY_INFO, 0, "Uses no shared libraries", "Everything it needs is in the file");
+    }
+
+    if (!elf.bSymbols && !elf.bSectionsMissing) {
+        _addIndicator(&result, "stripped", CATEGORY_INFO, SEVERITY_INFO, 0, "No symbols", "The names of its own functions were removed");
+    }
+
+    // ---- what the code asks for
+    if (elf.bIsX86) {
+        const QList<HelperCodeChecks::SITE> listSites = HelperCodeChecks::find(HelperCodeChecks::read(elf, baFile, N_CODE_CHECKS_MAX));
+        _addCodeChecks(&result, listSites, QSet<XADDR>());
+
+        for (const HelperCodeChecks::SITE &site : listSites) {
+            if ((site.kind == HelperCodeChecks::KIND_PROTECT) && (site.nProtect != -1) && ((site.nProtect & 6) == 6)) {
+                _addIndicator(&result, "memory_protect", CATEGORY_OBFUSCATION, SEVERITY_LOW, 3, "Makes memory writable and executable",
+                              QString("%1: %2 (self-modifying code, code decrypted at run time, or a JIT)").arg(_hex(site.nAddress), site.sWhat), LOCATION_DISASM, site.nOffset, 0, site.nAddress);
+                break;
+            }
+        }
+    } else {
+        // the code of other processors is not followed: only what the names tell
+        QStringList listHints = _presentFunctions(elf.setImports, {"ptrace"});
+
+        if (baFile.contains("TracerPid")) {
+            listHints.append("TracerPid");
+        }
+
+        if (!listHints.isEmpty()) {
+            _addIndicator(&result, "antidebug_imports", CATEGORY_ANTIANALYSIS, SEVERITY_LOW, 4, "Debugger check possible",
+                          QString("%1 (%2 code is not followed)").arg(listHints.join(", "), elf.sMachine));
+        }
+    }
+
+    pFile->unmap(pMap);
+    _rankAndScore(&result);
 
     return result;
+}
+
+QString HelperEvidence::formatToString(const RESULT &evidence)
+{
+    if (evidence.bIsElf) {
+        return QString("%1 %2 (%3)").arg(evidence.bIs64 ? "ELF64" : "ELF32", evidence.bIsDll ? "library" : "program", evidence.sMachine);
+    }
+
+    return QString("%1 %2").arg(evidence.bIs64 ? "PE64" : "PE32", evidence.bIsDll ? "DLL" : "EXE");
 }
 
 QString HelperEvidence::severityToString(SEVERITY severity)

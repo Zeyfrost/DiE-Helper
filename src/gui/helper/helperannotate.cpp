@@ -8,6 +8,7 @@
 #include <QMap>
 #include <QSet>
 
+#include "helperelf.h"
 #include "xpe.h"
 
 static const qint32 N_ENTRY_BYTES = 16;      // bytes at the entry point the scripts compare before changing anything
@@ -24,6 +25,46 @@ bool HelperAnnotate::readHeader(const QString &sFileName, INPUT *pInput, QString
         return false;
     }
 
+    pInput->sFileName = sFileName;
+    pInput->baEntryBytes.clear();
+    pInput->listTlsRVAs.clear();
+    pInput->nMainRVA = 0;
+    pInput->bIsElf = HelperElf::isElf(file.peek(4));
+
+    if (pInput->bIsElf) {
+        const QByteArray baFile = file.readAll();
+        const HelperElf::RESULT elf = HelperElf::parse(baFile);
+
+        if (!elf.bIsValid) {
+            *psError = elf.sError;
+            return false;
+        }
+
+        XADDR nEnd = elf.nBase;
+
+        for (const HelperElf::SEGMENT &segment : elf.listSegments) {
+            nEnd = qMax(nEnd, segment.nAddress + (XADDR)qMax(segment.nMemorySize, segment.nFileSize));
+        }
+
+        auto toRva = [&](XADDR nAddress) { return ((nAddress > elf.nBase) && (nAddress < nEnd)) ? (quint32)(nAddress - elf.nBase) : 0; };
+
+        pInput->bIs64 = elf.bIs64;
+        pInput->nImageBase = elf.nBase;
+        pInput->nSizeOfImage = (quint32)qMin<XADDR>(nEnd - elf.nBase, 0xFFFFFFFF);
+        pInput->nEntryPointRVA = toRva(elf.nEntry);
+        pInput->nMainRVA = toRva(elf.nMain);
+
+        const qint64 nOffset = pInput->nEntryPointRVA ? HelperElf::toOffset(elf, elf.nEntry) : -1;
+
+        if (nOffset >= 0) {
+            pInput->baEntryBytes = baFile.mid(nOffset, N_ENTRY_BYTES);
+        }
+
+        pInput->listCodeChecks = elf.bIsX86 ? HelperCodeChecks::find(HelperCodeChecks::read(elf, baFile, N_CODE_CHECKS_MAX)) : QList<HelperCodeChecks::SITE>();
+
+        return true;
+    }
+
     XPE pe(&file);
 
     if (!pe.isValid()) {
@@ -33,13 +74,10 @@ bool HelperAnnotate::readHeader(const QString &sFileName, INPUT *pInput, QString
 
     XBinary::_MEMORY_MAP memoryMap = pe.getMemoryMap();
 
-    pInput->sFileName = sFileName;
     pInput->bIs64 = pe.is64();
     pInput->nImageBase = pe.getOptionalHeader_ImageBase();
     pInput->nSizeOfImage = pe.getOptionalHeader_SizeOfImage();
     pInput->nEntryPointRVA = pe.getOptionalHeader_AddressOfEntryPoint();
-    pInput->baEntryBytes.clear();
-    pInput->listTlsRVAs.clear();
 
     if (pInput->nEntryPointRVA) {
         qint64 nOffset = XBinary::relAddressToOffset(&memoryMap, pInput->nEntryPointRVA);
@@ -84,8 +122,8 @@ HelperAnnotate::INPUT HelperAnnotate::collect(const QString &sFileName, QStringL
         pListLog->append(tr("Strings: %1").arg(strings.sError));
     }
 
-    if (!XBinary::isPdStructNotCanceled(pPdStruct)) {
-        return result;
+    if (result.bIsElf || !XBinary::isPdStructNotCanceled(pPdStruct)) {
+        return result;  // API hashes and the library signatures are for Windows programs
     }
 
     HelperApiHash::RESULT hashes = HelperApiHash::scan(sFileName, pPdStruct);
@@ -213,6 +251,12 @@ QList<HelperAnnotate::ANNOTATION> HelperAnnotate::build(const INPUT &input, qint
 
     if (input.nEntryPointRVA && (input.nEntryPointRVA < input.nSizeOfImage)) {
         addComment(&at(input.nEntryPointRVA), tr("entry point"));
+    }
+
+    if (input.nMainRVA) {
+        ANNOTATION &annotation = at(input.nMainRVA);
+        setLabel(&annotation, QString("main"), true);
+        addComment(&annotation, tr("main(): the program's own code starts here"));
     }
 
     for (qint32 i = 0; i < input.listTlsRVAs.count(); i++) {
@@ -408,9 +452,16 @@ static QString _header(const HelperAnnotate::INPUT &input, const QList<HelperAnn
 
     QString sResult;
     sResult += QString("# DiE-Helper annotations for %1, made %2 (UTC).\n").arg(_asciiOnly(QFileInfo(input.sFileName).fileName()), QDateTime::currentDateTimeUtc().toString("yyyy-MM-dd HH:mm"));
-    sResult += QString("# %1 name(s) and %2 comment(s) for %3: library functions, recovered strings, API hashes,\n").arg(nLabels).arg(nComments).arg(sTool);
-    sResult += "# GetProcAddress / LoadLibrary arguments, debugger checks, VirtualProtect calls, the entry point and TLS callbacks,\n";
-    sResult += "# all found statically by DiE-Helper.\n";
+
+    if (input.bIsElf) {
+        sResult += QString("# %1 name(s) and %2 comment(s) for %3: main(), recovered strings, debugger checks, mprotect calls and the entry\n").arg(nLabels).arg(nComments).arg(sTool);
+        sResult += "# point, all found statically by DiE-Helper.\n";
+    } else {
+        sResult += QString("# %1 name(s) and %2 comment(s) for %3: library functions, recovered strings, API hashes,\n").arg(nLabels).arg(nComments).arg(sTool);
+        sResult += "# GetProcAddress / LoadLibrary arguments, debugger checks, VirtualProtect calls, the entry point and TLS callbacks,\n";
+        sResult += "# all found statically by DiE-Helper.\n";
+    }
+
     sResult += "# The script only adds names and comments to the database; it never changes bytes. It keeps names that are\n";
     sResult += "# already there (yours, or the tool's own library names) and adds the Helper's name as a comment instead.\n";
     sResult += "# Addresses are relative to the image base, so it fits any copy with the same layout (for example the\n";
@@ -618,7 +669,7 @@ HelperAnnotate::RESULT HelperAnnotate::write(const INPUT &input, const QString &
     RESULT result = {};
 
     if (input.sFileName.isEmpty() || !input.nSizeOfImage) {
-        result.sError = tr("No PE header was read for the scripts.");
+        result.sError = tr("No file header was read for the scripts.");
         return result;
     }
 

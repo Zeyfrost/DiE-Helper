@@ -643,6 +643,27 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
     m_original.evidence = evidence;
     m_original.listRecords = listRecords;
     m_original.verdict = HelperVerdict::compute(evidence, listRecords);
+
+    if (evidence.bIsElf) {
+        // Linux programs are not unpacked: the plan looks at the program and documents it
+        m_original.bDatabaseLoaded = true;
+        m_data.current = m_original;
+        m_bIsValid = true;
+
+        if (!_isPacked(m_original)) {
+            if (m_options.bDecode) {
+                m_data.listSteps.append(_makeStep(KIND_DECODE, 0, tr("The quick checks cannot see strings built on the stack or encoded data; this scan can.")));
+                m_data.listSteps.last().sTitle = tr("Decode hidden strings");
+            }
+
+            m_data.listSteps.append(_makeStep(KIND_ANNOTATE, 0, tr("Brings the findings into a disassembler, where the program's code is actually read.")));
+        }
+
+        m_data.listSteps.append(_makeStep(KIND_REPORT, 0, tr("A record of what was found.")));
+        m_sHeadline = _isPacked(m_original) ? tr("Packed Linux program. It is not unpacked here.") : tr("Not packed.");
+        return;
+    }
+
     m_original.unpacker = HelperUnpacker::detect(sFileName);
     m_original.upx = HelperUpx::readPackHeader(sFileName);
     m_original.net = _probeNet(sFileName, evidence, listRecords);
@@ -1872,6 +1893,17 @@ void HelperAssistant::_runDecode(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
         pStep->listLog.append(tr("Strings: %1").arg(strings.sError));
     }
 
+    if (state.evidence.bIsElf) {
+        pStep->status = strings.bIsValid ? STEP_DONE : STEP_FAILED;
+        pStep->sResult = !strings.bIsValid ? strings.sError : nStrings ? tr("%1 hidden string(s) found; they are in the report.").arg(nStrings) : tr("No hidden strings found.");
+
+        for (qint32 i = 0; (i < strings.listRecords.count()) && (i < 15); i++) {
+            pStep->listLog.append(QString("%1: %2").arg(strings.listRecords.at(i).sMethod, strings.listRecords.at(i).sString));
+        }
+
+        return;
+    }
+
     HelperApiHash::RESULT hashes = HelperApiHash::scan(state.sFileName, pPdStruct);
     qint32 nHashes = 0;
     qint32 nCallSites = 0;
@@ -2476,6 +2508,10 @@ void HelperAssistant::_addRemainingClues()
     const STATE &state = m_data.current;
 
     if (_isPacked(state)) {
+        if (state.evidence.bIsElf && state.verdict.listNamedPackers.join(' ').contains("UPX", Qt::CaseInsensitive)) {
+            m_data.listWhatsLeft.append(tr("UPX's own \"upx -d\" also unpacks Linux programs: run it on a copy, then open the copy here."));
+        }
+
         return;  // the manual guide covers a still-packed file
     }
 
@@ -2502,7 +2538,8 @@ void HelperAssistant::_addRemainingClues()
         QString sAdvice;
 
         if ((indicator.sId == QString("antidebug_imports")) || (indicator.sId == QString("antidebug_code"))) {
-            sAdvice = tr("The program can still detect a debugger; the checks are in its code. When debugging it (in a VM), ScyllaHide hides the debugger.");
+            sAdvice = state.evidence.bIsElf ? tr("The program can still detect a debugger; the checks are in its code.")
+                                            : tr("The program can still detect a debugger; the checks are in its code. When debugging it (in a VM), ScyllaHide hides the debugger.");
         } else if (indicator.sId == QString("hidden_functions")) {
             sAdvice = tr("The API hashes table and the Ghidra script show the names that were found.");
         } else if (indicator.sId == QString("antivm_code")) {
@@ -2624,6 +2661,10 @@ void HelperAssistant::_runReport(STEP *pStep)
                                   tr("Entry point"), tr("TLS callbacks"), tr("File entropy"), tr("Size (bytes)")};
 
         for (qint32 i = 0; i < listFields.count(); i++) {
+            if ((i == 7) && before.evidence.bIsElf) {
+                continue;  // TLS callbacks are a Windows thing
+            }
+
             extra.listRows.append({listFields.at(i), describe(before, i), describe(after, i)});
         }
 

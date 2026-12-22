@@ -52,7 +52,7 @@ static QString _getFileType(const QString &sFileName, const HelperEvidence::RESU
         return XBinary::fileTypeIdToString(fileType);
     }
 
-    QString sResult = QString("%1 %2").arg(evidence.bIs64 ? "PE64" : "PE32", evidence.bIsDll ? "DLL" : "EXE");
+    QString sResult = HelperEvidence::formatToString(evidence);
 
     if (evidence.bIsNET) {
         sResult += QString(" (.NET)");
@@ -67,9 +67,10 @@ static QString _getFlags(const HelperEvidence::SECTION &section)
         return QString("-");
     }
 
-    return QString("%1%2%3 (0x%4)")
-        .arg(section.bRead ? "R" : "-", section.bWrite ? "W" : "-", section.bExecute ? "X" : "-")
-        .arg(QString::number(section.nCharacteristics, 16).toUpper(), 8, QChar('0'));
+    const QString sFlags = QString("%1%2%3").arg(section.bRead ? "R" : "-", section.bWrite ? "W" : "-", section.bExecute ? "X" : "-");
+
+    // ELF sections have no characteristics field
+    return section.nCharacteristics ? QString("%1 (0x%2)").arg(sFlags, QString::number(section.nCharacteristics, 16).toUpper().rightJustified(8, QChar('0'))) : sFlags;
 }
 
 static QString _getEntropy(double dEntropy)
@@ -163,7 +164,7 @@ static REPORT_CONTEXT _createContext(const QString &sFileName, const HelperEvide
     if (evidence.bIsValid) {
         result.sVerdict = result.verdict.sShort;
     } else {
-        result.sVerdict = evidence.sError.isEmpty() ? QString("n/a (not a PE file)") : QString("n/a (%1)").arg(evidence.sError);
+        result.sVerdict = evidence.sError.isEmpty() ? QString("n/a (not a Windows or Linux program)") : QString("n/a (%1)").arg(evidence.sError);
     }
 
     for (qint32 i = 0; i < listDetections.count(); i++) {
@@ -601,7 +602,8 @@ static QString _buildJson(const REPORT_CONTEXT &context, const HelperEvidence::R
         jsonFile["size"] = context.nFileSize;
         jsonFile["sha256"] = context.sSha256;
         jsonFile["type"] = context.sType;
-        jsonFile["isPE"] = evidence.bIsValid;
+        jsonFile["isPE"] = evidence.bIsValid && !evidence.bIsElf;
+        jsonFile["isELF"] = evidence.bIsValid && evidence.bIsElf;
 
         if (evidence.bIsValid) {
             jsonFile["is64"] = evidence.bIs64;

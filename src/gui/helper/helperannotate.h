@@ -27,6 +27,8 @@ public:
         XADDR nImageBase;
         quint32 nSizeOfImage;
         quint32 nEntryPointRVA;
+        quint32 nMainRVA;           // Linux: main(), found from the start code; 0 when not known
+        bool bIsElf;
         QByteArray baEntryBytes;    // the first bytes at the entry point: the scripts check them before changing anything
         QList<quint32> listTlsRVAs;
         QList<quint32> listStoppedTlsRVAs;  // callbacks of the original that a TLS step stopped (the code is still there)
@@ -55,7 +57,7 @@ public:
         QStringList listLog;
     };
 
-    // Header facts (image base, size, entry point and its bytes, TLS callbacks) and the code checks; false if not a PE
+    // Header facts (image base, size, entry point and its bytes, TLS callbacks) and the code checks; false if neither PE nor ELF
     static bool readHeader(const QString &sFileName, INPUT *pInput, QString *psError);
     // readHeader + strings, API hashes, library functions (for the Tools menu; the Assistant reuses its own results)
     static INPUT collect(const QString &sFileName, QStringList *pListLog, XBinary::PDSTRUCT *pPdStruct = nullptr);

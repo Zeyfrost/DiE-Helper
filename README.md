@@ -9,6 +9,7 @@ What it adds to DiE:
 - **Deobfuscation views**: recovered strings, API-hash resolution, and a .NET view for obfuscated names.
 - **.NET back to C#**: extracts what a .NET program carries (single-file bundles, Costura.Fody libraries, assemblies hidden in resources), writes a copy with readable names in place of scrambled ones and with its hidden strings decrypted, and decompiles it to a C# project with ILSpy's `ilspycmd` (metadata writer, renamer and string decryption adapted from [vmpeel](https://github.com/EGKrb/vmpeel)).
 - **Programs inside programs**: finds complete programs hidden in resources, data or the overlay (also XOR-ed or compressed) and saves them so that a click cannot start them; extracts the scripts of PyInstaller (Python), Electron (JavaScript) and AutoIt programs (AutoIt as `.au3` text; decompiler ported from [AutoIt-Ripper](https://github.com/nazywam/AutoIt-Ripper), MIT), and the files inside Inno Setup and NSIS installers, without installing anything.
+- **Linux programs (ELF)**: the Packing tab, debugger checks (x86/x64), hidden strings, Ghidra / IDA scripts and the report. Packed Linux programs are named, not unpacked.
 - **Library functions**: recognises the library code inside a program (Visual C++ runtime, zlib, OpenSSL, MinGW runtimes...) by signatures and names it, so the program's own code stands out (signature format and matching ported from [Sextant](https://github.com/EGKrb/sextant)).
 - **Tools**: PE edits on copies, HTML/Markdown/JSON reports, Ghidra / IDA scripts, a custom-signature maker, batch scanning, a mode without a window (`--assist`), and optional external tools (upx, de4dot).
 
@@ -168,7 +169,7 @@ Known limits:
 `die.exe --assist <file> --out <folder> [--plan] [--no-decode] [--tls neutralize|remove|leave]` runs the Unpack Assistant
 without a window, for scripts and tests. It analyses the file as the Packing tab does, runs every step into
 `<folder>\<name>.assistant` (`--plan` only plans) and prints a plain-text summary, also saved as `assist-summary.txt`.
-Exit code: 0 not packed, 2 still packed, 1 error (also for a file that is not a PE file).
+Exit code: 0 not packed, 2 still packed, 1 error (also for a file that is neither PE nor ELF).
 
 ### Hints file
 - `helper/hints.json` is installed as `<exe dir>\helper\hints.json`. It is plain JSON keyed by DiE detection name.
@@ -207,7 +208,7 @@ Test samples: `_samples\build_samples.cmd` builds hello-world EXEs/DLLs (x86/x64
 sample, a program with debugger checks in its code (`antidebug_checks`, x86/x64), a .NET sample with obfuscated names, UPX-packed copies, renamed/scrambled UPX, a fake "unknown packer" and
 UPX on top of the LZMA blob packer (`make_blobpacker.py` makes the blob packers), a program with other programs hidden inside, and PyInstaller- and
 Electron-like programs (`make_wrapped_samples.py`), an AutoIt-like program (`make_autoit_sample.py`), and two Inno Setup
-installers when `ISCC` is set to Inno Setup's compiler (`ISCC.exe`). `_samples\build_anti_samples.cmd` and `build_anti_net_samples.cmd` build the anti-analysis test programs. `_samples\build_net_samples.cmd`
+installers when `ISCC` is set to Inno Setup's compiler (`ISCC.exe`). `_samples\build_anti_samples.cmd` and `build_anti_net_samples.cmd` build the anti-analysis test programs, `build_anti_elf_samples.cmd` (needs Zig) the Linux ones. `_samples\build_net_samples.cmd`
 (needs the .NET SDK) builds .NET single-file bundles, a Costura.Fody program, an assembly hidden in a resource and a
 program with scrambled names in interfaces, generics, properties and events.
 They are for scanning only.
@@ -231,6 +232,7 @@ They are for scanning only.
 | .NET metadata writer / extract, rename, decompile (adapted from vmpeel) | `helpernetmeta.*` / `helpernetclean.*` |
 | .NET string decryption (an IL interpreter, adapted from vmpeel) / PE image in memory for the writers | `helpercil.*` / `helperpeimage.*` |
 | Ghidra / IDA scripts | `helperannotate.*` |
+| Linux (ELF) layout | `helperelf.*` |
 | Debugger, VM and tool checks: native / .NET / .NET method bodies | `helpercodechecks.*` / `helpernetchecks.*` / `helperil.*` |
 | Simple decryption loops at the entry point / YARA packer rules | `helperstubdecrypt.*` / `helperyara.*` |
 | Without a window (`--assist`) | `helperheadless.*` |

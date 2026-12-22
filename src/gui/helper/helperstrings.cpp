@@ -13,6 +13,7 @@
 #include "helperpayload.h"
 #include "xcliassembly.h"
 #include "xdisasmcore.h"
+#include "helperelf.h"
 #include "xpe.h"
 
 static const qint32 N_MAX_RECORDS = 2000;
@@ -762,10 +763,19 @@ static void _stackInstruction(STACKSTATE *pState, const XDisasmAbstract::DISASM_
     }
 }
 
+// A part of the file that is loaded: a PE section, an ELF section or (without a section table) an ELF segment
+struct AREA {
+    QString sName;
+    qint64 nOffset;
+    qint64 nSize;
+    qint64 nCodeSize;  // without the file alignment padding
+    XADDR nAddress;
+    bool bCode;
+};
+
 // Linear sweep over executable sections; calls processInstruction(result, bytes, available, fileOffset, bNewSection)
 template <typename T>
-static void _walkCode(XPE *pPE, const QList<XPE_DEF::IMAGE_SECTION_HEADER> &listHeaders, XADDR nImageBase, bool bIs64, qint64 nFileSize, XBinary::PDSTRUCT *pPdStruct,
-                      T processInstruction)
+static void _walkCode(XBinary *pBinary, const QList<AREA> &listAreas, bool bIs64, XBinary::PDSTRUCT *pPdStruct, T processInstruction)
 {
     XDisasmCore disasmCore;  // no setOptions(): colors are not needed and it must never get a null XOptions
     disasmCore.setMode(bIs64 ? XBinary::DM_X86_64 : XBinary::DM_X86_32);
@@ -776,33 +786,20 @@ static void _walkCode(XPE *pPE, const QList<XPE_DEF::IMAGE_SECTION_HEADER> &list
 
     qint64 nTotal = 0;
 
-    for (qint32 i = 0; (i < listHeaders.count()) && (nTotal < N_CODE_SCAN_MAX) && XBinary::isPdStructNotCanceled(pPdStruct); i++) {
-        const XPE_DEF::IMAGE_SECTION_HEADER &header = listHeaders.at(i);
-
-        if (!((header.Characteristics & XPE_DEF::S_IMAGE_SCN_MEM_EXECUTE) || (header.Characteristics & N_SCN_CNT_CODE))) {
+    for (qint32 i = 0; (i < listAreas.count()) && (nTotal < N_CODE_SCAN_MAX) && XBinary::isPdStructNotCanceled(pPdStruct); i++) {
+        if (!listAreas.at(i).bCode) {
             continue;
         }
 
-        qint64 nRawOffset = header.PointerToRawData;
-        qint64 nRawSize = header.SizeOfRawData;
-
-        if ((nRawOffset <= 0) || (nRawOffset >= nFileSize) || (nRawSize <= 0)) {
-            continue;
-        }
-
-        nRawSize = qMin(nRawSize, nFileSize - nRawOffset);
-
-        if ((header.Misc.VirtualSize > 0) && ((qint64)header.Misc.VirtualSize < nRawSize)) {
-            nRawSize = header.Misc.VirtualSize;  // the rest is file alignment padding
-        }
-
-        XADDR nSectionAddress = nImageBase + header.VirtualAddress;
+        const qint64 nRawOffset = listAreas.at(i).nOffset;
+        const qint64 nRawSize = listAreas.at(i).nCodeSize;
+        const XADDR nSectionAddress = listAreas.at(i).nAddress;
         qint64 nPos = 0;
         bool bNewSection = true;
 
         while ((nPos < nRawSize) && (nTotal < N_CODE_SCAN_MAX) && XBinary::isPdStructNotCanceled(pPdStruct)) {
             qint64 nReadSize = qMin<qint64>(N_DISASM_CHUNK + N_DISASM_TAIL, nRawSize - nPos);
-            QByteArray baChunk = pPE->read_array(nRawOffset + nPos, nReadSize);
+            QByteArray baChunk = pBinary->read_array(nRawOffset + nPos, nReadSize);
             qint32 nChunkSize = baChunk.size();
 
             if (nChunkSize <= 0) {
@@ -976,6 +973,56 @@ static bool _readsLikeWords(const QString &sText)
     }
 
     return (nPairs >= 5) && (nCommon * 100 >= nPairs * 55);
+}
+
+// Linux programs are full of short format texts ("%-5s: %s\n") that a wrong key turns into letters: an encoded string
+// there has to read like words, or be a path or an address
+static bool _isClearText(const QString &sText)
+{
+    static const QRegularExpression regExpPath("^(/[A-Za-z0-9_.+-]{2,}){2,}/?$");
+    static const QRegularExpression regExpUrl("^[a-z]{2,6}://[A-Za-z0-9_.:/?=&%-]{4,}$");
+    static const QRegularExpression regExpMixed("[a-z][0-9]+[a-z]|[^\\s]\\t+[^\\s]");  // "aipt7aut": a space or a letter under a wrong key
+
+    static const QRegularExpression regExpOdd("[^A-Za-z0-9 .,:/_%'-]");
+    static const QRegularExpression regExpWord("[A-Za-z]{4,}");
+
+    if (sText.contains(regExpPath) || sText.contains(regExpUrl)) {
+        return true;
+    }
+
+    return (sText.trimmed().count(regExpOdd) <= 1) && (sText.count(regExpWord) >= 2) && !sText.contains(regExpMixed) && _readsLikeWords(sText);
+}
+
+// the bytes as they are in the file are a format text ("%-5s: %s"): nothing is encoded
+static bool _isFormatText(const QByteArray &baRaw)
+{
+    static const QRegularExpression regExpFormat("%[-+#0-9.*]*(hh|h|ll|l|z|j|t|L)?[sdiuxXcpgfn]");
+
+    for (char c : baRaw) {
+        if (!_isTextByte((quint8)c)) {
+            return false;
+        }
+    }
+
+    return QString::fromLatin1(baRaw).contains(regExpFormat);
+}
+
+// one more string of a key that has already given clear text: a single word is enough
+static bool _isWord(const QString &sText)
+{
+    static const QRegularExpression regExpWord("^[A-Za-z][A-Za-z0-9_. :/%-]*[A-Za-z0-9.:%]$");
+    static const QRegularExpression regExpMixed("[a-z][0-9]+[a-z]|[^\\s]\\t+[^\\s]");
+    const QByteArray baText = sText.toLower().toLatin1();
+    qint32 nPairs = 0;
+    qint32 nCommon = 0;
+
+    for (qint32 i = 0; i + 1 < baText.size(); i++) {
+        const bool bLetters = (baText.at(i) >= 'a') && (baText.at(i) <= 'z') && (baText.at(i + 1) >= 'a') && (baText.at(i + 1) <= 'z');
+        nPairs += bLetters ? 1 : 0;
+        nCommon += (bLetters && _isCommonPair(baText.at(i), baText.at(i + 1))) ? 1 : 0;
+    }
+
+    return sText.contains(regExpWord) && !sText.contains(regExpMixed) && (nPairs >= 4) && (nCommon * 100 >= nPairs * 55);
 }
 
 // file ranges of PE structures (data directories, x64 unwind information): never strings, but their small numbers decode
@@ -1323,6 +1370,61 @@ static void _scanUserStrings(const QByteArray &baUS, qint64 nHeapOffset, QList<H
     }
 }
 
+// ELF: what to scan and which address belongs to which offset. Tables of numbers (symbols, relocations, unwind
+// information) are never strings. False: the file cannot be read
+static bool _readElf(QFile *pFile, QList<AREA> *pListAreas, XBinary::_MEMORY_MAP *pMemoryMap, bool *pbIs64, bool *pbIsX86, QString *psError)
+{
+    uchar *pMap = pFile->map(0, pFile->size());
+
+    if (!pMap) {
+        *psError = "Cannot read the file";
+        return false;
+    }
+
+    const HelperElf::RESULT elf = HelperElf::parse(QByteArray::fromRawData((const char *)pMap, pFile->size()));
+    pFile->unmap(pMap);
+
+    if (!elf.bIsValid) {
+        *psError = elf.sError;
+        return false;
+    }
+
+    *pbIs64 = elf.bIs64;
+    *pbIsX86 = elf.bIsX86;
+    pMemoryMap->nModuleAddress = elf.nBase;
+    pMemoryMap->nBinarySize = pFile->size();
+
+    for (const HelperElf::SEGMENT &segment : elf.listSegments) {
+        if (segment.nFileSize > 0) {
+            XBinary::_MEMORY_RECORD record = {};
+            record.nOffset = segment.nOffset;
+            record.nAddress = segment.nAddress;
+            record.nSize = segment.nFileSize;
+            record.nIndex = pMemoryMap->listRecords.count();
+            pMemoryMap->listRecords.append(record);
+        }
+    }
+
+    static const quint32 N_PROGBITS = 1;
+    static const QStringList listTables = {".eh_frame", ".eh_frame_hdr", ".gcc_except_table", ".got", ".got.plt", ".plt", ".plt.got", ".plt.sec", ".interp"};
+
+    for (const HelperElf::SECTION &section : elf.listSections) {
+        if (section.bLoaded && (section.nType == N_PROGBITS) && (section.nFileSize > 0) && !listTables.contains(section.sName)) {
+            pListAreas->append({section.sName, section.nOffset, section.nFileSize, section.nFileSize, section.nAddress, section.bExecute});
+        }
+    }
+
+    if (pListAreas->isEmpty()) {
+        for (const HelperElf::SEGMENT &segment : elf.listSegments) {
+            if (segment.nFileSize > 0) {
+                pListAreas->append({QString(), segment.nOffset, segment.nFileSize, segment.nFileSize, segment.nAddress, segment.bExecute});
+            }
+        }
+    }
+
+    return true;
+}
+
 HelperStrings::RESULT HelperStrings::recover(const QString &sFileName, XBinary::PDSTRUCT *pPdStruct)
 {
     RESULT result = {};
@@ -1335,9 +1437,18 @@ HelperStrings::RESULT HelperStrings::recover(const QString &sFileName, XBinary::
         return result;
     }
 
+    const bool bIsElf = HelperElf::isElf(file.peek(4));
     XPE pe(&file);
+    XBinary::_MEMORY_MAP memoryMap = {};
+    QList<AREA> listAreas;
+    bool bIs64 = false;
+    bool bIsX86 = true;  // the code can be read
 
-    if (!pe.isValid()) {
+    if (bIsElf) {
+        if (!_readElf(&file, &listAreas, &memoryMap, &bIs64, &bIsX86, &result.sError)) {
+            return result;
+        }
+    } else if (!pe.isValid()) {
         result.sError = "Not a valid PE file";
         file.close();
         return result;
@@ -1345,14 +1456,33 @@ HelperStrings::RESULT HelperStrings::recover(const QString &sFileName, XBinary::
 
     result.bIsValid = true;
 
-    const qint64 nFileSize = pe.getSize();
-    const bool bIs64 = pe.is64();
-    const bool bIsNET = pe.isNETPresent();
-    const XADDR nImageBase = pe.getOptionalHeader_ImageBase();
-
-    XBinary::_MEMORY_MAP memoryMap = pe.getMemoryMap();
-    QList<XPE_DEF::IMAGE_SECTION_HEADER> listHeaders = pe.getSectionHeaders(nullptr);
+    const qint64 nFileSize = file.size();
+    const bool bIsNET = !bIsElf && pe.isNETPresent();
     QList<RECORD> listRecords;
+
+    if (!bIsElf) {
+        bIs64 = pe.is64();
+        memoryMap = pe.getMemoryMap();
+        const XADDR nImageBase = pe.getOptionalHeader_ImageBase();
+        const QList<XPE_DEF::IMAGE_SECTION_HEADER> listHeaders = pe.getSectionHeaders(nullptr);
+
+        for (const XPE_DEF::IMAGE_SECTION_HEADER &header : listHeaders) {
+            const qint64 nOffset = header.PointerToRawData;
+
+            if ((nOffset <= 0) || (nOffset >= nFileSize) || (header.SizeOfRawData == 0)) {
+                continue;
+            }
+
+            AREA area = {};
+            area.sName = QString::fromLatin1((const char *)header.Name, qstrnlen((const char *)header.Name, XPE_DEF::S_IMAGE_SIZEOF_SHORT_NAME));
+            area.nOffset = nOffset;
+            area.nSize = qMin<qint64>(header.SizeOfRawData, nFileSize - nOffset);
+            area.nCodeSize = (header.Misc.VirtualSize > 0) ? qMin<qint64>(area.nSize, header.Misc.VirtualSize) : area.nSize;
+            area.nAddress = nImageBase + header.VirtualAddress;
+            area.bCode = (header.Characteristics & XPE_DEF::S_IMAGE_SCN_MEM_EXECUTE) || (header.Characteristics & N_SCN_CNT_CODE);
+            listAreas.append(area);
+        }
+    }
 
     if (bIsNET) {
         // ---- .NET: user strings; IL is not x86 and its data is metadata, so the native passes are skipped
@@ -1369,11 +1499,11 @@ HelperStrings::RESULT HelperStrings::recover(const QString &sFileName, XBinary::
         }
     } else {
         // ---- stack strings
-        {
+        if (bIsX86) {
             STACKSTATE state;
             _resetRegs(&state);
 
-            _walkCode(&pe, listHeaders, nImageBase, bIs64, nFileSize, pPdStruct,
+            _walkCode(&pe, listAreas, bIs64, pPdStruct,
                       [&](const XDisasmAbstract::DISASM_RESULT &disasmResult, const quint8 *pBytes, qint32 nAvailable, qint64 nOffset, bool bNewSection) {
                           if (bNewSection) {
                               _flushStack(&state, &listRecords, &memoryMap);
@@ -1396,33 +1526,22 @@ HelperStrings::RESULT HelperStrings::recover(const QString &sFileName, XBinary::
             QList<REGION> listData;
             QList<REGION> listAll;
 
-            for (qint32 i = 0; i < listHeaders.count(); i++) {
-                const XPE_DEF::IMAGE_SECTION_HEADER &header = listHeaders.at(i);
-                QString sName = QString::fromLatin1((const char *)header.Name, qstrnlen((const char *)header.Name, XPE_DEF::S_IMAGE_SIZEOF_SHORT_NAME));
-                qint64 nOffset = header.PointerToRawData;
-                qint64 nSize = header.SizeOfRawData;
-
-                if ((nOffset <= 0) || (nOffset >= nFileSize) || (nSize <= 0)) {
+            for (const AREA &area : listAreas) {
+                if (!bIsElf && ((area.sName == ".rsrc") || (area.sName == ".reloc") || (area.sName == ".pdata"))) {
                     continue;
                 }
 
-                nSize = qMin(nSize, nFileSize - nOffset);
-
-                if ((sName == ".rsrc") || (sName == ".reloc") || (sName == ".pdata")) {
-                    continue;
-                }
-
-                REGION region = {nOffset, nSize};
+                REGION region = {area.nOffset, area.nSize};
                 listAll.append(region);
 
-                if (!((header.Characteristics & XPE_DEF::S_IMAGE_SCN_MEM_EXECUTE) || (header.Characteristics & N_SCN_CNT_CODE))) {
+                if (!area.bCode) {
                     listData.append(region);
                 }
             }
 
             // packed/odd layouts: one RWX section holds everything
             const QList<REGION> &listRegions = listData.isEmpty() ? listAll : listData;
-            const QMap<qint64, qint64> mapStructures = _structureRanges(&pe, &memoryMap);
+            const QMap<qint64, qint64> mapStructures = bIsElf ? QMap<qint64, qint64>() : _structureRanges(&pe, &memoryMap);
             QHash<qint64, CANDIDATE> mapBest;
             QHash<QString, QHash<qint64, CANDIDATE>> mapTerminated;
             qint64 nBudget = N_BRUTE_SCAN_MAX;
@@ -1475,6 +1594,20 @@ HelperStrings::RESULT HelperStrings::recover(const QString &sFileName, XBinary::
 
             // overlapping decodes of the same bytes (another key on a tail of the string): keep the best one
             QList<CANDIDATE> listCandidates = mapBest.values();
+
+            if (bIsElf) {
+                QSet<QString> stKeys;  // gave clear text
+
+                for (const CANDIDATE &candidate : listCandidates) {
+                    if (_isClearText(candidate.record.sString) && !_isFormatText(pe.read_array(candidate.record.nOffset, candidate.nLength))) {
+                        stKeys.insert(candidate.record.sMethod);
+                    }
+                }
+
+                listCandidates.erase(std::remove_if(listCandidates.begin(), listCandidates.end(), [&](const CANDIDATE &candidate) {
+                                         return _isFormatText(pe.read_array(candidate.record.nOffset, candidate.nLength)) || !_isClearText(candidate.record.sString) && !(stKeys.contains(candidate.record.sMethod) && _isWord(candidate.record.sString));
+                                     }), listCandidates.end());
+            }
 
             std::stable_sort(listCandidates.begin(), listCandidates.end(), [](const CANDIDATE &candidate1, const CANDIDATE &candidate2) {
                 if (candidate1.record.nScore != candidate2.record.nScore) {

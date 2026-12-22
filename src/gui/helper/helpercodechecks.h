@@ -17,6 +17,7 @@
 #include <QString>
 #include <QStringList>
 
+#include "helperelf.h"
 #include "xbinary.h"
 
 class XPE;
@@ -91,7 +92,8 @@ public:
         TEXT_DEBUG,         // "DebugObject", "DbgUiRemoteBreakin", "DbgBreakPoint"
         TEXT_PARENT,        // "explorer.exe": a program that checks who started it
         TEXT_VM,            // virtual machines and sandboxes: "VirtualBox", "VMware", "SbieDll", "wine_get_unix_file_name"...
-        TEXT_TOOL           // analysis tools: "x64dbg", "OLLYDBG", "procmon"...
+        TEXT_TOOL,          // analysis tools: "x64dbg", "OLLYDBG", "procmon"...
+        TEXT_LINUX          // Linux: "TracerPid" (in /proc/self/status), "LD_PRELOAD", "gdb", "strace"...
     };
 
     struct STRING {
@@ -107,10 +109,19 @@ public:
         QHash<XADDR, QString> mapImports;  // import slot (virtual address) -> function name (the ones this module knows)
         QList<XADDR> listRuntimeTexts;     // addresses of MinGW's pseudo-relocation messages
         QHash<XADDR, STRING> mapStrings;   // a known string (or a table entry pointing to one) -> what it names
+        // Linux programs only
+        bool bLinux;
+        bool bDynamic;                       // uses shared libraries: what it imports is what it uses
+        QHash<XADDR, QString> mapFunctions;  // functions and library stubs with their names
+        QSet<XADDR> setStubs;                // ... the ones that only jump to a library
+        XADDR nMain;                         // main(): returning from it ends the program; 0: not known
+        XADDR nGot;                          // 32-bit position independent code addresses its data from here
     };
 
     // the executable sections and imports of a PE, read once (at most nMaxCode bytes of code)
     static INPUT read(XPE *pPE, qint64 nMaxCode);
+    // the same for a Linux program (x86 / x86-64); baFile: the whole file
+    static INPUT read(const HelperElf::RESULT &elf, const QByteArray &baFile, qint64 nMaxCode);
     // the known names in a text (virtual machines, tools...), each once
     static QList<STRING> namesIn(const QString &sText);
     // every check with what the code does with its answer

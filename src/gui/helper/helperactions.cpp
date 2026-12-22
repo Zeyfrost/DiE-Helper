@@ -254,8 +254,10 @@ QWidget *HelperActions::createToolBar(QWidget *pParent)
 
     // entries greyed out when they cannot apply to the open file (checked in _updateButtons)
     auto gate = [this](QAction *pAction, std::function<bool()> isApplicable) { m_listGated.append(qMakePair(pAction, isApplicable)); };
-    auto isNative = [this]() { return m_bHasEvidence && !m_evidence.bIsNET; };
-    auto isPE = [this]() { return m_bHasEvidence; };
+    auto isNative = [this]() { return m_bHasEvidence && !m_evidence.bIsElf && !m_evidence.bIsNET; };
+    auto isPE = [this]() { return m_bHasEvidence && !m_evidence.bIsElf; };
+    auto isProgram = [this]() { return m_bHasEvidence; };                                // Windows or Linux
+    auto isNotNet = [this]() { return m_bHasEvidence && !m_evidence.bIsNET; };
     auto hasOverlay = [this]() { return m_bHasEvidence && (m_evidence.nOverlayOffset > 0) && (m_evidence.nOverlaySize > 0); };
     auto hasRwx = [this]() {
         bool bRwx = false;
@@ -264,7 +266,7 @@ QWidget *HelperActions::createToolBar(QWidget *pParent)
             bRwx = bRwx || ((section.nIndex >= 0) && section.bWrite && section.bExecute);
         }
 
-        return m_bHasEvidence && bRwx;
+        return m_bHasEvidence && !m_evidence.bIsElf && bRwx;
     };
 
     m_pMenuRepair = addMenuButton(tr("Repair PE"), tr("Small fixes, always written to a NEW copy"));
@@ -277,12 +279,13 @@ QWidget *HelperActions::createToolBar(QWidget *pParent)
     gate(_addAction(m_pMenuRepair, tr("Stop TLS callbacks"), tr("code that runs before the entry point: neutralize or remove (may break)"), SLOT(onRemoveTls())),
          [this]() { return m_bHasEvidence && !m_evidence.listTLSCallbacks.isEmpty(); });
     m_pMenuRepair->addSeparator();
-    gate(_addAction(m_pMenuRepair, tr("Strip overlay"), tr("remove data appended after the image (may break)"), SLOT(onStripOverlay())), hasOverlay);
+    gate(_addAction(m_pMenuRepair, tr("Strip overlay"), tr("remove data appended after the image (may break)"), SLOT(onStripOverlay())),
+         [hasOverlay, isPE]() { return isPE() && hasOverlay(); });
     gate(_addAction(m_pMenuRepair, tr("Fix checksum"), tr("recompute the PE checksum"), SLOT(onFixChecksum())), isPE);
 
     m_pMenuExport = addMenuButton(tr("Export"), tr("Save things out of the file, write reports and signatures, scan folders"));
-    gate(_addAction(m_pMenuExport, tr("Report..."), tr("HTML / Markdown / JSON with everything shown here"), SLOT(onReport())), isPE);
-    gate(_addAction(m_pMenuExport, tr("Ghidra / IDA scripts..."), tr("names and comments with the findings, for your disassembler"), SLOT(onAnnotate())), isNative);
+    gate(_addAction(m_pMenuExport, tr("Report..."), tr("HTML / Markdown / JSON with everything shown here"), SLOT(onReport())), isProgram);
+    gate(_addAction(m_pMenuExport, tr("Ghidra / IDA scripts..."), tr("names and comments with the findings, for your disassembler"), SLOT(onAnnotate())), isNotNet);
     gate(_addAction(m_pMenuExport, tr("Custom signature..."), tr("teach DiE to recognise this packer next time"), SLOT(onSignature())), isNative);
     m_pMenuExport->addSeparator();
     gate(_addAction(m_pMenuExport, tr("Extract hidden programs"), tr("programs in resources, data or the overlay, also encoded ones"), SLOT(onPayloads())),
@@ -292,7 +295,7 @@ QWidget *HelperActions::createToolBar(QWidget *pParent)
     gate(_addAction(m_pMenuExport, tr("Extract embedded files..."), tr("files hidden inside (DiE's extractor)"), SLOT(onExtract())),
          [this]() { return !m_sFileName.isEmpty(); });
     gate(_addAction(m_pMenuExport, tr("Save overlay..."), tr("the data appended after the image"), SLOT(onSaveOverlay())), hasOverlay);
-    gate(_addAction(m_pMenuExport, tr("Save section..."), tr("one section's raw bytes"), SLOT(onSaveSection())), isPE);
+    gate(_addAction(m_pMenuExport, tr("Save section..."), tr("one section's raw bytes"), SLOT(onSaveSection())), isProgram);
     m_pMenuExport->addSeparator();
     _addAction(m_pMenuExport, tr("Batch scan a folder..."), tr("verdict of many files in one table"), SLOT(onBatch()));
 
@@ -353,7 +356,7 @@ void HelperActions::_updateButtons()
         return;
     }
 
-    bool bPE = m_bHasEvidence;
+    bool bPE = m_bHasEvidence && !m_evidence.bIsElf;
 
     // entries that do not apply stay visible but greyed out, so every tool can be discovered
     m_pActionUnpack->setEnabled(bPE && m_bUnpackerAvailable);
@@ -366,7 +369,7 @@ void HelperActions::_updateButtons()
     m_pActionOep->setEnabled(bPE && !m_evidence.bIsNET);
     m_pActionDecompress->setEnabled(bPE && !m_evidence.bIsNET);
     m_pActionDecryptStub->setEnabled(bPE && !m_evidence.bIsNET);
-    m_pActionStrings->setEnabled(bPE);
+    m_pActionStrings->setEnabled(m_bHasEvidence);
     m_pActionApiHashes->setEnabled(bPE && !m_evidence.bIsNET);
     m_pActionNet->setEnabled(bPE && m_evidence.bIsNET);
     m_pActionLibraries->setEnabled(bPE && !m_evidence.bIsNET);

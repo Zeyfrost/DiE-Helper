@@ -133,9 +133,9 @@ int HelperHeadless::run(const QStringList &listArguments)
     bool bDatabaseLoaded = false;
     HelperEvidence::RESULT evidence = HelperEvidence::analyze(sFileName);
 
-    // the Assistant only works on PE files (16-bit NE programs, MS-DOS files, scripts... are not)
+    // 16-bit NE programs, MS-DOS files, scripts... are not supported
     if (!evidence.bIsValid) {
-        _print(QString("File: %1\nError: %2: the Unpack Assistant works on PE files (EXE/DLL) only\n")
+        _print(QString("File: %1\nError: %2: the Unpack Assistant works on Windows (EXE/DLL) and Linux (ELF) programs only\n")
                    .arg(QDir::toNativeSeparators(sFileName), evidence.sError.isEmpty() ? QString("Cannot read the file") : evidence.sError));
         return 1;
     }

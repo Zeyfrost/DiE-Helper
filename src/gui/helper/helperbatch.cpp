@@ -313,7 +313,7 @@ HelperBatchDialog::ROW HelperBatchDialog::_scanFile(const QString &sFileName, XS
     }
 
     if (evidence.bIsValid) {
-        result.sType = QString("%1 %2").arg(evidence.bIs64 ? "PE64" : "PE32", evidence.bIsDll ? "DLL" : "EXE");
+        result.sType = HelperEvidence::formatToString(evidence);
 
         if (evidence.bIsNET) {
             result.sType += QString(" (.NET)");
