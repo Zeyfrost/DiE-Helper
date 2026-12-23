@@ -121,15 +121,15 @@ static bool _isWindowsSectionName(const QString &sName)
 }
 
 // the packer or protector that gives its sections this name. Only names that no ordinary program had (6,200 checked); UPX
-// has its own check, and general ones like ".packed" name nobody
+// has its own check, and general ones like ".packed" name nobody. The first one counts: ASPack has .adata too, after .aspack
 static QString _packerOfSectionName(const QString &sName)
 {
     static const QHash<QString, QString> mapNames = {
-        {".aspack", "ASPack"},     {".adata", "ASPack"},       {".ccg", "CCG"},           {"BitArts", "Crunch"},     {"DAStub", "DAStub"},      {"!EPack", "EPack"},
+        {".aspack", "ASPack"},     {".adata", "Armadillo"},    {".ccg", "CCG"},           {"BitArts", "Crunch"},     {"DAStub", "DAStub"},      {"!EPack", "EPack"},
         {".enigma1", "Enigma"},    {".enigma2", "Enigma"},     {"kkrunchy", "kkrunchy"},  {".MaskPE", "MaskPE"},     {".MPRESS1", "MPRESS"},    {".MPRESS2", "MPRESS"},
         {".neolite", "NeoLite"},   {".neolit", "NeoLite"},     {".nsp0", "NsPack"},       {".nsp1", "NsPack"},       {".nsp2", "NsPack"},       {"nsp0", "NsPack"},
         {"nsp1", "NsPack"},        {"nsp2", "NsPack"},         {"PEPACK!!", "PEPack"},    {"pebundle", "PEBundle"},  {"PEBundle", "PEBundle"},  {"PEC2TO", "PECompact"},
-        {"PEC2", "PECompact"},     {"PEC2MO", "PECompact"},    {"pec1", "PECompact"},     {"pec2", "PECompact"},     {"PELOCKnt", "PELock"},    {".perplex", "Perplex"},
+        {"PEC2", "PECompact"},     {"PEC2MO", "PECompact"},    {"pec1", "PECompact"},     {"pec2", "PECompact"},     {"PELOCKnt", "PELock"},    {".perplex", "ACProtect"},
         {"PESHiELD", "PEShield"},  {".petite", "Petite"},      {"ProCrypt", "ProCrypt"},  {".RLPack", "RLPack"},     {".RPCrypt", "RPCrypt"},   {"RCryptor", "RPCrypt"},
         {".sforce3", "StarForce"}, {".shrink1", "Shrinker"},   {".shrink2", "Shrinker"},  {".shrink3", "Shrinker"},  {".spack", "Simple Pack"}, {".svkp", "SVKP"},
         {"Themida", "Themida"},    {".Themida", "Themida"},    {".themida", "Themida"},   {"WinLicen", "WinLicense"}, {".winlice", "WinLicense"}, {".Upack", "Upack"},
