@@ -22,6 +22,7 @@ public:
         QString sError;
         QStringList listLog;
         QString sSummary;  // one line: what was restored (for the Assistant's step result)
+        bool bStillPacked;  // repairUpx: only the header was repaired
     };
 
     static INFO detect(const QString &sFileName);

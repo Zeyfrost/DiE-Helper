@@ -2,6 +2,8 @@
 // (UPX, ASPack, FSG, MEW, NsPack, Petite, yC) and repair of renamed/scrambled UPX headers. Never executes anything.
 #include "helperunpacker.h"
 
+#include <QtEndian>
+
 #include <QDir>
 #include <QFile>
 #include <QSet>
@@ -70,11 +72,12 @@ HelperUnpacker::INFO HelperUnpacker::detect(const QString &sFileName)
                 // stock UPX stubs: x86 EXE, x64 EXE, x86 DLL, x64 DLL prologues (same as db/PE/packer_UPX.2.sg)
                 bool bStub = pe.compareEntryPoint("60BE........8DBE") || pe.compareEntryPoint("53565755488D35") || pe.compareEntryPoint("807C2408") ||
                              pe.compareEntryPoint("48894C2408");
-                result.bLooksLikeBrokenUpx = bStub;
+                const HelperUpx::PACKINFO packInfo = HelperUpx::readPackHeader(sFileName);
+                result.bLooksLikeBrokenUpx = bStub || packInfo.bMagicChanged;
 
                 // the header is fine, DiE only lists the file under another type (a PyInstaller program whose starter
                 // is packed): ordinary UPX, nothing to repair
-                if (bStub && HelperUpx::readPackHeader(sFileName).bIsValid) {
+                if (bStub && packInfo.bIsValid && !packInfo.bMagicChanged) {
                     result.bLooksLikeBrokenUpx = false;
                     result.bAvailable = true;
                     result.fileType = pe.is64() ? XBinary::FT_PE64_UPX : XBinary::FT_PE32_UPX;
@@ -200,6 +203,60 @@ HelperUnpacker::RESULT HelperUnpacker::unpack(const QString &sInput, const QStri
     return _unpackAs(info.fileType, sInput, sOutput, pPdStruct);
 }
 
+// The stream decoded from what the pack header says (method, sizes): it starts where the section with the entry point
+// has its data. For files whose entry code was changed, where the search has nothing to go by
+static bool _decodeByPackHeader(const QString &sInput, const HelperUpx::PACKINFO &packInfo, HelperDecompressor::BLOB *pBlob)
+{
+    QFile file(sInput);
+
+    if (!file.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+
+    XPE pe(&file);
+    const QList<XPE_DEF::IMAGE_SECTION_HEADER> listSections = pe.isValid() ? pe.getSectionHeaders() : QList<XPE_DEF::IMAGE_SECTION_HEADER>();
+    const qint32 nSection = listSections.isEmpty() ? -1 : pe.getEntryPointSection();
+
+    if ((nSection < 0) || (nSection >= listSections.count()) || (packInfo.nCompressedSize < 16)) {
+        return false;
+    }
+
+    pBlob->nOffset = listSections.at(nSection).PointerToRawData;
+    pBlob->nCompressedSize = packInfo.nCompressedSize;
+    QByteArray baStream = pe.read_array(pBlob->nOffset, packInfo.nCompressedSize);
+
+    if (baStream.size() != (qsizetype)packInfo.nCompressedSize) {
+        return false;
+    }
+
+    if (packInfo.nMethod == 14) {
+        // UPX's two property bytes (lc + lp and pb, lp and lc) as the usual header, with the size
+        const quint8 nLcLp = (quint8)baStream.at(0) >> 3;
+        const quint8 nPb = (quint8)baStream.at(0) & 7;
+        const quint8 nLp = (quint8)baStream.at(1) >> 4;
+        const quint8 nLc = (quint8)baStream.at(1) & 15;
+
+        if ((nLc > 8) || (nLp > 4) || (nPb > 4) || (nLcLp != nLc + nLp)) {
+            return false;
+        }
+
+        QByteArray baHeader(13, '\0');
+        baHeader[0] = (char)((nPb * 5 + nLp) * 9 + nLc);
+        baHeader[4] = 0x10;  // a dictionary of 256 MiB: the decoder takes no more than the size
+        qToLittleEndian<quint64>(packInfo.nUncompressedSize, baHeader.data() + 5);
+        baStream = baHeader + baStream.mid(2);
+        pBlob->algo = HelperDecompressor::ALGO_LZMA;
+    } else if ((packInfo.nMethod >= 2) && (packInfo.nMethod <= 10)) {
+        static const HelperDecompressor::ALGO algos[] = {HelperDecompressor::ALGO_NRV2B, HelperDecompressor::ALGO_NRV2D, HelperDecompressor::ALGO_NRV2E};
+        pBlob->algo = algos[(packInfo.nMethod - 2) / 3];
+    } else {
+        pBlob->algo = HelperDecompressor::ALGO_DEFLATE;
+    }
+
+    return HelperDecompressor::decompress(pBlob->algo, baStream, &pBlob->baData, packInfo.nUncompressedSize) &&
+           (pBlob->baData.size() == (qsizetype)packInfo.nUncompressedSize);
+}
+
 HelperUnpacker::RESULT HelperUnpacker::unpackUpx(const QString &sInput, const QString &sOutput, XBinary::PDSTRUCT *pPdStruct)
 {
     RESULT result = {};
@@ -221,13 +278,15 @@ HelperUnpacker::RESULT HelperUnpacker::unpackUpx(const QString &sInput, const QS
         }
     }
 
-    if (nStream == -1) {
+    HelperDecompressor::BLOB blob = {};
+
+    if (nStream != -1) {
+        blob = scan.listBlobs.at(nStream);
+    } else if (!_decodeByPackHeader(sInput, packInfo, &blob)) {
         result.sError = QString("UPX's compressed stream (%1 bytes once decompressed) was not found; the method may not be supported").arg(packInfo.nUncompressedSize);
         result.listLog = scan.listLog.mid(0, 20);
         return result;
     }
-
-    const HelperDecompressor::BLOB &blob = scan.listBlobs.at(nStream);
 
     if (HelperUpx::getOriginalEntryPoint(blob.baData) <= 0) {
         result.sError = QString("The stream does not end with UPX's stored headers; the format may not be supported");
@@ -472,9 +531,14 @@ HelperUnpacker::RESULT HelperUnpacker::repairUpx(const QString &sInput, const QS
 
         // 2) "UPX!" magic of the pack header: "<version>\0UPX!" just before the stub data, in the first 4 KiB.
         //    A wiped magic leaves "<d>.<dd>\0" followed by 4 zero bytes.
+        //    Overwritten with anything else, the header is found by its checksum.
         QByteArray baHead = pe.read_array(0, qMin<qint64>(0x1000, pe.getSize()));
+        const HelperUpx::PACKINFO packInfo = HelperUpx::findPackHeader(baHead);
 
-        if (!baHead.contains("UPX!")) {
+        if (packInfo.bIsValid && packInfo.bMagicChanged) {
+            pe.write_array(packInfo.nOffset, QByteArray("UPX!"));
+            result.listLog.append(QString("Restored \"UPX!\" magic at offset 0x%1 (the header's checksum is right)").arg(packInfo.nOffset, 0, 16));
+        } else if (!baHead.contains("UPX!")) {
             bool bRestored = false;
 
             for (qint32 i = 0; (i + 9) <= baHead.size(); i++) {
@@ -528,6 +592,7 @@ HelperUnpacker::RESULT HelperUnpacker::repairUpx(const QString &sInput, const QS
         }
 
         result.bSuccess = true;
+        result.bStillPacked = true;
         result.listLog.append(QString("Unpacking still failed (%1). Saved the REPAIRED, still packed copy: try `upx -d` on it.").arg(resultUnpack.sError));
     }
 

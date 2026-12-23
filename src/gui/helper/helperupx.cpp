@@ -60,30 +60,70 @@ static QString _sectionName(const XPE_DEF::IMAGE_SECTION_HEADER &header)
 
 HelperUpx::PACKINFO HelperUpx::readPackHeader(const QString &sFileName)
 {
-    PACKINFO result = {};
-
     QFile file(sFileName);
 
     if (!file.open(QIODevice::ReadOnly)) {
-        return result;
+        return {};
     }
 
-    // pack header: "UPX!" version format method level u_adler c_adler u_len c_len u_file_size filter filter_cto n_mru checksum
-    QByteArray baHead = file.read(0x1000);
-    qint32 nOffset = baHead.indexOf("UPX!");
+    return findPackHeader(file.read(0x1000));
+}
 
-    if ((nOffset >= 0) && (nOffset + 30 <= baHead.size())) {
-        const unsigned char *p = (const unsigned char *)baHead.constData() + nOffset;
+HelperUpx::PACKINFO HelperUpx::findPackHeader(const QByteArray &baHead)
+{
+    // pack header: "UPX!" version format method level u_adler c_adler u_len c_len u_file_size filter filter_cto n_mru checksum
+    const unsigned char *pHead = (const unsigned char *)baHead.constData();
+
+    auto read = [&](qint64 nOffset) {
+        const unsigned char *p = pHead + nOffset;
+        PACKINFO result = {};
+        result.nOffset = nOffset;
         result.nVersion = p[4];
         result.nFormat = p[5];
         result.nMethod = p[6];
         result.nUncompressedSize = _readLE32(p + 16);
+        result.nCompressedSize = _readLE32(p + 20);
         result.nFilter = p[28];
         result.nFilterCto = p[29];
         result.bIsValid = (result.nVersion >= 10) && (result.nUncompressedSize > 0);
+
+        return result;
+    };
+
+    const qint32 nMagic = baHead.indexOf("UPX!");
+
+    if ((nMagic >= 0) && (nMagic + 32 <= baHead.size())) {
+        const PACKINFO result = read(nMagic);
+
+        if (result.bIsValid) {
+            return result;
+        }
     }
 
-    return result;
+    // "UPX!" overwritten: the header still has its checksum, the sum of the bytes after "UPX!" modulo 251
+    for (qint64 i = 0x40; i + 32 <= baHead.size(); i++) {
+        const unsigned char *p = pHead + i;
+
+        // the formats of Windows programs, 32 and 64 bit; the methods NRV2B/D/E (three each), LZMA and deflate
+        if ((p[4] < 10) || (p[4] > 32) || ((p[5] != 9) && (p[5] != 36)) || !(((p[6] >= 2) && (p[6] <= 10)) || (p[6] == 14) || (p[6] == 15))) {
+            continue;
+        }
+
+        quint32 nSum = 0;
+
+        for (qint32 j = 4; j < 31; j++) {
+            nSum += p[j];
+        }
+
+        PACKINFO result = read(i);
+
+        if (((nSum % 251) == p[31]) && (result.nCompressedSize > 0) && (result.nCompressedSize < result.nUncompressedSize) && (result.nUncompressedSize < 0x40000000)) {
+            result.bMagicChanged = true;
+            return result;
+        }
+    }
+
+    return {};
 }
 
 HelperUpx::HEADERS HelperUpx::_getHeaders(const QByteArray &baStream)

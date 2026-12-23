@@ -15,12 +15,15 @@ class HelperUpx {
 public:
     struct PACKINFO {
         bool bIsValid;
+        bool bMagicChanged;  // found by its own checksum: "UPX!" was overwritten
+        qint64 nOffset;      // where "UPX!" is, or was
         quint8 nVersion;
         quint8 nFormat;
         quint8 nMethod;
         quint8 nFilter;     // 0x26 (x86 E8/E9 + cto), 0x49 / 0x46 (E8/E9/Jcc + cto, --brute), ...
         quint8 nFilterCto;
         quint32 nUncompressedSize;  // u_len: size of the decompressed stream
+        quint32 nCompressedSize;    // c_len
     };
 
     struct ORIGINAL_SECTION {
@@ -30,6 +33,7 @@ public:
     };
 
     static PACKINFO readPackHeader(const QString &sFileName);
+    static PACKINFO findPackHeader(const QByteArray &baHead);  // in the first 4 KiB of the file
 
     // pbaStream: the decompressed UPX stream starting at nStreamRVA (the empty "UPX0" section).
     // Undoes the call/jump filter on the original code and the relocation encoding (32 and 64 bit),

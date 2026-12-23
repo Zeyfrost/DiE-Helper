@@ -1284,8 +1284,9 @@ void HelperAssistant::_runUnpack(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
     pStep->sOutput = sOutput;
     _setCurrentFile(&m_data.current, sOutput);
 
-    if (bRepair && m_data.current.upx.bIsValid) {
-        pStep->sResult = tr("Header repaired. The file is still packed; the next step unpacks it.");
+    if (result.bStillPacked) {
+        pStep->status = STEP_FAILED;
+        pStep->sResult = tr("Header repaired, but the file is still packed; the next steps try the repaired copy.");
     } else {
         m_data.mapLayerDone[pStep->nLayer] = true;
         // the Helper's own decoder says what it restored
