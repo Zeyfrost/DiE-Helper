@@ -25,7 +25,7 @@
 #include "dialoghexview.h"
 #include "dialogmultidisasm.h"
 #include "helperassistantpanel.h"
-#include "helpercolors.h"
+#include "helpercalmrows.h"
 #include "helperdetailsview.h"
 #include "helperlibsigs.h"
 #include "helperprogress.h"
@@ -556,42 +556,6 @@ void HelperPackingView::onEvidenceToggled(bool bChecked)
     }
 }
 
-qint32 HelperPackingView::_getBestDetectionIndex() const
-{
-    // named signature > heuristic, and a detection with a hint > one without
-    qint32 nBestIndex = -1;
-    qint32 nBestScore = -1;
-
-    for (qint32 i = 0; i < m_listRecords.count(); i++) {
-        const XScanEngine::SCANSTRUCT &record = m_listRecords.at(i);
-
-        if (record.sName.isEmpty()) {
-            continue;
-        }
-
-        if (!HelperHints::isPackingType(record.sType) && !HelperVerdict::isObfuscatorType(record.sType, record.sName)) {
-            continue;
-        }
-
-        qint32 nScore = 0;
-
-        if (!record.bIsHeuristic && !record.bIsAHeuristic) {
-            nScore += 2;
-        }
-
-        if (m_hints.lookup(record.sName, nullptr)) {
-            nScore += 1;
-        }
-
-        if (nScore > nBestScore) {
-            nBestScore = nScore;
-            nBestIndex = i;
-        }
-    }
-
-    return nBestIndex;
-}
-
 void HelperPackingView::_updateHint()
 {
     const XScanEngine::SCANSTRUCT *pRecord = nullptr;
@@ -599,7 +563,7 @@ void HelperPackingView::_updateHint()
     if (m_bHasSelectedRecord) {
         pRecord = &m_selectedRecord;
     } else {
-        qint32 nIndex = _getBestDetectionIndex();
+        qint32 nIndex = HelperVerdict::getBestDetectionIndex(m_listRecords, m_hints);
 
         if (nIndex != -1) {
             pRecord = &m_listRecords.at(nIndex);

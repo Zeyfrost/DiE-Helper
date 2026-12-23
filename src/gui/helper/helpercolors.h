@@ -4,8 +4,6 @@
 #define HELPERCOLORS_H
 
 #include <QColor>
-#include <QPalette>
-#include <QWidget>
 
 namespace HelperColors {
 inline QColor protector()
@@ -41,21 +39,6 @@ inline QColor wrapper()
 inline QColor nothing()
 {
     return QColor(140, 148, 160);  // grey: nothing found, which is not a promise that the file is safe
-}
-
-// every second row a little lighter or darker: Windows' accent colour, the default there, looks like a warning
-inline void setCalmRows(QWidget *pView)
-{
-    QPalette palette = pView->palette();
-
-    for (QPalette::ColorGroup group : {QPalette::Active, QPalette::Inactive, QPalette::Disabled}) {
-        QColor base = palette.color(group, QPalette::Base);
-        qint32 nStep = (base.lightness() < 128) ? 9 : -9;
-        palette.setColor(group, QPalette::AlternateBase,
-                         QColor(qBound(0, base.red() + nStep, 255), qBound(0, base.green() + nStep, 255), qBound(0, base.blue() + nStep, 255)));
-    }
-
-    pView->setPalette(palette);
 }
 }  // namespace HelperColors
 

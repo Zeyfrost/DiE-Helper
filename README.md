@@ -245,10 +245,11 @@ They are for scanning only.
 | Debugger, VM and tool checks: native / .NET / .NET method bodies | `helpercodechecks.*` / `helpernetchecks.*` / `helperil.*` |
 | Simple decryption loops at the entry point / YARA packer rules | `helperstubdecrypt.*` / `helperyara.*` |
 | Without a window (`--assist`) | `helperheadless.*` |
+| Packing analysis as JSON (`diec --helper <file>`) | `helperconsolereport.*`, `src/console/main_console.cpp` |
 | Programs hidden inside a file / PyInstaller, Electron, AutoIt, Inno Setup, NSIS / AutoIt script to text / shared file writing | `helperpayload.*` / `helperwrapper.*` / `helperautoit.*` / `helperfiles.*` |
 | Report / signature maker / batch scan | `helperreport.*`, `helpersignaturemaker.*`, `helperbatch.*` |
 | Hints loader / Options page / settings | `src/gui/helper/helperhints.*`, `helperoptionswidget.*`, `helpersettings.*` |
-| Build list + install rules | `src/gui/helper/helper.cmake` |
+| Build list + install rules / the files `diec` shares | `src/gui/helper/helper.cmake` / `helperanalysis.cmake` |
 | Hook points in existing files (marked `[Helper]`) | `dep/die_widget/die_widget.*` (signals `resultsReady`/`resultSelected`/`scanCleared`, `addResultTab`), `dep/FormatWidgets/formatswidget.*` (forwarding, getters), `src/gui/guimainwindow.*`, `src/gui/dialogoptions.*`, `src/gui/diegui.cmake` |
 
 ---

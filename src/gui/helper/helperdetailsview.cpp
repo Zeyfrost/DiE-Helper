@@ -1,7 +1,7 @@
 // DiE Helper (fork addition): the details panel of the Packing tab (selected item, tool results, history, log).
 #include "helperdetailsview.h"
 
-#include "helpercolors.h"
+#include "helpercalmrows.h"
 
 #include <QComboBox>
 #include <QHBoxLayout>

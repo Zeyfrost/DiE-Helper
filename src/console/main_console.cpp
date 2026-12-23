@@ -25,6 +25,9 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <new>
 
 #include "../global.h"
 #include "die_script.h"
@@ -33,6 +36,10 @@
 #include "xoptions.h"
 #include "xscanengineconsole.h"
 #include "dieupdater.h"
+#include "xsimd.h"
+#include "../gui/helper/helperconsolereport.h"  // [Helper]
+#include "../gui/helper/helperhints.h"          // [Helper]
+#include "../gui/helper/helpersettings.h"       // [Helper]
 
 // diec on the shared XScanEngineConsole. The overrides keep the established
 // die-specific behavior: EntropyProcess/XFileInfo output for -e/-i/-S,
@@ -56,6 +63,7 @@ protected:
 
 private:
     XOptions::CR printFileInfo(const QString &sFileName, const QString &sString, XScanEngine::SCAN_OPTIONS *pScanOptions);
+    XOptions::CR showHelperReport(const QStringList &listFileNames, XScanEngine::SCAN_OPTIONS *pScanOptions);  // [Helper]
 
     DiE_Script &m_dieScript;
     QCommandLineOption m_clTest;
@@ -64,6 +72,7 @@ private:
     QCommandLineOption m_clCheckUpdate;
     QCommandLineOption m_clUpdate;
     QCommandLineOption m_clExtraDatabase;
+    QCommandLineOption m_clHelper;  // [Helper]
 };
 
 DIEConsole::DIEConsole(QCoreApplication &app, DiE_Script &dieScript, const QString &sDescription)
@@ -75,7 +84,9 @@ DIEConsole::DIEConsole(QCoreApplication &app, DiE_Script &dieScript, const QStri
       m_clCheckUpdate(QStringList() << "checkupdate", QCoreApplication::translate("DIEConsole", "Check for a database update (exit code 1: available)")),
       m_clUpdate(QStringList() << "update", QCoreApplication::translate("DIEConsole", "Download and install a database update")),
       m_clExtraDatabase(QStringList() << "E" << "extradatabase",
-                        QCoreApplication::translate("DIEConsole", "Removed extra database option"), "path")
+                        QCoreApplication::translate("DIEConsole", "Removed extra database option"), "path"),
+      m_clHelper(QStringList() << "helper",
+                 QCoreApplication::translate("DIEConsole", "Packing analysis of DiE Helper as JSON: verdict, signs, entry point candidates, unpacking hint"))
 {
 }
 
@@ -87,6 +98,7 @@ void DIEConsole::addEngineOptions(QCommandLineParser *pParser)
     pParser->addOption(m_clCheckUpdate);
     pParser->addOption(m_clUpdate);
     pParser->addOption(m_clExtraDatabase);
+    pParser->addOption(m_clHelper);  // [Helper]
 }
 
 void DIEConsole::applyEngineOptions(const QCommandLineParser *pParser, XScanEngine::SCAN_OPTIONS *pScanOptions)
@@ -156,6 +168,12 @@ bool DIEConsole::processEngineModes(const QCommandLineParser *pParser, const QSt
         return true;
     }
 
+    // [Helper]
+    if (pParser->isSet(m_clHelper)) {
+        *pnResult = showHelperReport(listArgs, pScanOptions);
+        return true;
+    }
+
     if (pParser->isSet(m_clCreateTar)) {
         // Pack the main database (-D, default $data/db) into a TAR archive
         // that can also be used as a main (-D) or custom (-C) database.
@@ -204,6 +222,69 @@ bool DIEConsole::processEngineModes(const QCommandLineParser *pParser, const QSt
     }
 
     return bHandled;
+}
+
+// [Helper] One JSON object for one file, an array for several. Only JSON goes to stdout, messages to stderr.
+XOptions::CR DIEConsole::showHelperReport(const QStringList &listFileNames, XScanEngine::SCAN_OPTIONS *pScanOptions)
+{
+    if (listFileNames.isEmpty()) {
+        fprintf(stderr, "%s\n", qPrintable(tr("--helper needs at least one file")));
+        return XOptions::CR_INVALIDPARAMETER;
+    }
+
+    XOptions::CR result = XOptions::CR_SUCCESS;
+
+    xsimd_init();
+    HelperConsoleReport::setScanOptions(pScanOptions);
+
+    XBinary::PDSTRUCT pdStructDatabase = XBinary::createPdStruct();
+    const bool bDatabaseLoaded = m_dieScript.loadDatabase(pScanOptions, &pdStructDatabase);
+
+    if (!bDatabaseLoaded) {
+        fprintf(stderr, "%s\n", qPrintable(tr("The signature database could not be loaded: the report has no DiE detections")));
+        result = XOptions::CR_CANNOTFINDDATABASE;
+    }
+
+    HelperHints hints;
+
+    if (!hints.load(HelperSettings::resolveHintsPath())) {
+        fprintf(stderr, "%s\n", qPrintable(hints.getLastError()));
+    }
+
+    QJsonArray jsonReports;
+
+    for (const QString &sFileName : listFileNames) {
+        QFile file(sFileName);
+
+        if (!QFileInfo(sFileName).isFile() || !file.open(QIODevice::ReadOnly)) {
+            fprintf(stderr, "%s\n", qPrintable(tr("Cannot open file: %1").arg(sFileName)));
+            result = XOptions::CR_CANNOTOPENFILE;
+            continue;
+        }
+
+        file.close();
+
+        try {
+            QList<XScanEngine::SCANSTRUCT> listRecords;
+
+            if (bDatabaseLoaded) {
+                XBinary::PDSTRUCT pdStruct = XBinary::createPdStruct();
+                listRecords = m_dieScript.scanFile(sFileName, pScanOptions, &pdStruct).listRecords;
+            }
+
+            jsonReports.append(HelperConsoleReport::build(sFileName, listRecords, hints));
+        } catch (const std::bad_alloc &) {
+            fprintf(stderr, "%s\n", qPrintable(tr("Not enough memory for %1").arg(sFileName)));
+            result = XOptions::CR_CANNOTOPENFILE;
+        }
+    }
+
+    if (!jsonReports.isEmpty()) {
+        const QJsonDocument document = (listFileNames.count() == 1) ? QJsonDocument(jsonReports.at(0).toObject()) : QJsonDocument(jsonReports);
+        printf("%s", document.toJson(QJsonDocument::Indented).constData());
+    }
+
+    return result;
 }
 
 XOptions::CR DIEConsole::reportScanErrors(XScanEngine::SCAN_RESULT *pScanResult)

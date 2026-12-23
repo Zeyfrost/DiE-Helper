@@ -1,0 +1,56 @@
+# DiE Helper (fork addition): the analysis behind the Packing tab, without any widget.
+# Shared by die (helper.cmake) and diec --helper (src/console/CMakeLists.txt). A file listed here must not
+# include a widget header, and every helper file it needs must be listed too.
+
+set(HELPER_ANALYSIS_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/helperapihash.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperapihash.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperautoit.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperautoit.h
+    ${CMAKE_CURRENT_LIST_DIR}/helpercil.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helpercil.h
+    ${CMAKE_CURRENT_LIST_DIR}/helpercodechecks.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helpercodechecks.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperconsolereport.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperconsolereport.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperdecompressor.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperdecompressor.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperelf.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperelf.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperevidence.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperevidence.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperfiles.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperfiles.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperhints.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperhints.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperil.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperil.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperlibsigs.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperlibsigs.h
+    ${CMAKE_CURRENT_LIST_DIR}/helpermsvcsigs.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helpermsvcsigs.h
+    ${CMAKE_CURRENT_LIST_DIR}/helpernetchecks.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helpernetchecks.h
+    ${CMAKE_CURRENT_LIST_DIR}/helpernetclean.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helpernetclean.h
+    ${CMAKE_CURRENT_LIST_DIR}/helpernetinfo.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helpernetinfo.h
+    ${CMAKE_CURRENT_LIST_DIR}/helpernetmeta.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helpernetmeta.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperoepfinder.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperoepfinder.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperpayload.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperpayload.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperpeimage.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperpeimage.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperreport.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperreport.h
+    ${CMAKE_CURRENT_LIST_DIR}/helpersettings.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helpersettings.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperverdict.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperverdict.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperwrapper.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperwrapper.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperyara.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperyara.h
+)

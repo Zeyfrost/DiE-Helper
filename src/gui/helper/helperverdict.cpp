@@ -1074,3 +1074,39 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
 
     return result;
 }
+
+qint32 HelperVerdict::getBestDetectionIndex(const QList<XScanEngine::SCANSTRUCT> &listRecords, const HelperHints &hints)
+{
+    // named signature > heuristic, and a detection with a hint > one without
+    qint32 nBestIndex = -1;
+    qint32 nBestScore = -1;
+
+    for (qint32 i = 0; i < listRecords.count(); i++) {
+        const XScanEngine::SCANSTRUCT &record = listRecords.at(i);
+
+        if (record.sName.isEmpty()) {
+            continue;
+        }
+
+        if (!HelperHints::isPackingType(record.sType) && !isObfuscatorType(record.sType, record.sName)) {
+            continue;
+        }
+
+        qint32 nScore = 0;
+
+        if (!record.bIsHeuristic && !record.bIsAHeuristic) {
+            nScore += 2;
+        }
+
+        if (hints.lookup(record.sName, nullptr)) {
+            nScore += 1;
+        }
+
+        if (nScore > nBestScore) {
+            nBestScore = nScore;
+            nBestIndex = i;
+        }
+    }
+
+    return nBestIndex;
+}

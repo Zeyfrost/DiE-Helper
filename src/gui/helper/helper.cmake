@@ -5,9 +5,10 @@
 # the die target and force a near-full rebuild. src/gui is already on the include path, so the
 # rest of the GUI includes these headers as "helper/xxx.h".
 
+include(${CMAKE_CURRENT_LIST_DIR}/helperanalysis.cmake)
+
 set(HELPER_SOURCES
-    ${CMAKE_CURRENT_LIST_DIR}/helperevidence.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helperevidence.h
+    ${HELPER_ANALYSIS_SOURCES}
     ${CMAKE_CURRENT_LIST_DIR}/helperpackingview.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperpackingview.h
     ${CMAKE_CURRENT_LIST_DIR}/helpersectionmap.cpp
@@ -24,40 +25,12 @@ set(HELPER_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/helperprogress.h
     ${CMAKE_CURRENT_LIST_DIR}/helperdetailsview.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperdetailsview.h
-    ${CMAKE_CURRENT_LIST_DIR}/helperlibsigs.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helperlibsigs.h
-    ${CMAKE_CURRENT_LIST_DIR}/helpermsvcsigs.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helpermsvcsigs.h
     ${CMAKE_CURRENT_LIST_DIR}/helperstrings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperstrings.h
     ${CMAKE_CURRENT_LIST_DIR}/helperemulator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperemulator.h
     ${CMAKE_CURRENT_LIST_DIR}/helperannotate.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperannotate.h
-    ${CMAKE_CURRENT_LIST_DIR}/helperapihash.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helperapihash.h
-    ${CMAKE_CURRENT_LIST_DIR}/helperil.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helperil.h
-    ${CMAKE_CURRENT_LIST_DIR}/helpernetchecks.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helpernetchecks.h
-    ${CMAKE_CURRENT_LIST_DIR}/helpernetinfo.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helpernetinfo.h
-    ${CMAKE_CURRENT_LIST_DIR}/helperpeimage.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helperpeimage.h
-    ${CMAKE_CURRENT_LIST_DIR}/helpercil.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helpercil.h
-    ${CMAKE_CURRENT_LIST_DIR}/helperelf.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helperelf.h
-    ${CMAKE_CURRENT_LIST_DIR}/helpercodechecks.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helpercodechecks.h
-    ${CMAKE_CURRENT_LIST_DIR}/helperfiles.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helperfiles.h
-    ${CMAKE_CURRENT_LIST_DIR}/helperpayload.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helperpayload.h
-    ${CMAKE_CURRENT_LIST_DIR}/helperwrapper.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helperwrapper.h
-    ${CMAKE_CURRENT_LIST_DIR}/helperautoit.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helperautoit.h
     ${CMAKE_CURRENT_LIST_DIR}/helperheadless.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperheadless.h
     ${CMAKE_CURRENT_LIST_DIR}/helperhiddenimports.cpp
@@ -66,20 +39,8 @@ set(HELPER_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/helperreadablecopy.h
     ${CMAKE_CURRENT_LIST_DIR}/helperstubdecrypt.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperstubdecrypt.h
-    ${CMAKE_CURRENT_LIST_DIR}/helperyara.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helperyara.h
-    ${CMAKE_CURRENT_LIST_DIR}/helpernetmeta.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helpernetmeta.h
-    ${CMAKE_CURRENT_LIST_DIR}/helpernetclean.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helpernetclean.h
-    ${CMAKE_CURRENT_LIST_DIR}/helperdecompressor.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helperdecompressor.h
     ${CMAKE_CURRENT_LIST_DIR}/helperrebuild.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperrebuild.h
-    ${CMAKE_CURRENT_LIST_DIR}/helperoepfinder.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helperoepfinder.h
-    ${CMAKE_CURRENT_LIST_DIR}/helperreport.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helperreport.h
     ${CMAKE_CURRENT_LIST_DIR}/helpersignaturemaker.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helpersignaturemaker.h
     ${CMAKE_CURRENT_LIST_DIR}/helperbatch.cpp
@@ -90,14 +51,8 @@ set(HELPER_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/helperunpacker.h
     ${CMAKE_CURRENT_LIST_DIR}/helperpesurgery.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperpesurgery.h
-    ${CMAKE_CURRENT_LIST_DIR}/helperverdict.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helperverdict.h
-    ${CMAKE_CURRENT_LIST_DIR}/helperhints.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helperhints.h
     ${CMAKE_CURRENT_LIST_DIR}/helperoptionswidget.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperoptionswidget.h
-    ${CMAKE_CURRENT_LIST_DIR}/helpersettings.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/helpersettings.h
 )
 
 # hints.json lives at the repo top level (helper/), next to db_custom/, outside every submodule.

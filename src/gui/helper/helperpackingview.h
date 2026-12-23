@@ -77,7 +77,6 @@ private:
     void _openLocation(const HelperEvidence::INDICATOR &indicator);
     void _openHex(qint64 nOffset, qint64 nSize);
     void _openDisasm(XADDR nAddress);
-    qint32 _getBestDetectionIndex() const;
     QString _getHintHtml(const XScanEngine::SCANSTRUCT *pRecord, const HelperHints::HINT &hint, bool bIsFallback) const;
     QString _getIndicatorHtml(const HelperEvidence::INDICATOR &indicator) const;
 

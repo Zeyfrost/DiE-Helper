@@ -27,7 +27,12 @@ if(UNIX AND NOT APPLE)
     include(GNUInstallDirs)
 endif()
 
+# [Helper] diec --helper: the analysis of the Packing tab
+include(${CMAKE_CURRENT_SOURCE_DIR}/../gui/helper/helperanalysis.cmake)
+option(WITH_YARA "Use Yara" ON)
+
 set(DIEC_SOURCES
+    ${HELPER_ANALYSIS_SOURCES}
     ${DIE_SCRIPT_SOURCES}
     ${XOPTIONS_SOURCES}
     ${ENTROPYPROCESS_SOURCES}
@@ -56,10 +61,24 @@ target_include_directories(diec PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(diec PRIVATE
     die_updater_qt
     xsimd
-    capstone_x86
+    capstone  # [Helper] as die: the analysis needs the instruction groups capstone_x86 leaves out
     Qt${DIE_QT_MAJOR}::Core
     Qt${DIE_QT_MAJOR}::Concurrent
 )
+
+# [Helper] The verdict has a QColor. Linking Qt::Gui would define QT_GUI_LIB, and the format classes would then want
+# widgets: take only its headers and its library.
+find_package(Qt${DIE_QT_MAJOR} REQUIRED COMPONENTS Gui)
+target_include_directories(diec PRIVATE $<TARGET_PROPERTY:Qt${DIE_QT_MAJOR}::Gui,INTERFACE_INCLUDE_DIRECTORIES>)
+target_link_libraries(diec PRIVATE $<TARGET_LINKER_FILE:Qt${DIE_QT_MAJOR}::Gui>)
+
+# [Helper] YARA for helperyara.cpp only, so diec's other files are compiled as before
+if(WITH_YARA)
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/../gui/helper/helperyara.cpp PROPERTIES
+        COMPILE_DEFINITIONS USE_YARA
+        INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/dep/XYara/3rdparty/yara/src/include")
+    target_link_libraries(diec PRIVATE yara)
+endif()
 
 if(TARGET die_update)
     add_dependencies(diec die_update)

@@ -2,7 +2,7 @@
 // table row, exportable as CSV. The work runs off the GUI thread; nothing is ever executed.
 #include "helperbatch.h"
 
-#include "helpercolors.h"
+#include "helpercalmrows.h"
 
 #include <QCheckBox>
 #include <QDir>
