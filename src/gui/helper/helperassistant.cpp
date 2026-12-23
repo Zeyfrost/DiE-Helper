@@ -291,7 +291,9 @@ QString HelperAssistant::_protectedSummary(const STATE &state)
         return state.verdict.listNamedPackers.join(", ");
     }
 
-    return tr("unknown packer, %1").arg(HelperVerdict::certaintyToString(state.verdict.packing));
+    const QString &sLike = state.evidence.sPackerOfSections;
+
+    return (sLike.isEmpty() ? tr("unknown packer, %1") : tr("looks like %1, %2").arg(sLike)).arg(HelperVerdict::certaintyToString(state.verdict.packing));
 }
 
 bool HelperAssistant::_isProtector(const STATE &state, QString *psName) const
@@ -762,7 +764,9 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
         if (!sName.isEmpty()) {
             m_sHeadline = tr("%1 detected. The plan below unpacks it and cleans the result (%2 steps; fallbacks only run if needed).").arg(sName).arg(nSteps);
         } else {
-            m_sHeadline = tr("Packed by an unknown packer (%1). The plan tries to decompress and rebuild it (%2 steps).")
+            const QString &sLike = m_original.evidence.sPackerOfSections;
+            m_sHeadline = tr("Packed by %1 (%2). The plan tries to decompress and rebuild it (%3 steps).")
+                              .arg(sLike.isEmpty() ? tr("an unknown packer") : tr("what looks like %1").arg(sLike))
                               .arg(HelperVerdict::certaintyToString(m_original.verdict.packing))
                               .arg(nSteps);
         }

@@ -953,9 +953,10 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         result.level = LEVEL_PACKED;
     } else if (nPackingScore >= N_PACKED_SCORE) {
         const bool bConfirmed = (result.packing == CERTAINTY_CONFIRMED);
-        sHeadline = bConfirmed ? tr("PACKED - unknown packer") : tr("LIKELY PACKED - unknown packer");
-        sShort = bConfirmed ? tr("Packed (unknown packer)") : tr("Likely packed (unknown packer)");
-        sTabTitle = bConfirmed ? tr("Packing: unknown packer") : tr("Packing: likely packed");
+        const QString sPacker = evidence.sPackerOfSections.isEmpty() ? tr("unknown packer") : tr("looks like %1").arg(evidence.sPackerOfSections);
+        sHeadline = bConfirmed ? tr("PACKED - %1").arg(sPacker) : tr("LIKELY PACKED - %1").arg(sPacker);
+        sShort = bConfirmed ? tr("Packed (%1)").arg(sPacker) : tr("Likely packed (%1)").arg(sPacker);
+        sTabTitle = bConfirmed ? tr("Packing: %1").arg(sPacker) : tr("Packing: likely packed");
         result.level = LEVEL_PACKED;
     } else if (nPackingScore >= N_SUSPICIOUS_SCORE) {
         sHeadline = tr("POSSIBLY PACKED - weak signs only");

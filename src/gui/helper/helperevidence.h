@@ -100,6 +100,7 @@ public:
         qint64 nOverlayOffset;  // -1 if none
         qint64 nOverlaySize;
         QString sProtector;           // a protector this module recognized itself ("VMProtect")
+        QString sPackerOfSections;    // the packer whose section names the file has; names can be faked
         bool bOverlayIsZip;        // the data after the image is an ordinary ZIP archive that anyone can open
         bool bOverlayIsSignature;  // the data after the image is only the file's digital signature
         // native x86/x64 code, tested by its own call instructions (see _testCode): both false = not tested

@@ -120,6 +120,25 @@ static bool _isWindowsSectionName(const QString &sName)
            (sName == "INITKDBG") || (sName == "MINIEX") || (sName == "CFGRO") || (sName == ".guids") || (sName == ".ndata");
 }
 
+// the packer or protector that gives its sections this name. Only names that no ordinary program had (6,200 checked); UPX
+// has its own check, and general ones like ".packed" name nobody
+static QString _packerOfSectionName(const QString &sName)
+{
+    static const QHash<QString, QString> mapNames = {
+        {".aspack", "ASPack"},     {".adata", "ASPack"},       {".ccg", "CCG"},           {"BitArts", "Crunch"},     {"DAStub", "DAStub"},      {"!EPack", "EPack"},
+        {".enigma1", "Enigma"},    {".enigma2", "Enigma"},     {"kkrunchy", "kkrunchy"},  {".MaskPE", "MaskPE"},     {".MPRESS1", "MPRESS"},    {".MPRESS2", "MPRESS"},
+        {".neolite", "NeoLite"},   {".neolit", "NeoLite"},     {".nsp0", "NsPack"},       {".nsp1", "NsPack"},       {".nsp2", "NsPack"},       {"nsp0", "NsPack"},
+        {"nsp1", "NsPack"},        {"nsp2", "NsPack"},         {"PEPACK!!", "PEPack"},    {"pebundle", "PEBundle"},  {"PEBundle", "PEBundle"},  {"PEC2TO", "PECompact"},
+        {"PEC2", "PECompact"},     {"PEC2MO", "PECompact"},    {"pec1", "PECompact"},     {"pec2", "PECompact"},     {"PELOCKnt", "PELock"},    {".perplex", "Perplex"},
+        {"PESHiELD", "PEShield"},  {".petite", "Petite"},      {"ProCrypt", "ProCrypt"},  {".RLPack", "RLPack"},     {".RPCrypt", "RPCrypt"},   {"RCryptor", "RPCrypt"},
+        {".sforce3", "StarForce"}, {".shrink1", "Shrinker"},   {".shrink2", "Shrinker"},  {".shrink3", "Shrinker"},  {".spack", "Simple Pack"}, {".svkp", "SVKP"},
+        {"Themida", "Themida"},    {".Themida", "Themida"},    {".themida", "Themida"},   {"WinLicen", "WinLicense"}, {".winlice", "WinLicense"}, {".Upack", "Upack"},
+        {".ByDwing", "Upack"},     {".vmp0", "VMProtect"},     {".vmp1", "VMProtect"},    {".vmp2", "VMProtect"},    {"VProtect", "VProtect"},  {".WWPACK", "WWPack"},
+        {".WWP32", "WWPack32"},    {".yP", "yoda's Protector"}, {".y0da", "yoda's Protector"}};
+
+    return mapNames.value(sName);
+}
+
 static bool _isBssLikeName(const QString &sName)
 {
     return (sName == ".bss") || (sName == "BSS") || (sName == ".textbss") || (sName == ".data") || (sName == "DATA") || (sName == ".tls") || (sName == ".CRT") || (sName == ".ndata");
@@ -2440,6 +2459,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         bool bSmallRWX = true;
         qint32 nFirstRWX = -1;
         QStringList listUnusual;
+        QStringList listPackerNames;
 
         for (qint32 i = 0; i < nNumberOfSections; i++) {
             const SECTION &section = listReal.at(i);
@@ -2456,7 +2476,12 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                 }
             }
 
-            if (section.bIsUnusualName && !listUnusual.contains(_sectionLabel(section))) {
+            const QString sPacker = _packerOfSectionName(section.sName);
+
+            if (!sPacker.isEmpty()) {
+                listPackerNames.append(section.sName);
+                result.sPackerOfSections = result.sPackerOfSections.isEmpty() ? sPacker : result.sPackerOfSections;
+            } else if (section.bIsUnusualName && !listUnusual.contains(_sectionLabel(section))) {
                 listUnusual.append(_sectionLabel(section));
             }
 
@@ -2500,6 +2525,11 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
                 _addIndicator(&result, "rwx_section", CATEGORY_PACKING, bSmallRWX ? SEVERITY_LOW : SEVERITY_MEDIUM, bSmallRWX ? 3 : 10, "RWX section",
                               QString("Writable + executable: %1").arg(listRWX.join(", ")));
             }
+        }
+
+        if (!listPackerNames.isEmpty()) {
+            _addIndicator(&result, "packer_section_names", CATEGORY_PACKING, SEVERITY_MEDIUM, 15, QString("Section names of %1").arg(result.sPackerOfSections),
+                          listPackerNames.join(", "));
         }
 
         if (!listUnusual.isEmpty() && !bHybrid) {
