@@ -299,6 +299,26 @@ static QList<HelperNetInfo::RESOURCE> _embeddedResources(XPE *pPE, const XCLIAss
     return listResult;
 }
 
+// A strong-name key (.snk): the header of an RSA key and exactly the size that belongs to it. The numbers are random by nature
+static bool _isStrongNameKey(const QByteArray &baData, qint64 nSize)
+{
+    // key type, version 2, reserved, algorithm (0x2400 sign, 0xA400 exchange), "RSA1" / "RSA2", bits
+    if ((baData.size() < 20) || (baData.mid(1, 3) != QByteArray("\x02\x00\x00", 3)) ||
+        ((baData.mid(4, 4) != QByteArray("\x00\x24\x00\x00", 4)) && (baData.mid(4, 4) != QByteArray("\x00\xA4\x00\x00", 4)))) {
+        return false;
+    }
+
+    const quint8 *p = (const quint8 *)baData.constData();
+    const qint64 nBits = (qint64)p[12] | ((qint64)p[13] << 8) | ((qint64)p[14] << 16) | ((qint64)p[15] << 24);
+
+    if ((nBits < 384) || (nBits > 16384) || (nBits % 16)) {
+        return false;
+    }
+
+    return ((p[0] == 0x07) && (baData.mid(8, 4) == "RSA2") && (nSize == 20 + nBits / 16 * 9)) ||
+           ((p[0] == 0x06) && (baData.mid(8, 4) == "RSA1") && (nSize == 20 + nBits / 8));
+}
+
 // Random-looking and no known format. Costura's resources are raw deflate without a header: they look random as well.
 // Measured on 878 installed .NET programs: no resource passes; copies with encrypted resources (256 B and more): 58 of 60
 static bool _isEncryptedResource(XPE *pPE, const HelperNetInfo::RESOURCE &resource)
@@ -323,6 +343,10 @@ static bool _isEncryptedResource(XPE *pPE, const HelperNetInfo::RESOURCE &resour
         }
     }
 
+    if (_isStrongNameKey(baData, resource.nSize)) {
+        return false;
+    }
+
     // a resource that inflates is compressed, not encrypted: the F# compiler stores FSharpSignatureCompressedData /
     // FSharpOptimizationCompressedData and DeflateStream resources as a headerless raw-deflate stream, which looks
     // random but is not the magic the format test knows. Encrypted bytes never reach a clean end of stream.
@@ -342,7 +366,7 @@ static bool _isEncryptedResource(XPE *pPE, const HelperNetInfo::RESOURCE &resour
     return !HelperEvidence::isKnownCompressedFormat(baData.left(16)) && HelperEvidence::looksEncrypted((const quint8 *)baData.constData(), baData.size());
 }
 
-QList<HelperNetInfo::RESOURCE> HelperNetInfo::encryptedResources(QIODevice *pDevice)
+QList<HelperNetInfo::RESOURCE> HelperNetInfo::encryptedResources(QIODevice *pDevice, QList<RESOURCE> *plistAll)
 {
     QList<RESOURCE> listResult;
     XPE pe(pDevice);
@@ -363,6 +387,10 @@ QList<HelperNetInfo::RESOURCE> HelperNetInfo::encryptedResources(QIODevice *pDev
         XBinary::_MEMORY_MAP memoryMap = pe.getMemoryMap();
 
         for (const RESOURCE &resource : _embeddedResources(&pe, cliInfo, &memoryMap)) {
+            if (plistAll) {
+                plistAll->append(resource);
+            }
+
             if (_isEncryptedResource(&pe, resource)) {
                 listResult.append(resource);
             }

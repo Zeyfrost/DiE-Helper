@@ -47,7 +47,8 @@ public:
 
     static RESULT analyze(const QString &sFileName, XBinary::PDSTRUCT *pPdStruct = nullptr);
     // the embedded manifest resources whose bytes look encrypted (random and no known format; Costura's are left out)
-    static QList<RESOURCE> encryptedResources(QIODevice *pDevice);
+    // plistAll: all embedded resources
+    static QList<RESOURCE> encryptedResources(QIODevice *pDevice, QList<RESOURCE> *plistAll = nullptr);
     // 0: compiler-generated or empty (ignored), 1: looks normal, 2: looks scrambled (the rule behind the evidence count)
     static qint32 classifyName(const QString &sName);
     // non-printable / non-ASCII characters as \uXXXX

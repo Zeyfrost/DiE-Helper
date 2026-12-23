@@ -120,6 +120,51 @@ static bool _isWindowsSectionName(const QString &sName)
            (sName == "INITKDBG") || (sName == "MINIEX") || (sName == "CFGRO") || (sName == ".guids") || (sName == ".ndata");
 }
 
+// A wrapper DLL passes its calls on to another DLL and looks up its own function names there: they are in the file a second
+// time, outside the export table (at least a quarter of them, and three: one name can be there by chance)
+static bool _isWrapperDll(XPE *pPE, XBinary::_MEMORY_MAP *pMemoryMap)
+{
+    const qint64 nMaxSize = 16 * 1024 * 1024;
+    const XPE_DEF::IMAGE_DATA_DIRECTORY directory = pPE->getOptionalHeader_DataDirectory(XPE_DEF::S_IMAGE_DIRECTORY_ENTRY_EXPORT);
+    const qint64 nTable = XBinary::relAddressToOffset(pMemoryMap, directory.VirtualAddress);
+
+    if ((directory.VirtualAddress == 0) || (nTable <= 0) || (pPE->getSize() > nMaxSize)) {
+        return false;
+    }
+
+    const XPE::EXPORT_HEADER exportHeader = pPE->getExport(pMemoryMap, false, nullptr);
+    QSet<QByteArray> setNames;
+
+    for (qint32 i = 0; i < exportHeader.listPositions.count(); i++) {
+        const QByteArray baName = exportHeader.listPositions.at(i).sFunctionName.toLatin1();
+
+        if (baName.size() >= 6) {
+            setNames.insert(baName);
+        }
+    }
+
+    const QByteArray baData = pPE->read_array(0, pPE->getSize());
+    QSet<QByteArray> setFound;
+
+    for (qint64 nStart = 0; !setNames.isEmpty() && (nStart < baData.size());) {
+        qint64 nEnd = baData.indexOf('\0', nStart);
+        nEnd = (nEnd == -1) ? baData.size() : nEnd;
+        const bool bInTable = (nStart >= nTable) && (nStart < nTable + (qint64)directory.Size);
+
+        if (!bInTable && (nEnd - nStart >= 6) && (nEnd - nStart <= 256)) {
+            const QByteArray baName = baData.mid(nStart, nEnd - nStart);
+
+            if (setNames.contains(baName)) {
+                setFound.insert(baName);
+            }
+        }
+
+        nStart = nEnd + 1;
+    }
+
+    return (setFound.count() >= 3) && (setFound.count() * 4 >= setNames.count());
+}
+
 // The .NET directory leads to metadata. kkrunchy, for one, keeps its own code in that part of the header
 static bool _hasNetMetadata(XPE *pPE, XBinary::_MEMORY_MAP *pMemoryMap)
 {
@@ -439,6 +484,22 @@ static bool _isKnownCompressedFormat(const QByteArray &baStart)
     return false;
 }
 
+// a compressed picture with a plain header: width, height, 24 or 32 bits per pixel, and less data than the pixels need
+// (Windows ribbon: 388 of 388; random data: 1 of a million)
+static bool _isPackedPicture(const QByteArray &baStart, qint64 nSize)
+{
+    if (baStart.size() < 6) {
+        return false;
+    }
+
+    const uchar *p = (const uchar *)baStart.constData();
+    const qint64 nWidth = qFromLittleEndian<quint16>(p);
+    const qint64 nHeight = qFromLittleEndian<quint16>(p + 2);
+    const qint64 nBits = qFromLittleEndian<quint16>(p + 4);
+
+    return (nWidth > 0) && (nWidth <= 4096) && (nHeight > 0) && (nHeight <= 4096) && ((nBits == 24) || (nBits == 32)) && (nSize < nWidth * nHeight * nBits / 8);
+}
+
 // Is a code section ordinary machine code? In x86/x64 code most E8 bytes are "call rel32" instructions, and the target
 // lies in the program's own code. In compressed or encrypted bytes the distance is random and almost never does.
 // Measured on 602 code sections of 900 installed programs: the lowest share was 0.15; packed or encrypted code (UPX, XOR
@@ -506,6 +567,10 @@ static const qint64 N_RANDOM_SCAN_MAX = 4 * 1024 * 1024;  // per section
 // count there, outside the resources (normal: 4 of 1738 programs, all from one vendor; copies: 12 of 12)
 static const qint64 N_NET_RANDOM_BLOB = 4096;
 static const qint64 N_NATIVE_RANDOM_BLOB = 24 * 1024;
+// Cipher tables hold every byte value exactly equally often (Kuznyechik in GnuTLS: chi-square 1 and 4 over 28 KB). Encrypted
+// data is never that even: 208 and more in the encryption samples, 182 at least in 3000 random stretches
+static const double D_TABLE_CHI_MAX = 60;
+static const qint64 N_TABLE_MIN_SIZE = 4096;
 
 static double _bytesEntropy(const quint8 *p, qint64 nSize)
 {
@@ -605,6 +670,63 @@ static const qint32 N_MAX_ZLIB_TRIES = 4096;
 static const qint64 N_MAX_GZIP_OUTPUT = 64LL * 1024 * 1024;
 static const qint64 N_MAX_UNPACK_TIME = 10000;  // ms for all tries on one block: a crafted file can make each of them slow
 
+// The tables of a fast AES (four to encrypt, four to decrypt, 1 KB each, in both byte orders). The ones to decrypt look
+// random, and together they make a stretch of 4 KB: every cryptography library has them (mscorlib, System.Core)
+static const QList<QByteArray> &_aesTables()
+{
+    static const QList<QByteArray> listTables = []() {
+        auto multiply = [](quint32 a, quint32 b) {
+            quint32 nResult = 0;
+
+            for (; b; b >>= 1) {
+                nResult ^= (b & 1) ? a : 0;
+                a = (a << 1) ^ ((a & 0x80) ? 0x11B : 0);
+            }
+
+            return (quint8)nResult;
+        };
+
+        quint8 box[256] = {};
+        quint8 inverse[256] = {};
+
+        for (qint32 i = 0; i < 256; i++) {
+            quint32 n = 0;  // 1 / i
+
+            for (quint32 k = 1; i && (k < 256) && !n; k++) {
+                n = (multiply((quint32)i, k) == 1) ? k : 0;
+            }
+
+            box[i] = (quint8)(n ^ (n << 1 | n >> 7) ^ (n << 2 | n >> 6) ^ (n << 3 | n >> 5) ^ (n << 4 | n >> 4) ^ 0x63);
+            inverse[box[i]] = (quint8)i;
+        }
+
+        QList<QByteArray> listResult;
+
+        for (bool bDecrypt : {false, true}) {
+            const quint8 factors[2][4] = {{2, 1, 1, 3}, {14, 9, 13, 11}};
+
+            for (bool bReversed : {false, true}) {
+                for (qint32 nTurn = 0; nTurn < 4; nTurn++) {
+                    QByteArray baTable;
+
+                    for (qint32 i = 0; i < 256; i++) {
+                        for (qint32 k = 0; k < 4; k++) {
+                            const qint32 nByte = bReversed ? 3 - k : k;
+                            baTable.append((char)multiply(bDecrypt ? inverse[i] : box[i], factors[bDecrypt ? 1 : 0][(nByte + 4 - nTurn) % 4]));
+                        }
+                    }
+
+                    listResult.append(baTable);
+                }
+            }
+        }
+
+        return listResult;
+    }();
+
+    return listTables;
+}
+
 // Pictures and archives whose end can be found (PNG, JPEG, ZIP, gzip, zlib): their bytes look random for an ordinary reason
 static QList<QPair<qint64, qint64>> _knownDataRanges(const QByteArray &baData)
 {
@@ -678,6 +800,16 @@ static QList<QPair<qint64, qint64>> _knownDataRanges(const QByteArray &baData)
             if ((nStart >= 0) && (nStart + table.nSize <= nSize) && (memcmp(p + nStart + table.nSize / 2, baSecond.constData(), baSecond.size()) == 0) &&
                 (memcmp(p + nStart + table.nSize / 4 * 3, baThird.constData(), baThird.size()) == 0)) {
                 listResult.append(qMakePair(nStart, nStart + table.nSize));
+            }
+        }
+    }
+
+    for (const QByteArray &baTable : _aesTables()) {
+        const QByteArray baFirst = baTable.left(16);
+
+        for (qint64 i = baData.indexOf(baFirst); (i != -1) && (i + baTable.size() <= nSize); i = baData.indexOf(baFirst, i + 16)) {
+            if (memcmp(p + i, baTable.constData(), baTable.size()) == 0) {
+                listResult.append(qMakePair(i, i + (qint64)baTable.size()));
             }
         }
     }
@@ -860,6 +992,29 @@ bool HelperEvidence::isKnownCompressedFormat(const QByteArray &baStart)
     return _isKnownCompressedFormat(baStart);
 }
 
+// more even than random data can be: a table in which every byte value has its place
+static bool _isEvenTable(const quint8 *p, qint64 nSize)
+{
+    if (nSize < N_TABLE_MIN_SIZE) {
+        return false;
+    }
+
+    qint64 nCounts[256] = {};
+
+    for (qint64 i = 0; i < nSize; i++) {
+        nCounts[p[i]]++;
+    }
+
+    const double dCell = nSize / 256.0;
+    double dChi = 0;
+
+    for (qint64 nCount : nCounts) {
+        dChi += (nCount - dCell) * (nCount - dCell) / dCell;
+    }
+
+    return dChi < D_TABLE_CHI_MAX;
+}
+
 // Random-looking stretches that are no picture or archive: 1 KB windows every 256 bytes, judged by looksEncrypted; windows
 // at most two steps apart are joined. Returns (offset, size) pairs. A cheap entropy check comes first, so ordinary data
 // costs little
@@ -957,6 +1112,9 @@ static QList<QPair<qint64, qint64>> _randomBlobs(const QByteArray &baData)
         listResult.append(qMakePair(nStart * N_RANDOM_STEP, (nLast - nStart) * N_RANDOM_STEP + N_RANDOM_WINDOW));
     }
 
+    listResult.erase(std::remove_if(listResult.begin(), listResult.end(), [p](const QPair<qint64, qint64> &blob) { return _isEvenTable(p + blob.first, blob.second); }),
+                     listResult.end());
+
     return listResult;
 }
 
@@ -986,6 +1144,48 @@ static qint64 _blobsTotal(const QList<QPair<qint64, qint64>> &listBlobs)
     }
 
     return nResult;
+}
+
+// An encrypted resource is random from end to end. Short random-looking stretches that make up less than half of a resource
+// are parts of a table (the sort keys for Chinese in Mono's mscorlib). Not for containers, where one entry can be
+// encrypted: .resources and programs. nBase: file offset of the stretches, nScanned: bytes looked at from there
+static QList<QPair<qint64, qint64>> _withoutTableParts(XPE *pPE, const QList<QPair<qint64, qint64>> &listBlobs, qint64 nBase, qint64 nScanned,
+                                                       const QList<HelperNetInfo::RESOURCE> &listResources)
+{
+    QList<QPair<qint64, qint64>> listResult = listBlobs;
+
+    if (_largestBlob(listBlobs) < N_NET_RANDOM_BLOB) {
+        return listResult;
+    }
+
+    for (const HelperNetInfo::RESOURCE &resource : listResources) {
+        const qint64 nFrom = resource.nOffset - nBase;
+        const qint64 nTo = nFrom + resource.nSize;
+
+        if ((resource.nSize < 2 * N_NET_RANDOM_BLOB) || (nFrom < 0) || (nTo > nScanned)) {
+            continue;
+        }
+
+        QList<QPair<qint64, qint64>> listInside;
+        QList<QPair<qint64, qint64>> listOthers;
+
+        for (const QPair<qint64, qint64> &blob : listResult) {
+            const qint64 nMiddle = blob.first + blob.second / 2;
+            ((nMiddle >= nFrom) && (nMiddle < nTo) ? listInside : listOthers).append(blob);
+        }
+
+        if (listInside.isEmpty() || (_largestBlob(listInside) >= 2 * N_NET_RANDOM_BLOB) || (_blobsTotal(listInside) * 2 >= resource.nSize)) {
+            continue;
+        }
+
+        const QByteArray baStart = pPE->read_array(resource.nOffset, 4);
+
+        if (!baStart.startsWith("MZ") && (baStart != QByteArray("\xCE\xCA\xEF\xBE", 4))) {
+            listResult = listOthers;
+        }
+    }
+
+    return listResult;
 }
 
 // Code XOR-ed with one byte, or with one byte added, keeps its entropy. But every byte that could be a hidden E8 names its
@@ -1933,7 +2133,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
             const bool bOwnData = record.irin[0].bIsName || (record.irin[0].nID == 10) || (record.irin[0].nID > 24);  // RCDATA and types of the program's own
 
             if (!bOwnData || (record.nSize < 0x4000) || (record.nOffset <= 0) || (record.nOffset + record.nSize > nFileSize) || (listRandomResources.count() >= 20) ||
-                _isKnownCompressedFormat(pe.read_array(record.nOffset, 16)) || (_getEntropy(&pe, record.nOffset, qMin<qint64>(record.nSize, 0x100000)) < 7.9)) {
+                _isKnownCompressedFormat(pe.read_array(record.nOffset, 16)) || _isPackedPicture(pe.read_array(record.nOffset, 16), record.nSize) || (_getEntropy(&pe, record.nOffset, qMin<qint64>(record.nSize, 0x100000)) < 7.9)) {
                 continue;
             }
 
@@ -1968,17 +2168,22 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
     // and not Qt's compressed MIME table
     QList<QList<QPair<qint64, qint64>>> listRandomBlobs;
 
+    // .NET resources tested one by one: also the small ones (a key, a configuration) that no stretch of 4 KB shows
+    QList<HelperNetInfo::RESOURCE> listNetResources;
+    const QList<HelperNetInfo::RESOURCE> listEncryptedResources =
+        (result.bIsNET && (result.nFileSize <= N_NET_MAX_DEEP_SCAN)) ? HelperNetInfo::encryptedResources(&file, &listNetResources) : QList<HelperNetInfo::RESOURCE>();
+
     for (const SECTION &section : listReal) {
         const bool bScan = result.bIsNET ? (section.nRawSize >= N_NET_RANDOM_BLOB)
                                          : (!section.bExecute && (section.nRawSize >= N_NATIVE_RANDOM_BLOB) && (section.sName != ".rsrc") && (section.sName != ".qtmimed"));
 
         listRandomBlobs.append((bScan && !setSkipped.contains(section.nIndex)) ? _randomBlobs(pe.read_array(section.nRawOffset, qMin<qint64>(section.nRawSize, N_RANDOM_SCAN_MAX)))
                                      : QList<QPair<qint64, qint64>>());
-    }
 
-    // .NET resources tested one by one: also the small ones (a key, a configuration) that no stretch of 4 KB shows
-    const QList<HelperNetInfo::RESOURCE> listEncryptedResources =
-        (result.bIsNET && (result.nFileSize <= N_NET_MAX_DEEP_SCAN)) ? HelperNetInfo::encryptedResources(&file) : QList<HelperNetInfo::RESOURCE>();
+        if (result.bIsNET) {
+            listRandomBlobs.last() = _withoutTableParts(&pe, listRandomBlobs.last(), section.nRawOffset, qMin<qint64>(section.nRawSize, N_RANDOM_SCAN_MAX), listNetResources);
+        }
+    }
 
     for (const SECTION &section : listReal) {
         listCodeTests.append((bTestCode && section.bExecute && (section.nRawSize >= N_ENTROPY_MIN_SIZE) && !setSkipped.contains(section.nIndex)) ? _testCode(&pe, section, listReal) : CODETEST());
@@ -2098,6 +2303,8 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
             setDataInCode.insert(result.nEntryPointSection);
         }
     }
+
+    const bool bWrapper = result.bIsDll && !result.bIsNET && (result.nImportFunctions > 0) && (result.nImportFunctions <= 20) && _isWrapperDll(&pe, &memoryMap);
 
     file.close();
 
@@ -2600,8 +2807,10 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         }
 
         if (bHasGetProcAddress && (result.nImportFunctions <= 20)) {
-            _addIndicator(&result, "dynamic_api_resolution", CATEGORY_OBFUSCATION, SEVERITY_MEDIUM, 10, "Dynamic API resolution",
-                          QString("GetProcAddress imported with only %1 static import(s)").arg(result.nImportFunctions));
+            _addIndicator(&result, "dynamic_api_resolution", CATEGORY_OBFUSCATION, bWrapper ? SEVERITY_LOW : SEVERITY_MEDIUM, bWrapper ? 3 : 10, "Dynamic API resolution",
+                          QString("GetProcAddress imported with only %1 static import(s)%2")
+                              .arg(result.nImportFunctions)
+                              .arg(bWrapper ? QString(": passes its own functions on to another DLL") : QString()));
         }
     }
 
@@ -2734,6 +2943,13 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
             }
 
             const bool bLoose = (_largestBlob(listRandomBlobs.at(i)) >= N_NET_RANDOM_BLOB);
+
+            // dense resources without a random-looking stretch (icons, the compiler's profile data in Microsoft's libraries):
+            // the other sections have this test above, .rsrc has a branch of its own there
+            if (!bLoose && (section.sName == ".rsrc") && (section.nRawSize >= N_NET_RANDOM_BLOB) && (section.nRawSize <= N_RANDOM_SCAN_MAX) &&
+                !setSkipped.contains(section.nIndex)) {
+                continue;
+            }
 
             if (((section.dEntropy >= D_ENTROPY_HIGH) && (section.nRawSize >= N_ENTROPY_MIN_SIZE) && !result.listDenseNotRandom.contains(section.sName)) || bLoose) {
                 listHigh.append(QString("%1 (%2, entropy %3%4)")

@@ -2977,6 +2977,88 @@ bool _decodingCall(VM &vm, quint32 nToken)
     return _bclIds().contains(_bclKey(sType, sName, nParams)) || (((sType == "System.String") || (sType == "System.Text.StringBuilder")) && (sName == ".ctor"));
 }
 
+// whether a method (or one it calls directly) makes new characters or bytes: xor, a conversion to char or byte, a look-up.
+// pMemo is the one of _decryptorLike; the bits above the row number tell the entries apart
+bool _changesText(VM &vm, quint32 nMethod, QHash<quint32, bool> *pMemo, bool bCallees = true)
+{
+    static const QSet<quint32> stOps = {0x61, 0xD1, 0xD2, 0x86, 0x87, 0xB3, 0xB4, 0xB5, 0xB6};  // xor, conv(.ovf).u2 / .u1 / .i2 / .i1
+    static const QSet<QString> stNames = {"ToChar", "ToByte", "ToInt32", "Parse", "IndexOf"};
+    const quint32 nKey = (bCallees ? 0x80000000 : 0x81000000) | nMethod;
+
+    if (pMemo->contains(nKey)) {
+        return pMemo->value(nKey);
+    }
+
+    HelperNetMeta &meta = vm.meta();
+    QSharedPointer<METHOD> pMethod = vm.method(meta.rows(0x06).at(nMethod - 1).value(0));
+    bool bResult = false;
+
+    for (qint32 i = 0; pMethod->bValid && (i < pMethod->listIns.count()) && !bResult; i++) {
+        const INS &ins = pMethod->listIns.at(i);
+        const quint32 nTable = (quint32)ins.nArg >> 24;
+        const quint32 nIndex = (quint32)ins.nArg & 0xFFFFFF;
+
+        if (stOps.contains((quint32)ins.nOp)) {
+            bResult = true;
+        } else if (!bCallees || ((ins.nOp != 0x28) && (ins.nOp != 0x6F) && (ins.nOp != 0x73)) || (nIndex == 0)) {
+            continue;
+        } else if ((nTable == 0x0A) && ((qint32)nIndex <= meta.rowCount(0x0A))) {
+            bResult = stNames.contains(meta.string(meta.rows(0x0A).at(nIndex - 1).value(1)));
+        } else if ((nTable == 0x06) && ((qint32)nIndex <= meta.rowCount(0x06))) {
+            bResult = _changesText(vm, nIndex, pMemo, false);
+        }
+    }
+
+    pMemo->insert(nKey, bResult);
+
+    return bResult;
+}
+
+// whether a method (or one it calls) takes its result from this computer or from chance: the registry, data Windows encrypted
+// for this user (DPAPI), the user's name, a new GUID, random numbers. No obfuscator can hide a constant behind that when it
+// builds the program: the constants are plain names (of a registry value, a pipe, a file)
+bool _machineValue(VM &vm, quint32 nMethod, QHash<quint32, bool> *pMemo, qint32 nDepth = 0)
+{
+    static const QSet<QString> stTypes = {"Microsoft.Win32.Registry", "Microsoft.Win32.RegistryKey", "System.Security.Cryptography.ProtectedData",
+                                          "System.Security.Cryptography.RandomNumberGenerator", "System.Security.Cryptography.RNGCryptoServiceProvider",
+                                          "System.Security.Principal.WindowsIdentity"};
+    static const QSet<QString> stMethods = {"System.Guid::NewGuid", "System.Environment::get_UserName", "System.Environment::get_MachineName"};
+    const quint32 nKey = ((quint32)(0x40 + nDepth) << 24) | nMethod;  // (see _changesText)
+
+    if (pMemo->contains(nKey)) {
+        return pMemo->value(nKey);
+    }
+
+    HelperNetMeta &meta = vm.meta();
+    QSharedPointer<METHOD> pMethod = vm.method(meta.rows(0x06).at(nMethod - 1).value(0));
+    bool bResult = false;
+
+    for (qint32 i = 0; pMethod->bValid && (i < pMethod->listIns.count()) && !bResult; i++) {
+        const INS &ins = pMethod->listIns.at(i);
+
+        if ((ins.nOp != 0x28) && (ins.nOp != 0x6F) && (ins.nOp != 0x73)) {
+            continue;
+        }
+
+        const quint32 nTable = (quint32)ins.nArg >> 24;
+        const quint32 nIndex = (quint32)ins.nArg & 0xFFFFFF;
+
+        if (nTable == 0x0A) {
+            QString sName;
+            qint32 nParams = 0;
+            const QString sType = _memberRefTypeName(vm, (quint32)ins.nArg, &sName, &nParams);
+
+            bResult = stTypes.contains(sType) || stMethods.contains(sType + "::" + sName);
+        } else if ((nTable == 0x06) && (nDepth < 2) && (nIndex > 0) && ((qint32)nIndex <= meta.rowCount(0x06))) {
+            bResult = _machineValue(vm, nIndex, pMemo, nDepth + 1);
+        }
+    }
+
+    pMemo->insert(nKey, bResult);
+
+    return bResult;
+}
+
 // whether a method (or one it calls) works the way decryptors do: xor on array data, decoding calls, static data
 bool _decryptorLike(VM &vm, quint32 nMethod, QHash<quint32, bool> *pMemo, qint32 nDepth = 0)
 {
@@ -3028,6 +3110,11 @@ bool _decryptorLike(VM &vm, quint32 nMethod, QHash<quint32, bool> *pMemo, qint32
             // ResourceManager.GetString and the like fetch a text by its name (every .NET library's messages); only an
             // encoding's GetString turns bytes into text
             bResult = _isDecodingName(sName) && !((sName == "GetString") && !sType.isEmpty() && !sType.startsWith("System.Text."));
+
+            // reading a text character by character decodes nothing by itself: quoting for SQL or making a valid name does it too
+            if (bResult && ((sName == "get_Chars") || (sName == "ToCharArray"))) {
+                bResult = _changesText(vm, nMethod, pMemo);
+            }
         } else if ((nTable == 0x06) && (nDepth < 2)) {
             quint32 nCallee = (quint32)ins.nArg & 0xFFFFFF;
 
@@ -3066,6 +3153,15 @@ bool _stringGetter(VM &vm, quint32 nMethod, const QHash<quint32, bool> &mapWritt
 
         if (((ins.nOp == 0x28) || (ins.nOp == 0x6F) || (ins.nOp == 0x73)) && (nTable == 0x0A) && !_decodingCall(vm, (quint32)ins.nArg)) {
             return false;
+        }
+
+        // a function of Windows or of another library (P/Invoke: a method without a body), such as gethostname
+        if ((ins.nOp == 0x28) && (nTable == 0x06)) {
+            const quint32 nCallee = (quint32)ins.nArg & 0xFFFFFF;
+
+            if ((nCallee == 0) || ((qint32)nCallee > vm.meta().rowCount(0x06)) || (vm.meta().rows(0x06).at(nCallee - 1).value(0) == 0)) {
+                return false;
+            }
         }
 
         if ((ins.nOp == 0x7E) && (nTable == 0x04) && mapWritten.value((quint32)ins.nArg & 0xFFFFFF)) {
@@ -3269,7 +3365,7 @@ QList<CANDIDATE> _findCandidates(VM &vm, const QHash<quint32, bool> &mapWritten,
                     listValues.append(constant.second);
                 }
 
-                if (!bConstants) {
+                if (!bConstants || (!bInst && _machineValue(vm, nCallee, &mapDecryptor))) {
                     continue;
                 }
 

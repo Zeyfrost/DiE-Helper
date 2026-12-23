@@ -980,7 +980,8 @@ HelperApiHash::BYNUMBER HelperApiHash::lookedUpByNumber(const HelperCodeChecks::
                     break;
                 }
 
-                const bool bMemory = insn.sOperands.contains(QChar('[')) && !insn.sOperands.contains(QString("sp"));
+                const bool bStore = (insn.nOpcode == X86_INS_MOV) && insn.sOperands.section(QChar(','), 0, 0).contains(QChar('['));  // fills a structure: no header is read
+                const bool bMemory = insn.sOperands.contains(QChar('[')) && !bStore && !insn.sOperands.contains(QString("sp"));
                 const qint64 nDisp = (bMemory && insn.nDispSize) ? (qint64)_readLE(pData + nPos + insn.nDispOffset, insn.nDispSize) : -1;
                 const qint64 nImm = ((insn.nImmSize > 0) && (insn.nImmSize <= 4)) ? (qint64)_readLE(pData + nPos + insn.nImmOffset, insn.nImmSize) : -1;
                 const qint64 nDirectory = input.bIs64 ? 0x88 : 0x78;
