@@ -41,6 +41,7 @@ private:
         COLUMN_FILE = 0,
         COLUMN_TYPE,
         COLUMN_VERDICT,
+        COLUMN_CERTAINTY,
         COLUMN_PACKING,
         COLUMN_OBFUSCATION,
         COLUMN_DETECTIONS,
@@ -61,6 +62,7 @@ private:
         QString sType;       // "PE32 EXE", "PE64 DLL (.NET)", "ZIP", ...
         QString sVerdict;    // HelperVerdict::RESULT::sShort, "n/a" for non-PE files
         QColor colorVerdict; // invalid for "n/a"
+        QString sCertainty;
         qint32 nPackingScore;      // -1 = n/a
         qint32 nObfuscationScore;  // -1 = n/a
         QString sDetections;

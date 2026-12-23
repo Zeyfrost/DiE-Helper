@@ -20,8 +20,19 @@ public:
         LEVEL_PACKED         // named packer/protector/obfuscator or likely packed
     };
 
+    enum CERTAINTY {
+        CERTAINTY_NONE = 0,   // nothing found
+        CERTAINTY_WEAK,       // one kind of sign only
+        CERTAINTY_LIKELY,     // several kinds of signs that do not depend on each other
+        CERTAINTY_CONFIRMED   // an exact signature, or proven in the code
+    };
+
     struct RESULT {
         LEVEL level;
+        CERTAINTY packing;       // how sure each finding is
+        CERTAINTY obfuscation;
+        CERTAINTY antiAnalysis;
+        QStringList listPackingReasons;  // what speaks for packing: "unreadable code", "section layout"
         QColor color;            // what was found (helpercolors.h)
         QString sHeadlineHtml;   // "PACKED / PROTECTED: UPX 5.30<br>..." (HTML)
         QString sShort;          // plain one-liner for tables/CSV: "Packed: UPX 5.30 + anti-analysis"
@@ -44,6 +55,9 @@ public:
     static bool isPacked(const RESULT &verdict, const HelperEvidence::RESULT &evidence);
     static bool isObfuscated(const RESULT &verdict);  // a named obfuscator, or the score
     static bool isImportTableMissing(const HelperEvidence::RESULT &evidence);
+    static QString certaintyToString(CERTAINTY certainty);  // "confirmed", "likely", "weak signs"
+    // one text per finding: "packing: likely (unreadable code, section layout)"
+    static QStringList getCertaintyTexts(const RESULT &verdict);
 
     static QList<HelperEvidence::INDICATOR> getDetectionIndicators(const QList<XScanEngine::SCANSTRUCT> &listRecords, bool bIsNet = false);
     static QString getRecordTitle(const XScanEngine::SCANSTRUCT &scanStruct);  // "(Heur) Packer: UPX (5.30)"

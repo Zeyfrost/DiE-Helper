@@ -291,7 +291,7 @@ QString HelperAssistant::_protectedSummary(const STATE &state)
         return state.verdict.listNamedPackers.join(", ");
     }
 
-    return tr("unknown packer, packing score %1/100").arg(state.verdict.nPackingScore);
+    return tr("unknown packer, %1").arg(HelperVerdict::certaintyToString(state.verdict.packing));
 }
 
 bool HelperAssistant::_isProtector(const STATE &state, QString *psName) const
@@ -368,9 +368,9 @@ QList<HelperAssistant::STEP> HelperAssistant::_planLayer(const STATE &state, qin
                                         .arg(sPacker)));
     } else {
         listResult.append(_makeStep(KIND_DECOMPRESS_REBUILD, nLayer,
-                                    tr("No signature matched, but the evidence says packed (packing score %1/100). The generic decompressor tries the usual "
+                                    tr("No signature matched, but the evidence says packed (%1). The generic decompressor tries the usual "
                                        "algorithms (NRV2B/D/E, LZMA, aPLib, zlib, deflate, LZNT1) on the data the entry code points at.")
-                                        .arg(state.verdict.nPackingScore)));
+                                        .arg(HelperVerdict::certaintyToString(state.verdict.packing))));
     }
 
     // packers that encrypt instead of compressing: a simple loop at the entry point can be reversed from its instructions
@@ -423,7 +423,7 @@ QList<HelperAssistant::STEP> HelperAssistant::_planCleanup(const STATE &state, b
         QString sWhy;
 
         if (bObfuscated) {
-            sWhy = tr("The file shows obfuscation signs (score %1/100).").arg(state.verdict.nObfuscationScore);
+            sWhy = tr("The file shows obfuscation signs.");
         } else if (bAfterUnpack) {
             sWhy = tr("Hidden strings often only become readable after unpacking.");
         } else {
@@ -540,7 +540,7 @@ QList<HelperAssistant::STEP> HelperAssistant::_planNet(const STATE &state, bool 
         } else if (bPacked) {
             sWhy = tr("The file looks packed (%1); this explains how to get at the real program by hand.").arg(_protectedSummary(state));
         } else {
-            sWhy = tr("The file shows obfuscation signs (score %1/100); this explains how to read what is still hidden.").arg(state.verdict.nObfuscationScore);
+            sWhy = tr("The file shows obfuscation signs; this explains how to read what is still hidden.");
         }
 
         guide = _makeStep(KIND_MANUAL_GUIDE, 0, sWhy);
@@ -762,8 +762,8 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
         if (!sName.isEmpty()) {
             m_sHeadline = tr("%1 detected. The plan below unpacks it and cleans the result (%2 steps; fallbacks only run if needed).").arg(sName).arg(nSteps);
         } else {
-            m_sHeadline = tr("Packed by an unknown packer (packing score %1/100). The plan tries to decompress and rebuild it (%2 steps).")
-                              .arg(m_original.verdict.nPackingScore)
+            m_sHeadline = tr("Packed by an unknown packer (%1). The plan tries to decompress and rebuild it (%2 steps).")
+                              .arg(HelperVerdict::certaintyToString(m_original.verdict.packing))
                               .arg(nSteps);
         }
     } else if (bPacked && _isProtector(m_original, &sProtector)) {
@@ -1710,9 +1710,8 @@ void HelperAssistant::_runCheck(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
     if (!_isPacked(result)) {
         step.status = STEP_DONE;
         step.sResult = (result.verdict.nPackingScore < 25)
-                           ? tr("No packer left: %1 (packing score %2/100).").arg(result.verdict.sShort).arg(result.verdict.nPackingScore)
-                           : tr("Unpacked: no packer is left, only weak signs (packing score %1/100), usually leftovers of the packer's own sections.")
-                                 .arg(result.verdict.nPackingScore);
+                           ? tr("No packer left: %1.").arg(result.verdict.sShort)
+                           : tr("Unpacked: no packer is left, only weak signs, usually leftovers of the packer's own sections.");
         return;
     }
 

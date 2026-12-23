@@ -120,10 +120,7 @@ public:
         // programs inside the file (native files up to 64 MB) and script programs in a native wrapper
         QList<HelperPayload::PAYLOAD> listPayloads;
         HelperWrapper::PROBE wrapper;
-        // ranked indicators (sorted by nWeight, descending) and the derived scores (0..100 each)
-        QList<INDICATOR> listIndicators;
-        qint32 nPackingScore;      // sum of weights of PACKING indicators, capped at 100
-        qint32 nObfuscationScore;  // sum of weights of OBFUSCATION + ANTIANALYSIS indicators, capped at 100
+        QList<INDICATOR> listIndicators;  // sorted by nWeight, descending; HelperVerdict makes the scores from them
     };
 
     // Reads and analyses the file. Safe to call from a worker thread. Never executes anything.
@@ -144,7 +141,7 @@ private:
     static RESULT _analyzeElf(QFile *pFile, RESULT result);
     // the signs for debugger, virtual machine and tool checks; true when the code holds a debugger check at all
     static bool _addCodeChecks(RESULT *pResult, const QList<HelperCodeChecks::SITE> &listCodeSites, const QSet<XADDR> &setEntryReach);
-    static void _rankAndScore(RESULT *pResult);
+    static void _rank(RESULT *pResult);
 };
 
 Q_DECLARE_METATYPE(HelperEvidence::INDICATOR)  // row locations stored in QTreeWidgetItem data

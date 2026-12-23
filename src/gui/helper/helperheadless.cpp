@@ -182,6 +182,7 @@ static int _run(const QStringList &listArguments)
 
     listLines.append(QString("Code: %1").arg(evidence.bCodeUnreadable ? "not readable" : (evidence.bCodeReadable ? "readable" : (evidence.bNoCode ? "none" : "not tested or mixed"))));
     listLines.append(QString("Scores: packing %1, obfuscation %2").arg(assistant.getOriginalState().verdict.nPackingScore).arg(assistant.getOriginalState().verdict.nObfuscationScore));
+    listLines.append(QString("Certainty: %1").arg(HelperVerdict::getCertaintyTexts(assistant.getOriginalState().verdict).join("; ")));
     listLines.append(QString("Before: %1").arg(assistant.getOriginalState().verdict.sShort));
     listLines.append(QString("Plan: %1").arg(_oneLine(assistant.getHeadline())));
 

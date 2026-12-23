@@ -211,6 +211,9 @@ static FACTS _getVerdictFacts(const REPORT_CONTEXT &context, const HelperEvidenc
 
     if (evidence.bIsValid) {
         listResult.append(qMakePair(QString("Level"), _getLevel(context.verdict.level)));
+        listResult.append(qMakePair(QString("Certainty"), context.verdict.packing || context.verdict.obfuscation || context.verdict.antiAnalysis
+                                                              ? HelperVerdict::getCertaintyTexts(context.verdict).join("; ")
+                                                              : QString("-")));
         listResult.append(qMakePair(QString("Packing score"), QString("%1 / 100").arg(context.verdict.nPackingScore)));
         listResult.append(qMakePair(QString("Obfuscation score"), QString("%1 / 100").arg(context.verdict.nObfuscationScore)));
         listResult.append(
@@ -630,6 +633,7 @@ static QString _buildJson(const REPORT_CONTEXT &context, const HelperEvidence::R
 
         if (evidence.bIsValid) {
             jsonVerdict["level"] = _getLevel(context.verdict.level);
+            jsonVerdict["certainty"] = _jsonStringList(HelperVerdict::getCertaintyTexts(context.verdict));
             jsonVerdict["packingScore"] = context.verdict.nPackingScore;
             jsonVerdict["obfuscationScore"] = context.verdict.nObfuscationScore;
             jsonVerdict["namedPackers"] = _jsonStringList(context.verdict.listNamedPackers);

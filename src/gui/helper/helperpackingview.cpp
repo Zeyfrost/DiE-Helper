@@ -404,8 +404,7 @@ void HelperPackingView::_refresh()
         listFacts.append(tr("built with %1").arg(HelperLibSigs::toolchainsToString(m_evidence.listToolchains)));
     }
 
-    listFacts.append(tr("packing score %1/100").arg(verdict.nPackingScore));
-    listFacts.append(tr("obfuscation/anti-analysis score %1/100").arg(verdict.nObfuscationScore));
+    listFacts.append(HelperVerdict::getCertaintyTexts(verdict));
     listFacts.append(tr("file entropy %1").arg(m_evidence.dFileEntropy, 0, 'f', 2));
 
     if (!m_bResultsReady) {
@@ -618,7 +617,7 @@ void HelperPackingView::_updateHint()
             bFound = m_hints.getGeneric(&hint);
             bIsFallback = bFound;
         }
-    } else if (m_bEvidenceReady && (m_evidence.nPackingScore >= HelperVerdict::N_SUSPICIOUS_SCORE)) {
+    } else if (m_bEvidenceReady && (m_verdict.packing != HelperVerdict::CERTAINTY_NONE)) {
         // packed by something DiE does not know: the generic approach
         bFound = m_hints.getGeneric(&hint);
         bIsFallback = bFound;

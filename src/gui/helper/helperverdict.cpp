@@ -5,9 +5,13 @@
 #include "helpercolors.h"
 
 #include <QDir>
+#include <QHash>
+#include <QMap>
 #include <QRegularExpression>
 #include <QSet>
 #include <algorithm>
+#include <functional>
+#include <numeric>
 
 #include "helperhints.h"
 
@@ -156,6 +160,11 @@ bool HelperVerdict::isDoubtful(const XScanEngine::SCANSTRUCT &record, const Help
         return false;
     }
 
+    // PELock "2.X" is the start of every Visual C++ 2003 program
+    if ((record.sName == QString("PELock")) && (record.sVersion == QString("2.X"))) {
+        return true;
+    }
+
     static const QRegularExpression regExpWarbird("^(\\?g_Encry.*|PROTDATA|PAGEwx[1-6])$");
     bool bUnusual = false;
     bool bWarbird = false;
@@ -272,6 +281,267 @@ bool HelperVerdict::isObfuscated(const RESULT &verdict)
 bool HelperVerdict::isImportTableMissing(const HelperEvidence::RESULT &evidence)
 {
     return evidence.nImportFunctions <= N_IMPORTS_MISSING;
+}
+
+// --- how likely is packing? Signs of one kind mostly have one cause (dense data gives a dense section, a dense file and
+// a DiE guess about both), so each kind counts as one witness: its strongest sign, and a little for the others. Different
+// kinds add up. The numbers are bits (log2): how much rarer a sign is in ordinary programs than in packed ones, measured
+// on 2,600 installed programs and capped, as rarer ones cannot be measured with that many
+enum FAMILY {
+    FAMILY_SIGNATURE = 0,
+    FAMILY_CODE,
+    FAMILY_DATA,
+    FAMILY_LAYOUT,
+    FAMILY_START,
+    FAMILY_IMPORTS,
+    FAMILY_MARK,
+    __FAMILY_SIZE
+};
+
+static const double D_BITS_PROOF = 14.0;       // an exact signature, or code that was tested and is not code
+static const double D_BITS_CODE = 10.0;        // the same, from fewer instructions or only a part of the code
+static const double D_BITS_MAX = 8.0;          // any other sign, however rare
+static const double D_BITS_MINOR = 5.5;        // a sign its own check already found an ordinary reason for
+static const double D_BITS_SAME_KIND = 2.0;    // at most, for all further signs of one kind
+static const double D_BITS_START = -9.0;       // before any sign: few programs are packed
+static const double D_BITS_READABLE = -10.0;   // the code was tested and is ordinary code, or there is none to pack
+static const double D_SCORE_PER_BIT = 5.0;     // 0 bits = N_SUSPICIOUS_SCORE, 5 bits = N_PACKED_SCORE
+
+static FAMILY _familyOfReason(const QString &sReason)
+{
+    static const QRegularExpression regExpData("compress|entropy|encrypted", QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression regExpStart("\\bEP\\b|entry ?point", QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression regExpImports("IAT|import", QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression regExpLayout("RWX|wrong (offset|size)|section|virtual|Base of code|Base/Size", QRegularExpression::CaseInsensitiveOption);
+
+    if (regExpData.match(sReason).hasMatch()) {
+        return FAMILY_DATA;
+    } else if (regExpStart.match(sReason).hasMatch()) {
+        return FAMILY_START;
+    } else if (regExpImports.match(sReason).hasMatch()) {
+        return FAMILY_IMPORTS;
+    } else if (regExpLayout.match(sReason).hasMatch()) {
+        return FAMILY_LAYOUT;
+    }
+
+    return FAMILY_MARK;
+}
+
+static FAMILY _familyOfSign(const QString &sId)
+{
+    static const QHash<QString, FAMILY> mapFamilies = {
+        {"code_not_readable", FAMILY_CODE},       {"code_one_byte_key", FAMILY_CODE},          {"code_long_key", FAMILY_CODE},
+        {"code_partly_not_readable", FAMILY_CODE}, {"high_entropy_section", FAMILY_DATA},       {"high_file_entropy", FAMILY_DATA},
+        {"few_sections_high_entropy", FAMILY_DATA}, {"overlay_high_entropy", FAMILY_DATA},      {"virtual_only_section", FAMILY_LAYOUT},
+        {"raw_smaller_than_virtual", FAMILY_LAYOUT}, {"first_section_empty", FAMILY_LAYOUT},    {"rwx_section", FAMILY_LAYOUT},
+        {"unusual_section_names", FAMILY_LAYOUT}, {"sections_missing", FAMILY_LAYOUT},         {"ep_outside_sections", FAMILY_START},
+        {"ep_last_section", FAMILY_START},        {"ep_not_executable", FAMILY_START},         {"ep_not_first_code_section", FAMILY_START},
+        {"ep_rwx_section", FAMILY_START},         {"ep_writable_section", FAMILY_START},       {"ep_stub_pattern", FAMILY_START},
+        {"ep_not_in_file", FAMILY_START},         {"imports_rebuilt", FAMILY_IMPORTS},         {"no_imports", FAMILY_IMPORTS},
+        {"few_imports", FAMILY_IMPORTS}};
+
+    return mapFamilies.value(sId, FAMILY_MARK);
+}
+
+// signs that ordinary programs show too; every other one is rare enough for the cap
+static double _bitsOfSign(const QString &sId, FAMILY family, qint32 nWeight)
+{
+    if (family == FAMILY_CODE) {
+        return (nWeight >= N_WEIGHT_DETECTION) ? D_BITS_PROOF : D_BITS_CODE;
+    } else if (sId == QString("upx_mark")) {
+        return D_BITS_CODE;
+    } else if (sId == QString("unusual_section_names")) {
+        return 3.5;
+    } else if (sId == QString("no_imports")) {
+        return (nWeight <= 8) ? 4.7 : D_BITS_MAX;
+    } else if (sId == QString("high_file_entropy")) {
+        return (nWeight <= 3) ? 5.1 : ((nWeight <= 6) ? 6.8 : D_BITS_MAX);
+    } else if (sId == QString("high_entropy_section")) {
+        return (nWeight <= 3) ? 5.9 : ((nWeight <= 10) ? 7.2 : D_BITS_MAX);
+    }
+
+    return (nWeight <= N_WEIGHT_HEURISTIC_MINOR) ? D_BITS_MINOR : D_BITS_MAX;
+}
+
+// nWeight is that of the whole guess: below the full one its real reasons were explained already
+static double _bitsOfHeuristic(FAMILY family, const QString &sReason, qint32 nWeight)
+{
+    if ((nWeight >= N_WEIGHT_DETECTION_HEURISTIC) && !_isMinorReason(sReason)) {
+        return D_BITS_MAX;
+    }
+
+    return (family == FAMILY_MARK) ? 3.4 : D_BITS_MINOR;
+}
+
+struct PACKING_SCORE {
+    qint32 nScore;                    // 0..100
+    bool bProven;                     // the code itself shows it
+    QList<FAMILY> listFamilies;       // the kinds that speak for it, strongest first
+};
+
+static PACKING_SCORE _scorePacking(const HelperEvidence::RESULT &evidence, const QList<HelperEvidence::INDICATOR> &listIndicators)
+{
+    PACKING_SCORE result = {};
+    QList<double> listBits[__FAMILY_SIZE];
+    bool bMeasured[__FAMILY_SIZE] = {};  // a sign of the Helper's own, not only DiE's guess
+    bool bEncryptedData = false;
+
+    for (const HelperEvidence::INDICATOR &indicator : listIndicators) {
+        static const QSet<QString> stEncryptedData = {"encrypted_data", "encrypted_resources", "net_high_entropy", "net_encrypted_resources"};
+        bEncryptedData = bEncryptedData || stEncryptedData.contains(indicator.sId);
+
+        if ((indicator.category != HelperEvidence::CATEGORY_PACKING) || (indicator.nWeight <= 0)) {
+            continue;
+        }
+
+        if (indicator.sId != QString("die_detection")) {
+            const FAMILY family = _familyOfSign(indicator.sId);
+            listBits[family].append(_bitsOfSign(indicator.sId, family, indicator.nWeight));
+            bMeasured[family] = true;
+            result.bProven = result.bProven || ((family == FAMILY_CODE) && (indicator.nWeight >= N_WEIGHT_DETECTION));
+        } else if (indicator.severity == HelperEvidence::SEVERITY_HIGH) {
+            listBits[FAMILY_SIGNATURE].append(D_BITS_PROOF);
+            bMeasured[FAMILY_SIGNATURE] = true;
+        } else if (indicator.sTitle.contains("Heur)")) {
+            QMap<FAMILY, double> mapFamilies;  // once per kind, however many reasons
+            const QStringList listReasons = indicator.sDetails.section(QString(" - signature "), 0, 0).split(QString(" + "), Qt::SkipEmptyParts);
+
+            for (const QString &sReason : listReasons) {
+                const FAMILY family = _familyOfReason(sReason);
+                mapFamilies[family] = qMax(mapFamilies.value(family, 0.0), _bitsOfHeuristic(family, sReason, indicator.nWeight));
+            }
+
+            for (auto it = mapFamilies.constBegin(); it != mapFamilies.constEnd(); ++it) {
+                listBits[it.key()].append(it.value());
+            }
+        }
+    }
+
+    // what only DiE's guess speaks for is one witness, whatever it lists
+    qint32 nGuess = -1;
+
+    for (qint32 i = 0; i < __FAMILY_SIZE; i++) {
+        std::sort(listBits[i].begin(), listBits[i].end(), std::greater<double>());
+
+        if (!listBits[i].isEmpty() && !bMeasured[i]) {
+            if (nGuess == -1) {
+                nGuess = i;
+            } else if (listBits[i].first() > listBits[nGuess].first()) {
+                listBits[nGuess].clear();
+                nGuess = i;
+            } else {
+                listBits[i].clear();
+            }
+        }
+    }
+
+    double dBits = D_BITS_START;
+    QList<QPair<double, FAMILY>> listFound;
+
+    for (qint32 i = 0; i < __FAMILY_SIZE; i++) {
+        if (!listBits[i].isEmpty()) {
+            const double dStrongest = listBits[i].takeFirst();
+            const double dFamily = dStrongest + qMin(D_BITS_SAME_KIND, std::accumulate(listBits[i].cbegin(), listBits[i].cend(), 0.0) / 4);
+            listFound.append(qMakePair(dFamily, (FAMILY)i));
+            dBits += dFamily;
+        }
+    }
+
+    // a .NET library with nothing but <Module> in it holds resources only
+    const bool bNothingToPack = evidence.bNoCode || (evidence.bIsNET && evidence.bIsDll && (evidence.nNetTypes == 1));
+
+    if (evidence.bCodeReadable || bNothingToPack) {
+        dBits += D_BITS_READABLE;
+    }
+
+    // dense data and nothing else: the encrypted data that was found, not a packed program. Missing imports and nothing
+    // else: a packed program would also hold its packed content
+    if ((listFound.count() == 1) && ((bEncryptedData && (listFound.first().second == FAMILY_DATA)) || (listFound.first().second == FAMILY_IMPORTS))) {
+        dBits = qMin(dBits, -1.0);
+    }
+
+    std::stable_sort(listFound.begin(), listFound.end(), [](const QPair<double, FAMILY> &a, const QPair<double, FAMILY> &b) { return a.first > b.first; });
+
+    for (const QPair<double, FAMILY> &found : std::as_const(listFound)) {
+        result.listFamilies.append(found.second);
+    }
+
+    result.nScore = qBound(0, qRound(HelperVerdict::N_SUSPICIOUS_SCORE + D_SCORE_PER_BIT * dBits), 100);
+
+    // the packed content must be somewhere in the file: without dense data or unreadable code an odd layout stays a weak sign
+    const bool bContent = std::any_of(listFound.cbegin(), listFound.cend(), [](const QPair<double, FAMILY> &found) {
+        return (found.second == FAMILY_SIGNATURE) || (found.second == FAMILY_CODE) || (found.second == FAMILY_DATA);
+    });
+
+    if (!bContent && (result.nScore >= HelperVerdict::N_PACKED_SCORE)) {
+        result.nScore = HelperVerdict::N_PACKED_SCORE - 1;
+    }
+
+    return result;
+}
+
+// findings that were followed in the code or decoded, not only guessed from names and entropy
+static bool _isProof(const HelperEvidence::INDICATOR &indicator)
+{
+    static const QSet<QString> stProof = {"hidden_program", "sections_broken"};
+    static const QSet<QString> stChecks = {"antidebug_code", "antivm_code", "analysis_tools"};
+
+    // a check whose answer changes what the program does ("IsDebuggerPresent -> ends the program"); functions with names
+    return stProof.contains(indicator.sId) || (stChecks.contains(indicator.sId) && indicator.sDetails.contains("->")) ||
+           ((indicator.sId == QString("hidden_functions")) && !indicator.sDetails.contains("names not found")) || ((indicator.sId == QString("net_string_decryptors")) && (indicator.nWeight >= 25)) ||
+           ((indicator.sId == QString("tls_callbacks")) && (indicator.nWeight >= 10));
+}
+
+// one finding of the obfuscation or anti-analysis kind; only signs that are more than "low" count
+static HelperVerdict::CERTAINTY _certaintyOf(const QList<HelperEvidence::INDICATOR> &listIndicators, HelperEvidence::CATEGORY category)
+{
+    static const QSet<QString> stStrong = {"virtual_machine", "flattened_code", "antidebug_code", "antivm_code", "analysis_tools"};
+    QSet<QString> stIds;
+    bool bStrong = false;
+
+    for (const HelperEvidence::INDICATOR &indicator : listIndicators) {
+        if ((indicator.category != category) || (indicator.severity < HelperEvidence::SEVERITY_MEDIUM)) {
+            continue;
+        }
+
+        if (_isProof(indicator)) {
+            return HelperVerdict::CERTAINTY_CONFIRMED;
+        }
+
+        stIds.insert(indicator.sId);
+        bStrong = bStrong || stStrong.contains(indicator.sId) || (indicator.nWeight >= 25);
+    }
+
+    return stIds.isEmpty() ? HelperVerdict::CERTAINTY_NONE : ((bStrong || (stIds.count() >= 2)) ? HelperVerdict::CERTAINTY_LIKELY : HelperVerdict::CERTAINTY_WEAK);
+}
+
+QString HelperVerdict::certaintyToString(CERTAINTY certainty)
+{
+    switch (certainty) {
+        case CERTAINTY_CONFIRMED: return tr("confirmed");
+        case CERTAINTY_LIKELY: return tr("likely");
+        case CERTAINTY_WEAK: return tr("weak signs");
+        default: return QString();
+    }
+}
+
+QStringList HelperVerdict::getCertaintyTexts(const RESULT &verdict)
+{
+    QStringList listResult;
+
+    if (verdict.packing != CERTAINTY_NONE) {
+        listResult.append(tr("packing: %1 (%2)").arg(certaintyToString(verdict.packing), verdict.listPackingReasons.join(", ")));
+    }
+
+    if (verdict.obfuscation != CERTAINTY_NONE) {
+        listResult.append(tr("obfuscation: %1").arg(certaintyToString(verdict.obfuscation)));
+    }
+
+    if (verdict.antiAnalysis != CERTAINTY_NONE) {
+        listResult.append(tr("anti-analysis: %1").arg(certaintyToString(verdict.antiAnalysis)));
+    }
+
+    return listResult;
 }
 
 HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords)
@@ -530,8 +800,6 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     QList<HelperEvidence::INDICATOR> listAll = listDetections + evidence.listIndicators;
     _rank(&listAll);
 
-    qint32 nPackingScore = evidence.nPackingScore;
-
     for (qint32 i = 0; i < listRecords.count(); i++) {
         const XScanEngine::SCANSTRUCT &record = listRecords.at(i);
 
@@ -554,13 +822,9 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         result.listNamedPackers.append(evidence.sProtector);
     }
 
-    for (qint32 i = 0; i < listDetections.count(); i++) {
-        if (listDetections.at(i).category == HelperEvidence::CATEGORY_PACKING) {
-            nPackingScore += listDetections.at(i).nWeight;
-        }
-    }
-
-    nPackingScore = qMin(100, nPackingScore);
+    const PACKING_SCORE packingScore = _scorePacking(evidence, listAll);
+    const bool bNamedPacker = !result.listNamedPackers.isEmpty();
+    const qint32 nPackingScore = (bNamedPacker && (packingScore.nScore < N_PACKED_SCORE)) ? N_PACKED_SCORE : packingScore.nScore;
 
     // While the file is packed, some "obfuscation" facts are just side effects of the packing: the stub
     // resolves imports itself and the strings are compressed. Keep them visible, but do not let them
@@ -608,6 +872,25 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
                             return (sName.compare(sSimple, Qt::CaseInsensitive) == 0) || sName.startsWith(sSimple + QString(" "), Qt::CaseInsensitive);
                         });
     }
+
+    // --- how sure is it?
+    if (!result.listNamedPackers.isEmpty()) {
+        // a protector's signature in a program whose code can be read: one of the two is wrong
+        const bool bContradicted = bProtector && evidence.bCodeReadable && evidence.sProtector.isEmpty();
+        result.packing = bContradicted ? CERTAINTY_LIKELY : CERTAINTY_CONFIRMED;
+        result.listPackingReasons.append(bOwnName ? tr("found in the code") : (bContradicted ? tr("signature, but readable code") : tr("signature")));
+    } else if (nPackingScore >= N_SUSPICIOUS_SCORE) {
+        result.packing = (nPackingScore < N_PACKED_SCORE) ? CERTAINTY_WEAK : (packingScore.bProven ? CERTAINTY_CONFIRMED : CERTAINTY_LIKELY);
+
+        const QStringList listNames = {tr("signature"), tr("unreadable code"), tr("dense data"), tr("section layout"), tr("entry point"), tr("imports"), tr("packer marks")};
+
+        for (FAMILY family : packingScore.listFamilies) {
+            result.listPackingReasons.append(listNames.at(family));
+        }
+    }
+
+    result.obfuscation = result.listNamedObfuscators.isEmpty() ? _certaintyOf(listAll, HelperEvidence::CATEGORY_OBFUSCATION) : CERTAINTY_CONFIRMED;
+    result.antiAnalysis = _certaintyOf(listAll, HelperEvidence::CATEGORY_ANTIANALYSIS);
 
     const QColor colorPacked = bProtector ? HelperColors::protector() : ((bSimplePacker && !evidence.bIsElf) ? HelperColors::simplePacker() : HelperColors::packing());
     QColor colorKind;  // of the main finding, the first line of the headline
@@ -669,12 +952,13 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         sTabTitle = tr("Packing: %1").arg(result.listNamedPackers.first());
         result.level = LEVEL_PACKED;
     } else if (nPackingScore >= N_PACKED_SCORE) {
-        sHeadline = tr("LIKELY PACKED - unknown packer (no signature matched)");
-        sShort = tr("Likely packed (unknown packer)");
-        sTabTitle = tr("Packing: likely packed");
+        const bool bConfirmed = (result.packing == CERTAINTY_CONFIRMED);
+        sHeadline = bConfirmed ? tr("PACKED - unknown packer") : tr("LIKELY PACKED - unknown packer");
+        sShort = bConfirmed ? tr("Packed (unknown packer)") : tr("Likely packed (unknown packer)");
+        sTabTitle = bConfirmed ? tr("Packing: unknown packer") : tr("Packing: likely packed");
         result.level = LEVEL_PACKED;
     } else if (nPackingScore >= N_SUSPICIOUS_SCORE) {
-        sHeadline = tr("POSSIBLY PACKED - weak indicators only");
+        sHeadline = tr("POSSIBLY PACKED - weak signs only");
         sShort = tr("Possibly packed");
         sTabTitle = tr("Packing: possibly packed");
         result.level = LEVEL_SUSPICIOUS;
@@ -739,11 +1023,13 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
             listParts.append(headlinePart(HelperColors::antiAnalysis(), tr("ANTI-ANALYSIS: %1").arg(QStringList(listAnti.mid(0, 3)).join(", ")).toHtmlEscaped()));
         }
 
+        const QString sObfuscated = (result.obfuscation == CERTAINTY_CONFIRMED) ? tr("Obfuscated") : ((result.obfuscation == CERTAINTY_LIKELY) ? tr("Likely obfuscated") : tr("Possibly obfuscated"));
+
         if (!listParts.isEmpty()) {
             listHeadline.append(listParts.join(QString(" | ")));
 
             if (!listObfuscation.isEmpty()) {
-                addFound(tr("Likely obfuscated"), tr(" + obfuscation"));
+                addFound(sObfuscated, tr(" + obfuscation"));
             }
 
             if (!listAnti.isEmpty()) {
@@ -751,7 +1037,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
             }
 
             if (bNotPacked) {
-                sTabTitle = listObfuscation.isEmpty() ? tr("Anti-analysis") : tr("Likely obfuscated");
+                sTabTitle = listObfuscation.isEmpty() ? tr("Anti-analysis") : sObfuscated;
                 result.level = LEVEL_SUSPICIOUS;
             } else {
                 sTabTitle += listObfuscation.isEmpty() ? tr(" + anti-analysis") : tr(" + obfuscation");

@@ -61,7 +61,7 @@ HelperBatchDialog::HelperBatchDialog(QWidget *pParent, XOptions *pOptions) : QDi
 
     m_pTableWidget = new QTableWidget(this);
     m_pTableWidget->setColumnCount(__COLUMN_SIZE);
-    m_pTableWidget->setHorizontalHeaderLabels({tr("File"), tr("Type"), tr("Verdict"), tr("Packing"), tr("Obfuscation"), tr("DiE detections"), tr("Top indicators")});
+    m_pTableWidget->setHorizontalHeaderLabels({tr("File"), tr("Type"), tr("Verdict"), tr("Certainty"), tr("Packing"), tr("Obfuscation"), tr("DiE detections"), tr("Top indicators")});
     m_pTableWidget->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_pTableWidget->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_pTableWidget->setAlternatingRowColors(true);
@@ -74,6 +74,7 @@ HelperBatchDialog::HelperBatchDialog(QWidget *pParent, XOptions *pOptions) : QDi
     m_pTableWidget->setColumnWidth(COLUMN_FILE, 260);
     m_pTableWidget->setColumnWidth(COLUMN_TYPE, 110);
     m_pTableWidget->setColumnWidth(COLUMN_VERDICT, 220);
+    m_pTableWidget->setColumnWidth(COLUMN_CERTAINTY, 200);
     m_pTableWidget->setColumnWidth(COLUMN_PACKING, 70);
     m_pTableWidget->setColumnWidth(COLUMN_OBFUSCATION, 90);
     m_pTableWidget->setColumnWidth(COLUMN_DETECTIONS, 260);
@@ -211,7 +212,7 @@ void HelperBatchDialog::onExportClicked()
     }
 
     // RFC 4180: CRLF line ends, fields quoted when needed, quotes doubled. UTF-8 with BOM so Excel detects the encoding.
-    QStringList listHeaders = {tr("File"), tr("Type"), tr("Verdict"), tr("Packing"), tr("Obfuscation"), tr("DiE detections"), tr("Top indicators")};
+    QStringList listHeaders = {tr("File"), tr("Type"), tr("Verdict"), tr("Certainty"), tr("Packing"), tr("Obfuscation"), tr("DiE detections"), tr("Top indicators")};
     QStringList listLines;
 
     {
@@ -231,6 +232,7 @@ void HelperBatchDialog::onExportClicked()
         listFields.append(_csvField(QDir::toNativeSeparators(row.sFileName)));
         listFields.append(_csvField(row.sType));
         listFields.append(_csvField(row.sVerdict));
+        listFields.append(_csvField(row.sCertainty));
         listFields.append((row.nPackingScore >= 0) ? QString::number(row.nPackingScore) : QString());
         listFields.append((row.nObfuscationScore >= 0) ? QString::number(row.nObfuscationScore) : QString());
         listFields.append(_csvField(row.sDetections));
@@ -327,6 +329,7 @@ HelperBatchDialog::ROW HelperBatchDialog::_scanFile(const QString &sFileName, XS
 
         result.sVerdict = verdict.sShort;
         result.colorVerdict = verdict.color;
+        result.sCertainty = HelperVerdict::getCertaintyTexts(verdict).join("; ");
         result.nPackingScore = verdict.nPackingScore;
         result.nObfuscationScore = verdict.nObfuscationScore;
 
@@ -471,6 +474,10 @@ void HelperBatchDialog::_addRow(const ROW &row)
     }
 
     m_pTableWidget->setItem(nRow, COLUMN_VERDICT, pItemVerdict);
+
+    QTableWidgetItem *pItemCertainty = new QTableWidgetItem(row.sCertainty);
+    pItemCertainty->setToolTip(row.sCertainty);
+    m_pTableWidget->setItem(nRow, COLUMN_CERTAINTY, pItemCertainty);
 
     // numbers as data so the column sorts numerically; n/a stays empty
     QTableWidgetItem *pItemPacking = new QTableWidgetItem;

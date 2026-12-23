@@ -1063,6 +1063,30 @@ static void _findCodeKey(const QByteArray &baCode, qint64 nRVA, const QList<Help
         nPieceBytes += qMin(nStart + N_CODE_SMALL_PIECE, nCount) - nStart;
     }
 
+    // Hundreds of small functions that differ only in an address repeat like a key. With the right key the decoded bytes
+    // hold more starts of common instructions than the bytes in the file do; there it is the other way round (filler such as
+    // 00 00 says nothing: a wrong key made of the most common bytes gives plenty)
+    auto readsBetter = [&](auto decoded) {
+        static const QSet<quint16> stCommon = {0x488B, 0x4889, 0x488D, 0x4883, 0x4C8B, 0x4C8D, 0x8B45, 0x8B4D, 0x8B55, 0x8945, 0x83C4, 0x83EC, 0x85C0,
+                                               0xFF15, 0xFF75, 0x0F84, 0x0F85, 0x0FB6, 0x0F6F, 0x0F29};
+        qint64 nPlain = 0;
+        qint64 nDecoded = 0;
+
+        for (qint64 nStart : listPieces) {
+            for (qint64 n = nStart; n < qMin(nStart + N_CODE_SMALL_PIECE, nCount); n++) {
+                nPlain += stCommon.contains((quint16)((p[n] << 8) | p[n + 1])) ? 1 : 0;
+                nDecoded += stCommon.contains((quint16)(((quint8)decoded(n) << 8) | (quint8)decoded(n + 1))) ? 1 : 0;
+            }
+        }
+
+        return nDecoded > nPlain;
+    };
+
+    if (pResult->nKey && !readsBetter([&](qint64 n) { return pResult->bKeyIsAdd ? (p[n] - pResult->nKey) : (p[n] ^ pResult->nKey); })) {
+        pResult->nKey = 0;
+        pResult->nKeyTargets = 0;
+    }
+
     if (pResult->nKey || (nPieceBytes < N_CODE_LONG_KEY_MIN_BYTES)) {
         return;
     }
@@ -1225,6 +1249,12 @@ static void _findCodeKey(const QByteArray &baCode, qint64 nRVA, const QList<Help
 
     if (pResult->baLongKey.size() == 1) {
         pResult->baLongKey.clear();  // one byte after all: the one-byte search above is the authority for those
+    }
+
+    if (!pResult->baLongKey.isEmpty() &&
+        !readsBetter([&](qint64 n) { return p[n] ^ (quint8)pResult->baLongKey.at((qsizetype)(n % pResult->baLongKey.size())); })) {
+        pResult->baLongKey.clear();
+        pResult->nKeyTargets = 0;
     }
 }
 
@@ -3132,7 +3162,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         }
     }
 
-    _rankAndScore(&result);
+    _rank(&result);
 
     return result;
 }
@@ -3251,27 +3281,11 @@ bool HelperEvidence::_addCodeChecks(RESULT *pResult, const QList<HelperCodeCheck
     return bCodeChecks;
 }
 
-void HelperEvidence::_rankAndScore(RESULT *pResult)
+void HelperEvidence::_rank(RESULT *pResult)
 {
     std::stable_sort(pResult->listIndicators.begin(), pResult->listIndicators.end(), [](const INDICATOR &indicator1, const INDICATOR &indicator2) {
         return indicator1.nWeight > indicator2.nWeight;
     });
-
-    qint32 nPacking = 0;
-    qint32 nObfuscation = 0;
-
-    for (qint32 i = 0; i < pResult->listIndicators.count(); i++) {
-        const INDICATOR &indicator = pResult->listIndicators.at(i);
-
-        if (indicator.category == CATEGORY_PACKING) {
-            nPacking += indicator.nWeight;
-        } else if ((indicator.category == CATEGORY_OBFUSCATION) || (indicator.category == CATEGORY_ANTIANALYSIS)) {
-            nObfuscation += indicator.nWeight;
-        }
-    }
-
-    pResult->nPackingScore = qMin(nPacking, 100);
-    pResult->nObfuscationScore = qMin(nObfuscation, 100);
 }
 
 HelperEvidence::RESULT HelperEvidence::_analyzeElf(QFile *pFile, RESULT result)
@@ -3657,7 +3671,7 @@ HelperEvidence::RESULT HelperEvidence::_analyzeElf(QFile *pFile, RESULT result)
     }
 
     pFile->unmap(pMap);
-    _rankAndScore(&result);
+    _rank(&result);
 
     return result;
 }

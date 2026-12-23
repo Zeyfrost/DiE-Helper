@@ -46,12 +46,16 @@ bar, the plan beside a details panel, and the evidence list (collapsible).
   - grey: `Protection: none`
 - **Verdict line:**
   - *PACKED / PROTECTED: \<name\>* when DiE has a signature for the packer
-  - *LIKELY PACKED - unknown packer* when it does not but the file evidence says so
+  - *PACKED*, *LIKELY PACKED* or *POSSIBLY PACKED* when it does not but the file evidence says so
   - *PROTECTED: Microsoft Warbird* for Windows files where only some functions are encrypted
   - *PROTECTED: VMProtect* when the program is protected but not packed (.NET and 64-bit Linux: always)
   - an *OBFUSCATION: ...* / *ANTI-ANALYSIS: ...* line naming what was found
   - *NO PROTECTION FOUND* when there is nothing of all this
-  - scores (packing, obfuscation/anti-analysis, 0-100), PE32/64, EXE/DLL, .NET, file entropy
+  - how sure it is, e.g. *packing: likely (dense data, section layout)*:
+    - *confirmed*: an exact signature, or proven in the code
+    - *likely*: several independent kinds of signs
+    - *weak signs*: only one kind, or the readable code speaks against it
+  - PE32/64, EXE/DLL, .NET, file entropy
 - **Section map:** the PE layout drawn to scale.
   - Each section is coloured by entropy: blue data, green code, yellow suspicious, orange packed/encrypted.
   - Virtual-only sections (e.g. `UPX0`, the unpacking target) are hatched.
@@ -93,7 +97,7 @@ unobfuscated EXE/DLL. For a clean file the plan says so and the main button stay
   - **UPX**: built-in unpacker, then *Decompress and rebuild* if that fails (e.g. UPX 5), then `upx -d` if configured.
   - **Tampered UPX** (renamed sections, wiped `UPX!`): *Repair the UPX header* first.
   - **ASPack, FSG, MEW, NsPack, Petite, yC**: built-in unpacker, with *Decompress and rebuild* as fallback.
-  - **Unknown packers** (packing score 50+): *Decompress and rebuild*, or *Decrypt the code* when the entry point
+  - **Unknown packers** (likely or confirmed): *Decompress and rebuild*, or *Decrypt the code* when the entry point
     holds a simple decryption loop. A blob that decompresses to a complete EXE/DLL is saved as is.
   - **Protectors** (Themida, VMProtect, Enigma, ...): no static attempt; a manual guide straight away.
 - **Check the result**: after each unpack, a fresh DiE + Helper scan. Another packer inside (a second layer) gets
