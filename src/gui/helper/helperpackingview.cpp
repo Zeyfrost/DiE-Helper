@@ -563,7 +563,7 @@ void HelperPackingView::_updateHint()
     if (m_bHasSelectedRecord) {
         pRecord = &m_selectedRecord;
     } else {
-        qint32 nIndex = HelperVerdict::getBestDetectionIndex(m_listRecords, m_hints);
+        qint32 nIndex = HelperVerdict::getBestDetectionIndex(m_evidence, m_listRecords, m_hints);
 
         if (nIndex != -1) {
             pRecord = &m_listRecords.at(nIndex);

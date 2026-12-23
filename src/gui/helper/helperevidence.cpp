@@ -120,6 +120,21 @@ static bool _isWindowsSectionName(const QString &sName)
            (sName == "INITKDBG") || (sName == "MINIEX") || (sName == "CFGRO") || (sName == ".guids") || (sName == ".ndata");
 }
 
+// The .NET directory leads to metadata. kkrunchy, for one, keeps its own code in that part of the header
+static bool _hasNetMetadata(XPE *pPE, XBinary::_MEMORY_MAP *pMemoryMap)
+{
+    const XPE_DEF::IMAGE_DATA_DIRECTORY directory = pPE->getOptionalHeader_DataDirectory(XPE_DEF::S_IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR);
+    const qint64 nHeaderOffset = XBinary::relAddressToOffset(pMemoryMap, directory.VirtualAddress);
+
+    if (nHeaderOffset == -1) {
+        return false;
+    }
+
+    const qint64 nMetadataOffset = XBinary::relAddressToOffset(pMemoryMap, pPE->read_uint32(nHeaderOffset + 8));
+
+    return (nMetadataOffset != -1) && (pPE->read_uint32(nMetadataOffset) == 0x424A5342);  // "BSJB"
+}
+
 // the packer or protector that gives its sections this name. Only names that no ordinary program had (6,200 checked); UPX
 // has its own check, and general ones like ".packed" name nobody. The first one counts: ASPack has .adata too, after .aspack
 static QString _packerOfSectionName(const QString &sName)
@@ -1471,6 +1486,8 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
     const qint64 nFileSize = result.nFileSize;
 
     XBinary::_MEMORY_MAP memoryMap = pe.getMemoryMap();
+    result.bIsNET = result.bIsNET && _hasNetMetadata(&pe, &memoryMap);
+
     {
         // "built with": only when the file says it (Rich header, GCC / Clang traits), not a guess
         bool bCertain = false;

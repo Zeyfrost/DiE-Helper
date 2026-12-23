@@ -67,7 +67,7 @@ public:
     // a detection the file contradicts (only named like the packer, or readable code)
     static bool isDoubtful(const XScanEngine::SCANSTRUCT &record, const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords);
     // the detection the unpacking hint is about; -1: no packer, protector or obfuscator was named
-    static qint32 getBestDetectionIndex(const QList<XScanEngine::SCANSTRUCT> &listRecords, const HelperHints &hints);
+    static qint32 getBestDetectionIndex(const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords, const HelperHints &hints);
 };
 
 #endif  // HELPERVERDICT_H

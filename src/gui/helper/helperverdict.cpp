@@ -128,6 +128,37 @@ static bool _onlyMinorReasons(const QString &sReasons)
     return !listReasons.isEmpty();
 }
 
+// a signature (no heuristic) names this packer
+static bool _isNamed(const QList<XScanEngine::SCANSTRUCT> &listRecords, const char *pszName)
+{
+    return std::any_of(listRecords.cbegin(), listRecords.cend(), [pszName](const XScanEngine::SCANSTRUCT &record) {
+        return !record.bIsHeuristic && !record.bIsAHeuristic && (record.sName == QString(pszName));
+    });
+}
+
+// The version for the verdict, without the ones that were wrong for files whose packer version is known. The evidence
+// list still shows what DiE says
+static QString _versionForVerdict(const XScanEngine::SCANSTRUCT &record)
+{
+    if ((record.sName == QString("NsPack")) && ((record.sVersion == QString("2.X")) || (record.sVersion == QString("3.X")))) {
+        return QString();  // a guess from the first section: 2.3 and 4.1 look like "3.X" too
+    }
+
+    if ((record.sName == QString("Enigma")) && record.sVersion.contains(" build ")) {
+        return QString();  // the number in the file is not the release: 1.55 has 1.52, 3.1 has 3.90
+    }
+
+    if ((record.sName == QString("PECompact")) && record.sInfo.contains("unknown magic") && record.sVersion.startsWith("3.")) {
+        return QString("3.X");  // a build DiE does not know
+    }
+
+    if ((record.sName == QString("VMProtect")) && (record.sVersion == QString("2.0.3-2.13"))) {
+        return QString("2.X");  // 2.46 as well
+    }
+
+    return record.sVersion;
+}
+
 // DiE rules that also match ordinary files: VMProtect's "DS" only counts bit instructions near the entry point, the
 // Warbird rule for drivers takes PAGEVRFY (the Driver Verifier's code) for a sign, and .NET Reactor "2.X-3.X" is only the
 // entry point every Delphi program starts with (Inno Setup's own setups among them). Doubtful when the code is readable
@@ -154,6 +185,16 @@ bool HelperVerdict::isDoubtful(const XScanEngine::SCANSTRUCT &record, const Help
         return std::any_of(listRecords.cbegin(), listRecords.cend(), [](const XScanEngine::SCANSTRUCT &other) {
             return !other.bIsHeuristic && !other.bIsAHeuristic && other.sName.startsWith("VMProtect", Qt::CaseInsensitive);
         });
+    }
+
+    // VMProtect's "DS" (see above) also fits Armadillo's entry code
+    if (record.sName.contains("VMProtect", Qt::CaseInsensitive) && (record.sInfo == QString("DS")) && _isNamed(listRecords, "Armadillo")) {
+        return evidence.sPackerOfSections != QString("VMProtect");
+    }
+
+    // ASProtect "SKE 2.72+" is the start ASPack 2.12 and later have too; ASPack also names its section
+    if ((record.sName == QString("ASProtect")) && (record.sVersion == QString("SKE 2.72+"))) {
+        return (evidence.sPackerOfSections == QString("ASPack")) && _isNamed(listRecords, "ASPack");
     }
 
     if (!evidence.bCodeReadable) {
@@ -807,7 +848,8 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
             continue;
         }
 
-        QString sLabel = record.sName + (record.sVersion.isEmpty() ? QString() : QString(" %1").arg(record.sVersion));
+        const QString sVersion = _versionForVerdict(record);
+        QString sLabel = record.sName + (sVersion.isEmpty() ? QString() : QString(" %1").arg(sVersion));
 
         if (isObfuscatorType(record.sType, record.sName)) {
             result.listNamedObfuscators.append(sLabel);
@@ -830,7 +872,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     // resolves imports itself and the strings are compressed. Keep them visible, but do not let them
     // claim the file is obfuscated on top of being packed.
     if (!result.listNamedPackers.isEmpty() || (nPackingScore >= N_PACKED_SCORE)) {
-        static const QSet<QString> stExplainedByPacking = {"dynamic_api_resolution", "low_string_density", "code_entropy_elevated"};
+        static const QSet<QString> stExplainedByPacking = {"dynamic_api_resolution", "low_string_density", "code_entropy_elevated", "encrypted_data"};
 
         for (qint32 i = 0; i < listAll.count(); i++) {
             HelperEvidence::INDICATOR &indicator = listAll[i];
@@ -875,8 +917,10 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
 
     // --- how sure is it?
     if (!result.listNamedPackers.isEmpty()) {
-        // a protector's signature in a program whose code can be read: one of the two is wrong
-        const bool bContradicted = bProtector && evidence.bCodeReadable && evidence.sProtector.isEmpty();
+        // a protector's signature in a program whose code can be read: one of the two is wrong. Not for MoleBox: its
+        // starter is ordinary code, the program is in the data after the image
+        const bool bMoleBox = result.listNamedPackers.first().startsWith("MoleBox");
+        const bool bContradicted = bProtector && evidence.bCodeReadable && evidence.sProtector.isEmpty() && !bMoleBox;
         result.packing = bContradicted ? CERTAINTY_LIKELY : CERTAINTY_CONFIRMED;
         result.listPackingReasons.append(bOwnName ? tr("found in the code") : (bContradicted ? tr("signature, but readable code") : tr("signature")));
     } else if (nPackingScore >= N_SUSPICIOUS_SCORE) {
@@ -1075,7 +1119,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     return result;
 }
 
-qint32 HelperVerdict::getBestDetectionIndex(const QList<XScanEngine::SCANSTRUCT> &listRecords, const HelperHints &hints)
+qint32 HelperVerdict::getBestDetectionIndex(const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords, const HelperHints &hints)
 {
     // named signature > heuristic, and a detection with a hint > one without
     qint32 nBestIndex = -1;
@@ -1089,6 +1133,10 @@ qint32 HelperVerdict::getBestDetectionIndex(const QList<XScanEngine::SCANSTRUCT>
         }
 
         if (!HelperHints::isPackingType(record.sType) && !isObfuscatorType(record.sType, record.sName)) {
+            continue;
+        }
+
+        if (isDoubtful(record, evidence, listRecords)) {
             continue;
         }
 

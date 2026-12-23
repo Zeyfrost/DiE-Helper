@@ -33,7 +33,7 @@ static HelperReport::EXTRA _getOepTable(const QString &sFileName)
 // the same choice as the Packing tab's: the best named detection, else the generic approach when the file looks packed
 static bool _findHint(const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords, const HelperHints &hints, HelperHints::HINT *pHint)
 {
-    const qint32 nIndex = HelperVerdict::getBestDetectionIndex(listRecords, hints);
+    const qint32 nIndex = HelperVerdict::getBestDetectionIndex(evidence, listRecords, hints);
 
     if (nIndex != -1) {
         return hints.lookup(listRecords.at(nIndex).sName, pHint) || hints.getGeneric(pHint);
