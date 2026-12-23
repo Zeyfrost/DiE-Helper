@@ -751,6 +751,12 @@ QString HelperPackingView::_getIndicatorHtml(const HelperEvidence::INDICATOR &in
         sHtml += QString("<p><b>%1</b> %2</p>").arg(tr("Found here:"), indicator.sDetails.toHtmlEscaped());
     }
 
+    const QStringList listCheckHints = HelperVerdict::getCheckHints(indicator, m_evidence);
+
+    if (!listCheckHints.isEmpty()) {
+        sHtml += QString("<p style='margin-bottom:0'><b>%1</b></p>%2").arg(tr("How to get past it:"), _listToHtml(listCheckHints, false));
+    }
+
     if (indicator.location == HelperEvidence::LOCATION_HEX) {
         sHtml += QString("<p>%1</p>").arg(HelperDetailsView::linkTo("hex", QString("%1,%2").arg(indicator.nOffset).arg(indicator.nSize), tr("Show the bytes (hex view)")));
     } else if (indicator.location == HelperEvidence::LOCATION_DISASM) {

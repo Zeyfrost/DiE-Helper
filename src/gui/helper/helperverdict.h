@@ -64,6 +64,8 @@ public:
     static QList<HelperEvidence::INDICATOR> getDetectionIndicators(const QList<XScanEngine::SCANSTRUCT> &listRecords, bool bIsNet = false);
     static QString getRecordTitle(const XScanEngine::SCANSTRUCT &scanStruct);  // "(Heur) Packer: UPX (5.30)"
     static bool isObfuscatorType(const QString &sType, const QString &sName);
+    // how to get past the confirmed debugger, virtual machine and tool checks of this sign, one line each; empty for other signs
+    static QStringList getCheckHints(const HelperEvidence::INDICATOR &indicator, const HelperEvidence::RESULT &evidence);
     // a detection the file contradicts (only named like the packer, or readable code)
     static bool isDoubtful(const XScanEngine::SCANSTRUCT &record, const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords);
     // the detection the unpacking hint is about; -1: no packer, protector or obfuscator was named

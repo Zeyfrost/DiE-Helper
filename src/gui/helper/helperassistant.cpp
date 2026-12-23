@@ -24,6 +24,8 @@
 #include "helperstrings.h"
 #include "xpe.h"
 
+static QStringList _checkHints(const HelperEvidence::RESULT &evidence);
+
 static const qint32 N_MAX_LAYERS = 3;          // a packer inside a packer inside a packer is enough
 static const qint32 N_MIN_BLOB_SCORE = 50;     // below this a "decompressed" blob is too likely noise to build a file from
 static const qint32 N_MIN_BLOB_SIZE = 0x200;
@@ -900,8 +902,11 @@ QList<HelperAssistant::OUTPUT> HelperAssistant::getOutputs() const
     QString sLastRuns = sRunsSame;  // of the newest program version: what the final file inherits
 
     for (const STEP &step : m_data.listSteps) {
+        // a repair that could not unpack still leaves the repaired copy, for the next steps or `upx -d`
+        const bool bOnlyRepaired = (step.kind == KIND_REPAIR_UPX) && (step.status != STEP_DONE);
+
         // (folders and the report are added at the end)
-        if ((step.status != STEP_DONE) || step.sOutput.isEmpty() || (step.kind == KIND_REPORT) || (step.kind == KIND_NET_DECOMPILE) ||
+        if (((step.status != STEP_DONE) && !bOnlyRepaired) || step.sOutput.isEmpty() || (step.kind == KIND_REPORT) || (step.kind == KIND_NET_DECOMPILE) ||
             QFileInfo(step.sOutput).isDir()) {
             continue;
         }
@@ -911,8 +916,8 @@ QList<HelperAssistant::OUTPUT> HelperAssistant::getOutputs() const
 
         switch (step.kind) {
             case KIND_REPAIR_UPX:
-                output.sWhat = tr("UPX header repaired (still packed)");
-                output.sRuns = tr("yes, still packed");
+                output.sWhat = bOnlyRepaired ? tr("UPX header repaired (still packed)") : tr("UPX header repaired, then unpacked");
+                output.sRuns = bOnlyRepaired ? tr("yes, still packed") : sRunsSame;
                 break;
             case KIND_UNPACK_BUILTIN:
             case KIND_DECOMPRESS_REBUILD:
@@ -1152,14 +1157,14 @@ bool HelperAssistant::runNext(XBinary::PDSTRUCT *pPdStruct)
     for (qint32 i = 0; i < m_data.listSteps.count(); i++) {
         STEP &step = m_data.listSteps[i];
 
-        if ((step.status != STEP_FAILED) || !_isUnpackKind(step.kind) || (step.kind == KIND_REPAIR_UPX) || !m_data.mapLayerDone.value(step.nLayer)) {
+        if ((step.status != STEP_FAILED) || !_isUnpackKind(step.kind) || !m_data.mapLayerDone.value(step.nLayer)) {
             continue;
         }
 
         for (qint32 j = i + 1; j < m_data.listSteps.count(); j++) {
             const STEP &other = m_data.listSteps.at(j);
 
-            if ((other.nLayer == step.nLayer) && _isUnpackKind(other.kind) && (other.kind != KIND_REPAIR_UPX) && (other.status == STEP_DONE)) {
+            if ((other.nLayer == step.nLayer) && _isUnpackKind(other.kind) && (other.status == STEP_DONE)) {
                 step.status = STEP_SKIPPED;
                 step.bMayBreak = false;
                 QString sWhy = step.sResult;
@@ -2719,6 +2724,19 @@ void HelperAssistant::_runReport(STEP *pStep)
         }
 
         listExtras.append(extra);
+    } else {
+        // (the guide has them already)
+        HelperReport::EXTRA extra = {};
+        extra.sTitle = tr("How to get past the checks (debug it in a virtual machine)");
+        extra.listHeaders = {tr("Hint")};
+
+        for (const QString &sHint : _checkHints(m_data.current.evidence)) {
+            extra.listRows.append({sHint});
+        }
+
+        if (!extra.listRows.isEmpty()) {
+            listExtras.append(extra);
+        }
     }
 
     listExtras.append(m_data.listDecoded);
@@ -2760,11 +2778,25 @@ void HelperAssistant::_runReport(STEP *pStep)
 // ---------------------------------------------------------------------------------------------------------------
 // Manual guide: concrete instructions for the user's own work in a debugger (DiE never runs anything)
 
+static QStringList _checkHints(const HelperEvidence::RESULT &evidence)
+{
+    QStringList listResult;
+
+    for (const HelperEvidence::INDICATOR &indicator : evidence.listIndicators) {
+        listResult.append(HelperVerdict::getCheckHints(indicator, evidence));
+    }
+
+    listResult.removeDuplicates();
+
+    return listResult;
+}
+
 QStringList HelperAssistant::_buildManualGuide(const STATE &state) const
 {
     QStringList listResult;
     const HelperEvidence::RESULT &evidence = state.evidence;
     QString sFile = QFileInfo(state.sFileName).fileName();
+    const QStringList listCheckHints = _checkHints(evidence);
 
     // the hint of the most specific detection (named first), else the generic approach
     HelperHints::HINT hint = {};
@@ -2813,6 +2845,8 @@ QStringList HelperAssistant::_buildManualGuide(const STATE &state) const
         } else {
             listResult.append(tr("To watch values at run time (decrypted strings, keys), debug it in dnSpyEx inside the VM; ILSpy is for reading only."));
         }
+
+        listResult.append(listCheckHints);
     } else {
         listResult.append(tr("Do this only inside a virtual machine without network access, with a snapshot to go back to: these steps RUN the program. DiE never runs it."));
         QString sDebugger = evidence.bIs64 ? QString("x64dbg") : QString("x32dbg");
@@ -2828,6 +2862,8 @@ QStringList HelperAssistant::_buildManualGuide(const STATE &state) const
                                  "cannot see the debugger.")
                                   .arg(listAnti.isEmpty() ? QString() : QString(" (%1)").arg(listAnti.mid(0, 3).join(", "))));
         }
+
+        listResult.append(listCheckHints);
 
         if (!evidence.listTLSCallbacks.isEmpty()) {
             QStringList listCallbacks;

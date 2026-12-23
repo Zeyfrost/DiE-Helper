@@ -4,6 +4,8 @@ usage: python -I patch_samples.py <samples dir>
   hello32_upx_renamed.exe     UPX0/UPX1 renamed to abc0/abc1        -> custom DB rule "UPX (renamed sections)"
   hello_dll64_upx_renamed.dll same for the 64-bit DLL
   hello64_upx_scrambled.exe   sections renamed + "UPX!" magic wiped -> simulates an unknown/modified packer
+  hello32_upx_disguised.exe   sections renamed + "UPX!" overwritten with other bytes (not zeros)
+  hello64_upx_start.exe       the first 48 bytes at the entry point overwritten: the entry code gives no hint
 """
 import os
 import struct
@@ -22,11 +24,11 @@ def rename_sections(data, mapping):
             data[off:off + 8] = mapping[name].ljust(8, b"\0")
 
 
-def wipe_magic(data):
+def wipe_magic(data, new=b"\0\0\0\0"):
     count = 0
     pos = data.find(b"UPX!")
     while pos != -1:
-        data[pos:pos + 4] = b"\0\0\0\0"
+        data[pos:pos + 4] = new
         count += 1
         pos = data.find(b"UPX!", pos + 4)
     return count
@@ -40,6 +42,31 @@ def make(src, dst, rename=True, wipe=False):
         wipe_magic(data)
     open(dst, "wb").write(data)
     print("wrote", os.path.basename(dst))
+
+
+def make_disguised(src, dst):
+    data = bytearray(open(src, "rb").read())
+    rename_sections(data, {b"UPX0": b".cod", b"UPX1": b".dat", b"UPX2": b".res"})
+    wipe_magic(data, b"\x91\x17\x5a\xc3")
+    open(dst, "wb").write(data)
+    print("wrote", os.path.basename(dst))
+
+
+def make_start_changed(src, dst):
+    import random
+    data = bytearray(open(src, "rb").read())
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    sec = e_lfanew + 24 + struct.unpack_from("<H", data, e_lfanew + 20)[0]
+    entry = struct.unpack_from("<I", data, e_lfanew + 40)[0]
+    for i in range(struct.unpack_from("<H", data, e_lfanew + 6)[0]):
+        va, raw_size, raw = struct.unpack_from("<III", data, sec + i * 40 + 12)
+        if va <= entry < va + raw_size:
+            rnd = random.Random(48)
+            data[raw + entry - va:raw + entry - va + 48] = bytes(rnd.getrandbits(8) for _ in range(48))
+            open(dst, "wb").write(data)
+            print("wrote", os.path.basename(dst))
+            return
+    raise ValueError("entry point is not in a section")
 
 
 def append_section(data, name, payload, characteristics, virtual_size=None):
@@ -92,6 +119,8 @@ def main():
     make(os.path.join(d, "hello32_upx.exe"), os.path.join(d, "hello32_upx_renamed.exe"))
     make(os.path.join(d, "hello_dll64_upx.dll"), os.path.join(d, "hello_dll64_upx_renamed.dll"))
     make(os.path.join(d, "hello64_upx.exe"), os.path.join(d, "hello64_upx_scrambled.exe"), wipe=True)
+    make_disguised(os.path.join(d, "hello32_upx.exe"), os.path.join(d, "hello32_upx_disguised.exe"))
+    make_start_changed(os.path.join(d, "hello64_upx.exe"), os.path.join(d, "hello64_upx_start.exe"))
     make_fake_packed(os.path.join(d, "hello64.exe"), os.path.join(d, "hello64_unknownpacker.exe"))
 
 

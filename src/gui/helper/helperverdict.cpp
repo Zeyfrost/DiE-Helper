@@ -38,6 +38,141 @@ bool HelperVerdict::isObfuscatorType(const QString &sType, const QString &sName)
     return sType.contains("obfusc", Qt::CaseInsensitive) || sName.contains("obfusc", Qt::CaseInsensitive);
 }
 
+QStringList HelperVerdict::getCheckHints(const HelperEvidence::INDICATOR &indicator, const HelperEvidence::RESULT &evidence)
+{
+    static const QSet<QString> stChecks = {"antidebug_code", "antivm_code", "analysis_tools"};
+
+    if (!stChecks.contains(indicator.sId)) {
+        return QStringList();
+    }
+
+    struct HINT {
+        QString sCheck;  // as HelperCodeChecks::SITE::sWhat names it
+        QString sText;
+        QString sName;   // how the line starts; empty: sCheck
+    };
+
+    QList<HINT> listHints;
+
+    if (evidence.bIsNET) {
+        const QString sFalse = tr("replace the call with false.");
+        listHints = {{"Debugger.IsAttached", sFalse},
+                     {"Debugger.IsLogging", sFalse},
+                     {"IsDebuggerPresent", sFalse},
+                     {"CheckRemoteDebuggerPresent", tr("after the call, set the variable it fills to false.")},
+                     {"ProcessDebugPort", tr("after the call, set the variable it fills to 0.")},
+                     {"ProcessDebugObjectHandle", tr("after the call, set the variable it fills to 0.")},
+                     {"ProcessDebugFlags", tr("after the call, set the variable it fills to 1 (0 means a debugger).")},
+                     {"ThreadHideFromDebugger", tr("delete the call.")}};
+    } else {
+        const QString sScylla = tr("ScyllaHide covers it.");
+        const QString sException = tr("the program waits for this exception. If x64dbg stops here, continue with Shift+F9 (pass the exception), do not step over it.");
+        const QString sKernel = tr("only sees a kernel debugger. x64dbg does not trigger it.");
+        listHints = {{"IsDebuggerPresent", tr("break after the call and set EAX to 0.")},
+                     {"CheckRemoteDebuggerPresent", tr("after the call, set the variable it filled (second argument) to 0.")},
+                     {"ProcessDebugPort", tr("after the call, set the variable it filled (third argument) to 0.")},
+                     {"ProcessDebugObjectHandle", tr("after the call, set the variable it filled (third argument) to 0.")},
+                     {"ProcessDebugFlags", tr("after the call, set the variable it filled (third argument) to 1 (0 means a debugger).")},
+                     {"ThreadHideFromDebugger", tr("break on the call and change the second argument from 0x11 to 0.")},
+                     {"SystemKernelDebuggerInformation", sKernel},
+                     {"KdDebuggerEnabled", sKernel},
+                     {"PEB.BeingDebugged", tr("set the byte at PEB+2 to 0 before it is read.")},
+                     {"PEB.NtGlobalFlag", evidence.bIs64 ? tr("set the dword at PEB+0xBC to 0 before it is read.") : tr("set the dword at PEB+0x68 to 0 before it is read.")},
+                     {"heap flags", tr("start the program first, then attach x64dbg: the flags are only set when a debugger starts it.")},
+                     {"OutputDebugString + GetLastError", sScylla},
+                     {"BlockInput twice", sScylla},
+                     {"(invalid handle)", sScylla, tr("Closing an invalid handle")},
+                     {"(DebugObject)", sScylla, tr("NtQueryObject")},
+                     {"NtYieldExecution", sScylla},
+                     {"debug registers", tr("use normal breakpoints (F2) instead of hardware breakpoints.")},
+                     {"0xCC scan", tr("use hardware breakpoints in the scanned code: they do not change its bytes.")},
+                     {"RaiseException(DBG_CONTROL_C)", sException},
+                     {"PAGE_GUARD page", sException},
+                     {"int 2Dh", sException},
+                     {"ICEBP", sException},
+                     {"trap flag", sException},
+                     {"patches Dbg", tr("only stops attaching. Start the program in x64dbg instead."), tr("Patched attach function")},
+                     {"parent process", evidence.bIsElf ? tr("start the program without gdb, then attach gdb to it.") : tr("start the program from Explorer, then attach x64dbg to it.")},
+                     {"ptrace(PTRACE_TRACEME)", tr("in gdb, break after the call and set the result (EAX / RAX) to 0.")},
+                     {"TracerPid", tr("in gdb, set the number to 0 after it is read.")},
+                     {"SIGTRAP handler", tr("when gdb stops at the int3, continue with \"signal SIGTRAP\".")},
+                     {"LD_PRELOAD", tr("start the program without LD_PRELOAD.")},
+                     {"hypervisor bit", tr("break after CPUID and clear bit 31 of ECX.")},
+                     {"hypervisor vendor (cpuid", tr("break after CPUID and set EBX, ECX and EDX to 0."), tr("hypervisor vendor")},
+                     {"VMware backdoor", tr("break after the IN instruction and set EBX to 0.")}};
+        listHints.append({" twice", tr("do not step between the two time readings. Break after the second one."), tr("Timing")});
+    }
+
+    // .NET: dnSpyEx shows the RVA of each method, not addresses
+    auto address = [&](const QString &sAddress) {
+        return evidence.bIsNET ? QString("RVA 0x%1").arg(sAddress.toULongLong(nullptr, 16) - evidence.nImageBase, 0, 16) : QString("0x%1").arg(sAddress.toLower());
+    };
+
+    auto addOnce = [](QStringList *pList, const QString &sText) {
+        if (!pList->contains(sText)) {
+            pList->append(sText);
+        }
+    };
+
+    static const QRegularExpression rxPlace("^0x([0-9A-Fa-f]+): ");
+    static const QRegularExpression rxNames("\"[^\"]*\"");
+    static const QRegularExpression rxReaction("-> ([^;]+?) at 0x([0-9A-Fa-f]+)");
+    QMap<qint32, QStringList> mapPlaces;  // index in listHints -> where
+    QStringList listJumps;
+    QStringList listMixes;
+
+    // the places as HelperEvidence writes them: "0x401000: IsDebuggerPresent -> quits (ExitProcess) at 0x401020; ..."
+    for (const QString &sPlace : indicator.sDetails.split("; ")) {
+        const QRegularExpressionMatch place = rxPlace.match(sPlace);
+
+        if (!place.hasMatch()) {
+            continue;
+        }
+
+        const QString sChecks = QString(sPlace).remove(rxNames);
+
+        for (qint32 i = 0; i < listHints.count(); i++) {
+            const QString &sCheck = listHints.at(i).sCheck;
+
+            if (sChecks.contains(sCheck) && ((sCheck != QString(" twice")) || QString(sChecks).remove("BlockInput twice").contains(sCheck))) {
+                addOnce(&mapPlaces[i], address(place.captured(1)));
+            }
+        }
+
+        QRegularExpressionMatchIterator reactions = rxReaction.globalMatch(sChecks);
+
+        while (reactions.hasNext()) {
+            const QRegularExpressionMatch reaction = reactions.next();
+            addOnce(reaction.captured(1).startsWith("mixes") ? &listMixes : &listJumps, address(reaction.captured(2)));
+        }
+    }
+
+    QStringList listResult;
+
+    for (QMap<qint32, QStringList>::const_iterator iter = mapPlaces.constBegin(); iter != mapPlaces.constEnd(); ++iter) {
+        const HINT &hint = listHints.at(iter.key());
+        const QString sName = hint.sName.isEmpty() ? hint.sCheck : hint.sName;
+        listResult.append(tr("%1, near %2: %3").arg(sName, iter.value().join(", "), hint.sText));
+    }
+
+    if (!listJumps.isEmpty()) {
+        const QString sWhere = listJumps.join(", ");
+        listResult.append(evidence.bIsNET   ? tr("Any check: the \"if\" that leads to %1 decides. Reverse or delete it.").arg(sWhere)
+                          : evidence.bIsElf ? tr("Any check: the conditional jump that leads to %1 decides. In gdb, break on it and set $pc to its other side.").arg(sWhere)
+                                            : tr("Any check: the conditional jump that leads to %1 decides. In x64dbg, break on it and change the flag it tests (ZF for je / jne).").arg(sWhere));
+    }
+
+    if (!listMixes.isEmpty()) {
+        listResult.append(tr("At %1 the answer goes into a calculation: correct the answer itself, there is no jump to change.").arg(listMixes.join(", ")));
+    }
+
+    if (evidence.bIsNET && !listResult.isEmpty()) {
+        listResult.append(tr("To change .NET code: in dnSpyEx, right-click the method -> Edit Method (C#), or Edit IL Instructions if that does not compile. Save a copy. The RVA is in the comment above each method."));
+    }
+
+    return listResult;
+}
+
 QString HelperVerdict::getRecordTitle(const XScanEngine::SCANSTRUCT &scanStruct)
 {
     QString sResult;
