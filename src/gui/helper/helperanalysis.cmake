@@ -37,6 +37,8 @@ set(HELPER_ANALYSIS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/helpernetinfo.h
     ${CMAKE_CURRENT_LIST_DIR}/helpernetmeta.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helpernetmeta.h
+    ${CMAKE_CURRENT_LIST_DIR}/helpernuitka.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helpernuitka.h
     ${CMAKE_CURRENT_LIST_DIR}/helperoepfinder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperoepfinder.h
     ${CMAKE_CURRENT_LIST_DIR}/helperpayload.cpp

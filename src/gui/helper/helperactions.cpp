@@ -295,7 +295,7 @@ QWidget *HelperActions::createToolBar(QWidget *pParent)
     m_pMenuExport->addSeparator();
     gate(_addAction(m_pMenuExport, tr("Extract hidden programs"), tr("programs in resources, data or the overlay, also encoded ones"), SLOT(onPayloads())),
          [this]() { return m_bHasEvidence && !m_evidence.listPayloads.isEmpty(); });
-    gate(_addAction(m_pMenuExport, tr("Extract the program's files"), tr("Python (PyInstaller) or JavaScript (Electron) programs"), SLOT(onSource())),
+    gate(_addAction(m_pMenuExport, tr("Extract the program's files"), tr("Python (PyInstaller, Nuitka), JavaScript (Electron), AutoIt programs and installers"), SLOT(onSource())),
          [this]() { return m_bHasEvidence && m_evidence.wrapper.isValid(); });
     gate(_addAction(m_pMenuExport, tr("Extract embedded files..."), tr("files hidden inside (DiE's extractor)"), SLOT(onExtract())),
          [this]() { return !m_sFileName.isEmpty(); });

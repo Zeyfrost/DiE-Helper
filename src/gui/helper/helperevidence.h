@@ -140,6 +140,7 @@ public:
 
 private:
     static RESULT _analyzeElf(QFile *pFile, RESULT result);
+    static void _addWrapper(RESULT *pResult, const QString &sFileName);
     // the signs for debugger, virtual machine and tool checks; true when the code holds a debugger check at all
     static bool _addCodeChecks(RESULT *pResult, const QList<HelperCodeChecks::SITE> &listCodeSites, const QSet<XADDR> &setEntryReach);
     static void _rank(RESULT *pResult);

@@ -920,6 +920,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     // DiE calls PyInstaller a packer; it is a wrapper around byte code, and no native code is compressed. (A real packer
     // on top of it is still named by its own detection.)
     const bool bPyInstaller = (evidence.wrapper.format == HelperWrapper::FORMAT_PYINSTALLER);
+    const bool bNuitka = (evidence.wrapper.format == HelperWrapper::FORMAT_NUITKA);  // the same for Nuitka
     // the data after the image is the wrapper's or the installer's archive
     const bool bArchiveAfterImage = evidence.wrapper.isValid() && (evidence.wrapper.format != HelperWrapper::FORMAT_ELECTRON);
 
@@ -937,6 +938,28 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
 
     if (bArchiveAfterImage) {
         for (HelperEvidence::INDICATOR &indicator : listDetections) {
+            if (bNuitka && (indicator.category == HelperEvidence::CATEGORY_PACKING) && indicator.sTitle.contains("Nuitka", Qt::CaseInsensitive)) {
+                indicator.category = HelperEvidence::CATEGORY_INFO;
+                indicator.severity = HelperEvidence::SEVERITY_INFO;
+                indicator.nWeight = 0;
+                indicator.sDetails += tr(" (Python compiled to native code)");
+                continue;
+            }
+
+            // DiE's heuristic "Section #1 (".rdata") compressed": the section that holds Nuitka's archive
+            if (evidence.wrapper.bOneFile && (indicator.category == HelperEvidence::CATEGORY_PACKING) && indicator.sTitle.contains("(Heur)") && !indicator.sDetails.contains(" + ")) {
+                for (const HelperEvidence::SECTION &section : evidence.listSections) {
+                    if ((section.nIndex >= 0) && (evidence.wrapper.nArchiveOffset >= section.nRawOffset) && (evidence.wrapper.nArchiveOffset < section.nRawOffset + section.nRawSize) &&
+                        indicator.sDetails.contains(QString("(\"%1\") compressed").arg(section.sName))) {
+                        indicator.category = HelperEvidence::CATEGORY_INFO;
+                        indicator.severity = HelperEvidence::SEVERITY_INFO;
+                        indicator.nWeight = 0;
+                        indicator.sDetails += tr(" (Nuitka's archive)");
+                        break;
+                    }
+                }
+            }
+
             if (bPyInstaller && (indicator.category == HelperEvidence::CATEGORY_PACKING) && indicator.sTitle.contains("PyInstaller", Qt::CaseInsensitive)) {
                 indicator.category = HelperEvidence::CATEGORY_INFO;
                 indicator.severity = HelperEvidence::SEVERITY_INFO;
@@ -988,7 +1011,8 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
 
         if (isObfuscatorType(record.sType, record.sName)) {
             result.listNamedObfuscators.append(sLabel);
-        } else if (HelperHints::isPackingType(record.sType) && !(bPyInstaller && record.sName.contains("PyInstaller", Qt::CaseInsensitive))) {
+        } else if (HelperHints::isPackingType(record.sType) && !(bPyInstaller && record.sName.contains("PyInstaller", Qt::CaseInsensitive)) &&
+                   !(bNuitka && record.sName.contains("Nuitka", Qt::CaseInsensitive))) {
             result.listNamedPackers.append(sLabel);
         }
     }
@@ -1159,6 +1183,9 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
         } else if (evidence.wrapper.bInstaller) {
             listHeadline.append(headlinePart(HelperColors::wrapper(), tr("INSTALLER (%1): the files it installs are inside").arg(evidence.wrapper.sName.toHtmlEscaped())));
             addFound(tr("%1 installer").arg(evidence.wrapper.sName), tr(": %1 installer").arg(evidence.wrapper.sName));
+        } else if (bNuitka) {
+            listHeadline.append(headlinePart(HelperColors::wrapper(), tr("%1 PROGRAM compiled with Nuitka").arg(evidence.wrapper.sLanguage.toUpper().toHtmlEscaped())));
+            addFound(tr("%1 program (Nuitka)").arg(evidence.wrapper.sLanguage), tr(": %1 program (Nuitka)").arg(evidence.wrapper.sLanguage));
         } else {
             listHeadline.append(headlinePart(HelperColors::wrapper(), tr("%1 PROGRAM in a wrapper (%2): the EXE only starts it").arg(evidence.wrapper.sLanguage.toUpper().toHtmlEscaped(), evidence.wrapper.sName.toHtmlEscaped())));
             addFound(tr("%1 program (%2)").arg(evidence.wrapper.sLanguage, evidence.wrapper.sName), tr(": %1 program (%2)").arg(evidence.wrapper.sLanguage, evidence.wrapper.sName));

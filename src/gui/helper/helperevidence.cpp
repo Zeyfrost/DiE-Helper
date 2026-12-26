@@ -1642,6 +1642,58 @@ static bool _endsWithZip(QFile *pFile, qint64 nOverlay, qint64 nFileSize, qint64
     return (nFirst >= nOverlay) && readAt(nFirst, 4).startsWith(QByteArray("PK\x03\x04", 4)) && ((nDirectoryEnd - nFirst) * 10 >= (nEnd - nOverlay) * 9);
 }
 
+// a script program in a native wrapper, or an installer: its archive explains compressed data in the file
+void HelperEvidence::_addWrapper(RESULT *pResult, const QString &sFileName)
+{
+    pResult->wrapper = HelperWrapper::probe(sFileName);
+    const HelperWrapper::PROBE &wrapper = pResult->wrapper;
+
+    if (!wrapper.isValid()) {
+        return;
+    }
+
+    if (wrapper.format != HelperWrapper::FORMAT_ELECTRON) {
+        // the compressed archive in the file is the wrapper's or the installer's, not packed code
+        static const QSet<QString> stExplained = {"overlay_high_entropy", "high_file_entropy"};
+        // Nuitka keeps its archive in the data section or a resource: a sign about that place is explained when the
+        // archive is most of it
+        static const QSet<QString> stInside = {"high_entropy_section", "encrypted_resources", "encrypted_data"};
+
+        for (INDICATOR &indicator : pResult->listIndicators) {
+            const qint64 nShared = qMin(indicator.nOffset + indicator.nSize, wrapper.nArchiveEnd) - qMax(indicator.nOffset, wrapper.nArchiveOffset);
+
+            if (stExplained.contains(indicator.sId) || (wrapper.bOneFile && (indicator.nSize > 0) && stInside.contains(indicator.sId) && (nShared > indicator.nSize / 4 * 3))) {
+                indicator.category = CATEGORY_INFO;
+                indicator.severity = SEVERITY_INFO;
+                indicator.nWeight = 0;
+                indicator.sDetails += QString(" (%1's archive)").arg(wrapper.sName);
+            }
+        }
+    }
+
+    if (wrapper.bInstaller) {
+        _addIndicator(pResult, "installer", CATEGORY_INFO, SEVERITY_INFO, 0, QString("%1 installer").arg(wrapper.sName),
+                      wrapper.bUninstaller ? QString("The uninstaller an NSIS installer wrote: its uninstall script and a few helper files at most")
+                                           : QString("The files it installs are compressed in this EXE; its own code is the installer's, the same in "
+                                                     "every %1 setup")
+                                                 .arg(wrapper.sName));
+        return;
+    }
+
+    QString sDetails;
+
+    switch (wrapper.format) {
+        case HelperWrapper::FORMAT_ELECTRON: sDetails = QString("The program is %1 code in resources\\app.asar next to this file; the EXE only starts it").arg(wrapper.sLanguage); break;
+        case HelperWrapper::FORMAT_AUTOIT: sDetails = QString("The program is an AutoIt script stored in the file; the EXE is AutoIt's interpreter, which runs it"); break;
+        case HelperWrapper::FORMAT_NUITKA:
+            sDetails = wrapper.bOneFile ? QString("%1 compiled to native code; all its files are packed in this one").arg(wrapper.sLanguage) : QString("%1 compiled to native code").arg(wrapper.sLanguage);
+            break;
+        default: sDetails = QString("The program is %1 code in an archive at the end of the file; the program file only starts it").arg(wrapper.sLanguage); break;
+    }
+
+    _addIndicator(pResult, "script_wrapper", CATEGORY_INFO, SEVERITY_INFO, 0, QString("%1 program").arg(wrapper.sName), sDetails);
+}
+
 HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
 {
     RESULT result = {};
@@ -1665,7 +1717,14 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
     }
 
     if (HelperElf::isElf(file.peek(4))) {
-        return _analyzeElf(&file, result);
+        result = _analyzeElf(&file, result);
+        file.close();
+
+        if (result.bIsValid) {
+            _addWrapper(&result, sFileName);
+        }
+
+        return result;
     }
 
     XPE pe(&file);
@@ -3347,39 +3406,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         }
     }
 
-    // ---- a script program in a native wrapper: its archive explains the compressed data after the image
-    result.wrapper = HelperWrapper::probe(sFileName);
-
-    if (result.wrapper.isValid()) {
-        if (result.wrapper.format != HelperWrapper::FORMAT_ELECTRON) {
-            // the compressed archive in the file is the wrapper's or the installer's, not packed code
-            static const QSet<QString> stExplained = {"overlay_high_entropy", "high_file_entropy"};
-
-            for (INDICATOR &indicator : result.listIndicators) {
-                if (stExplained.contains(indicator.sId)) {
-                    indicator.category = CATEGORY_INFO;
-                    indicator.severity = SEVERITY_INFO;
-                    indicator.nWeight = 0;
-                    indicator.sDetails += QString(" (%1's archive)").arg(result.wrapper.sName);
-                }
-            }
-        }
-
-        if (result.wrapper.bInstaller) {
-            _addIndicator(&result, "installer", CATEGORY_INFO, SEVERITY_INFO, 0, QString("%1 installer").arg(result.wrapper.sName),
-                          result.wrapper.bUninstaller ? QString("The uninstaller an NSIS installer wrote: its uninstall script and a few helper files at most")
-                                                      : QString("The files it installs are compressed in this EXE; its own code is the installer's, the same in "
-                                                                "every %1 setup")
-                                                            .arg(result.wrapper.sName));
-        } else {
-            _addIndicator(&result, "script_wrapper", CATEGORY_INFO, SEVERITY_INFO, 0, QString("%1 program").arg(result.wrapper.sName),
-                          (result.wrapper.format == HelperWrapper::FORMAT_ELECTRON)
-                              ? QString("The program is %1 code in resources\\app.asar next to this file; the EXE only starts it").arg(result.wrapper.sLanguage)
-                          : (result.wrapper.format == HelperWrapper::FORMAT_AUTOIT)
-                              ? QString("The program is an AutoIt script stored in the file; the EXE is AutoIt's interpreter, which runs it")
-                              : QString("The program is %1 code in an archive at the end of the file; the EXE only starts it").arg(result.wrapper.sLanguage));
-        }
-    }
+    _addWrapper(&result, sFileName);
 
     // ---- programs hidden in resources, section data or the overlay (a .NET bundle, a PyInstaller or AutoIt program and
     // an installer hold their own files: they have their own extraction)

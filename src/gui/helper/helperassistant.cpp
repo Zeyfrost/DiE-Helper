@@ -186,9 +186,8 @@ HelperAssistant::STEP HelperAssistant::_makeStep(KIND kind, qint32 nLayer, const
             break;
         case KIND_SOURCE:
             result.sTitle = tr("Extract the program's own files");
-            result.sWhat = tr("The EXE is only a starter for a script program kept in an archive. This unpacks the archive into a folder: the scripts or "
-                              "byte code, the libraries and the data files. Files that a double-click would start get .bin or .txt appended. Nothing is run "
-                              "and the EXE is not changed.");
+            result.sWhat = tr("Saves what the program carries into a folder: scripts or byte code, libraries and data files. Files that a double-click would "
+                              "start get .bin or .txt appended. Nothing is run and the original is not changed.");
             break;
         case KIND_READABLE:
             result.sTitle = tr("Write a readable copy");
@@ -631,6 +630,41 @@ QString HelperAssistant::_netHeadline(const STATE &state, bool bFromBundle) cons
     return tr("Already clean: nothing to unpack or repair.");
 }
 
+QString HelperAssistant::_sourceWhy(const HelperWrapper::PROBE &wrapper)
+{
+    if (wrapper.bUninstaller) {
+        return tr("An %1: it carries its uninstall script and a few helper files at most.").arg(wrapper.sName);
+    }
+
+    if (wrapper.bInstaller) {
+        return tr("A %1 installer: the files it installs are inside it, compressed.").arg(wrapper.sName);
+    }
+
+    if (wrapper.format == HelperWrapper::FORMAT_NUITKA) {
+        return wrapper.bOneFile ? tr("%1 compiled with Nuitka, with all its files packed in this one.").arg(wrapper.sLanguage) : tr("%1 compiled with Nuitka. Function names and texts are still in it.").arg(wrapper.sLanguage);
+    }
+
+    return tr("The program is %1 code; the program file is only its starter (%2).").arg(wrapper.sLanguage, wrapper.sName);
+}
+
+QString HelperAssistant::_sourceHeadline(const HelperWrapper::PROBE &wrapper)
+{
+    if (wrapper.bUninstaller) {
+        return tr("%1: its own code is NSIS's, so there is nothing to unpack in it. The plan extracts the files it carries (nothing is run or removed).").arg(wrapper.sName);
+    }
+
+    if (wrapper.bInstaller) {
+        return tr("%1 installer: its own code is %1's, so there is nothing to unpack in it. The plan extracts the files it would install (nothing is installed).").arg(wrapper.sName);
+    }
+
+    if (wrapper.format == HelperWrapper::FORMAT_NUITKA) {
+        return wrapper.bOneFile ? tr("%1 program compiled with Nuitka. The plan extracts its files and an outline of each module; the source text is not in it.").arg(wrapper.sLanguage)
+                                : tr("%1 program compiled with Nuitka. The plan writes an outline of each module; the source text is not in it.").arg(wrapper.sLanguage);
+    }
+
+    return tr("%1 program (%2): the program file only starts it, so there is nothing to unpack in its own code. The plan extracts the program's files.").arg(wrapper.sLanguage, wrapper.sName);
+}
+
 void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords, const OPTIONS &options,
                             const HelperHints &hints)
 {
@@ -654,7 +688,11 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
         m_data.current = m_original;
         m_bIsValid = true;
 
-        if (!_isPacked(m_original)) {
+        const bool bWrapped = evidence.wrapper.isValid() && !_isPacked(m_original);
+
+        if (bWrapped) {
+            m_data.listSteps.append(_makeStep(KIND_SOURCE, 0, _sourceWhy(evidence.wrapper)));
+        } else if (!_isPacked(m_original)) {
             if (m_options.bDecode) {
                 m_data.listSteps.append(_makeStep(KIND_DECODE, 0, tr("The quick checks cannot see strings built on the stack or encoded data; this scan can.")));
                 m_data.listSteps.last().sTitle = tr("Decode hidden strings");
@@ -664,7 +702,9 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
         }
 
         m_data.listSteps.append(_makeStep(KIND_REPORT, 0, tr("A record of what was found.")));
-        m_sHeadline = _isPacked(m_original) ? tr("Packed Linux program. It is not unpacked here.") : tr("Nothing to unpack.");
+        m_sHeadline = bWrapped                ? _sourceHeadline(evidence.wrapper)
+                      : _isPacked(m_original) ? tr("Packed Linux program. It is not unpacked here.")
+                                              : tr("Nothing to unpack.");
         return;
     }
 
@@ -698,11 +738,7 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
 
     bool bPacked = _isPacked(m_original);
     const bool bWrapper = evidence.wrapper.isValid();
-    const QString sSourceWhy = !bWrapper                           ? QString()
-                               : evidence.wrapper.bUninstaller ? tr("An %1: it carries its uninstall script and a few helper files at most.").arg(evidence.wrapper.sName)
-                               : evidence.wrapper.bInstaller   ? tr("A %1 installer: the files it installs are inside it, compressed.").arg(evidence.wrapper.sName)
-                                                             : tr("The program is %1 code; the EXE is only its starter (%2).").arg(evidence.wrapper.sLanguage, evidence.wrapper.sName);
-    STEP source = _makeStep(KIND_SOURCE, 0, sSourceWhy);
+    STEP source = _makeStep(KIND_SOURCE, 0, bWrapper ? _sourceWhy(evidence.wrapper) : QString());
 
     if (bWrapper && !bPacked) {
         // the native code is the wrapper's own starter: the same in every such program, nothing to decode or clean there
@@ -713,15 +749,7 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
         }
 
         m_data.listSteps.append(_makeStep(KIND_REPORT, 0, tr("A record of what was done and what is left.")));
-        m_sHeadline = evidence.wrapper.bUninstaller
-                          ? tr("%1: its own code is NSIS's, so there is nothing to unpack in it. The plan extracts the files it carries (nothing is run or removed).")
-                                .arg(evidence.wrapper.sName)
-                      : evidence.wrapper.bInstaller
-                          ? tr("%1 installer: its own code is %1's, so there is nothing to unpack in it. The plan extracts the files it would install (nothing is "
-                               "installed).")
-                                .arg(evidence.wrapper.sName)
-                          : tr("%1 program (%2): the EXE only starts it, so there is nothing to unpack in its own code. The plan extracts the program's files.")
-                                .arg(evidence.wrapper.sLanguage, evidence.wrapper.sName);
+        m_sHeadline = _sourceHeadline(evidence.wrapper);
         return;
     }
 
@@ -985,7 +1013,7 @@ QList<HelperAssistant::OUTPUT> HelperAssistant::getOutputs() const
     }
 
     if (!m_data.sWrapperFolder.isEmpty() && QFileInfo(m_data.sWrapperFolder).isDir()) {
-        listResult.append({m_data.sWrapperFolder, tr("folder: the script program's files"), tr("no (made safe to look at)")});
+        listResult.append({m_data.sWrapperFolder, tr("folder: the program's own files"), tr("no (made safe to look at)")});
     }
 
     if (!m_data.sPayloadFolder.isEmpty() && QFileInfo(m_data.sPayloadFolder).isDir()) {
@@ -1481,6 +1509,9 @@ void HelperAssistant::_runSource(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
     if (wrapper.format == HelperWrapper::FORMAT_PYINSTALLER) {
         m_data.listWhatsLeft.append(tr("The Python files are byte code (.pyc), not source text. A Python decompiler turns them back into readable code: remove the added .bin first, "
                                        "and work on a copy."));
+    } else if (wrapper.format == HelperWrapper::FORMAT_NUITKA) {
+        m_data.listWhatsLeft.append(tr("Nuitka compiled the Python code to native code: the outlines give names, arguments and texts, not the source. What a function does has to be read "
+                                       "in a disassembler."));
     } else if (wrapper.format == HelperWrapper::FORMAT_INNO) {
         m_data.listWhatsLeft.append(tr("Inno Setup's own install script ([Code] section) is compiled and is not among the files; the program to look at is one of the "
                                        "installed files (most often under app)."));

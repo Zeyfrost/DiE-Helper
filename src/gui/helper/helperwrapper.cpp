@@ -11,6 +11,7 @@
 
 #include "helperautoit.h"
 #include "helperfiles.h"
+#include "helpernuitka.h"
 #include "subdevice.h"
 #include "xasar.h"
 #include "xautoit.h"
@@ -290,11 +291,56 @@ static bool _probeNsis(const QString &sFileName, HelperWrapper::PROBE *pProbe, X
     return true;
 }
 
+// Nuitka: a one-file program (all its files in an archive inside), or the compiled program itself. The names Nuitka's own
+// code uses are looked for first; then the archive or the constants must really be there
+static const qint64 N_NUITKA_MAX_SIZE = 2048LL * 1024 * 1024;
+
+static bool _probeNuitka(const QString &sFileName, HelperWrapper::PROBE *pProbe, XBinary::PDSTRUCT *pPdStruct)
+{
+    Q_UNUSED(pPdStruct)
+    QFile file(sFileName);
+
+    if (!file.open(QIODevice::ReadOnly) || (file.size() < 1024) || (file.size() > N_NUITKA_MAX_SIZE)) {
+        return false;
+    }
+
+    const char *pData = (const char *)file.map(0, file.size());
+
+    if (!pData || ((memcmp(pData, "MZ", 2) != 0) && (memcmp(pData, "\x7F" "ELF", 4) != 0))) {
+        return false;
+    }
+
+    const HelperNuitka::PAYLOAD payload = HelperNuitka::findPayload(pData, file.size());
+
+    if (!payload.isValid() && !HelperNuitka::isProgram(pData, file.size())) {
+        return false;
+    }
+
+    pProbe->format = HelperWrapper::FORMAT_NUITKA;
+    pProbe->sName = QString("Nuitka");
+    pProbe->bOneFile = payload.isValid();
+    pProbe->nArchiveOffset = payload.nDataOffset;
+    pProbe->nArchiveEnd = payload.nDataOffset + payload.nDataSize;
+    pProbe->sArchive = sFileName;
+
+    if (!payload.isValid()) {
+        pProbe->nPythonVersion = HelperNuitka::pythonVersion(pData, file.size());
+    } else if (payload.layout == HelperNuitka::LAYOUT_TABLE) {
+        // the table names Python's own library
+        const QByteArray baTable = QByteArray(pData + payload.nOffset, payload.nTableSize).replace(QByteArray(1, '\0'), QByteArray());
+        pProbe->nPythonVersion = HelperNuitka::pythonVersion(baTable.constData(), baTable.size());
+    }
+
+    pProbe->sLanguage = _pythonToString(pProbe->nPythonVersion);
+
+    return true;
+}
+
 HelperWrapper::PROBE HelperWrapper::probe(const QString &sFileName, XBinary::PDSTRUCT *pPdStruct)
 {
     // one line per format; the first that recognises the file wins
     typedef bool (*PROBE_FUNCTION)(const QString &, PROBE *, XBinary::PDSTRUCT *);
-    static const PROBE_FUNCTION probes[] = {_probePyInstaller, _probeElectron, _probeAutoIt, _probeInno, _probeNsis};
+    static const PROBE_FUNCTION probes[] = {_probePyInstaller, _probeElectron, _probeAutoIt, _probeInno, _probeNsis, _probeNuitka};
 
     for (PROBE_FUNCTION function : probes) {
         PROBE result = {};
@@ -606,6 +652,111 @@ static void _extractInstaller(const HelperWrapper::PROBE &probe, const QString &
     pResult->listLog.prepend(QString("%1: %2 file(s)").arg(probe.sName).arg(pResult->listFiles.count()));
 }
 
+// what Nuitka keeps about the Python modules: an outline per module, and the byte code of those it did not compile
+static bool _writeNuitkaModules(const HelperNuitka::CONSTANTS &constants, qint32 nPythonVersion, WRITER *pWriter, HelperWrapper::EXTRACT_RESULT *pResult)
+{
+    qint32 nFunctions = 0;
+    qint32 nPartly = 0;
+
+    for (const HelperNuitka::MODULE &module : constants.listModules) {
+        const bool bMain = (module.sName == "__main__");
+        const QString sName = module.sName.isEmpty() ? QString("shared_values") : module.sName;
+        nFunctions += module.nFunctions;
+        nPartly += module.bComplete ? 0 : 1;
+
+        if (!pWriter->write(QString("outline/%1.txt").arg(sName), module.sOutline.toUtf8(),
+                            module.sName.isEmpty() ? QString("values all modules share")
+                                                   : QString("%1, outline: %2 function(s)").arg(bMain ? QString("main module") : QString("module")).arg(module.nFunctions),
+                            bMain)) {
+            return false;
+        }
+    }
+
+    const QByteArray baMagic = HelperNuitka::pycMagic(nPythonVersion);
+    qint32 nNumber = 0;
+
+    for (const HelperNuitka::BYTECODE &code : constants.listByteCode) {
+        nNumber++;
+        const QString sName = QString("bytecode/") + (code.sName.isEmpty() ? QString("module_%1").arg(nNumber) : code.sName);
+
+        if (!pWriter->write(sName + (baMagic.isEmpty() ? QString(".marshal") : QString(".pyc")), (baMagic.isEmpty() ? QByteArray() : _pycHeader(baMagic, nPythonVersion)) + code.baCode,
+                            QString("module Nuitka did not compile (byte code)"))) {
+            return false;
+        }
+    }
+
+    pResult->listLog.append(QString("%1 compiled module(s) with %2 function(s), %3 module(s) as byte code").arg(constants.listModules.count()).arg(nFunctions).arg(constants.listByteCode.count()));
+
+    if (nPartly) {
+        pResult->listLog.append(QString("%1 module(s) could only be read in part").arg(nPartly));
+    }
+
+    return true;
+}
+
+static void _extractNuitka(const HelperWrapper::PROBE &probe, const QString &sFolder, HelperWrapper::EXTRACT_RESULT *pResult, XBinary::PDSTRUCT *pPdStruct)
+{
+    QFile file(probe.sArchive);
+    const char *pData = file.open(QIODevice::ReadOnly) ? (const char *)file.map(0, file.size()) : nullptr;
+
+    if (!pData) {
+        pResult->sError = QString("Cannot open the file");
+        return;
+    }
+
+    WRITER writer(sFolder, pResult);
+    qint32 nPythonVersion = probe.nPythonVersion;
+    HelperNuitka::CONSTANTS constants = {};
+    constants.nOffset = -1;
+
+    if (probe.bOneFile) {
+        qint32 nFiles = 0;
+        qint32 nDamaged = 0;
+
+        const QString sError = HelperNuitka::readFiles(pData, file.size(), HelperNuitka::findPayload(pData, file.size()), &pResult->nSkipped, &nDamaged, [&](const QString &sName, const QByteArray &baData) {
+            // the compiled program is one of the first files; the others are Python's own libraries and data
+            bool bProgram = false;
+
+            if (!constants.isValid() && (baData.startsWith("MZ") || baData.startsWith("\x7F" "ELF"))) {
+                constants = HelperNuitka::readConstants(baData.constData(), baData.size());
+                bProgram = constants.isValid();
+            }
+
+            if (!nPythonVersion) {
+                nPythonVersion = HelperNuitka::pythonVersion(sName.toLatin1().constData(), sName.size());
+            }
+
+            nFiles++;
+            return writer.write(QString("files/") + sName, baData, bProgram ? QString("the compiled program") : QString("data file or library")) && XBinary::isPdStructNotCanceled(pPdStruct);
+        });
+
+        if (!sError.isEmpty()) {
+            pResult->listLog.append(sError);
+
+            if (!nFiles) {
+                pResult->sError = sError;
+                return;
+            }
+        }
+
+        pResult->listLog.append(QString("%1 file(s) unpacked").arg(nFiles));
+
+        if (nDamaged) {
+            pResult->listLog.append(QString("%1 file(s) are damaged: their checksum is wrong").arg(nDamaged));
+        }
+    } else {
+        constants = HelperNuitka::readConstants(pData, file.size());
+    }
+
+    if (constants.isValid()) {
+        _writeNuitkaModules(constants, nPythonVersion, &writer, pResult);
+    } else {
+        pResult->listLog.append(QString("The names and texts of the modules were not found (a newer or changed Nuitka)"));
+    }
+
+    pResult->listLog.prepend(QString("%1 program, %2").arg(probe.sName, _pythonToString(nPythonVersion)));
+}
+
 HelperWrapper::EXTRACT_RESULT HelperWrapper::extract(const QString &sFileName, const PROBE &probe, const QString &sFolder, XBinary::PDSTRUCT *pPdStruct)
 {
     Q_UNUSED(sFileName)
@@ -617,6 +768,7 @@ HelperWrapper::EXTRACT_RESULT HelperWrapper::extract(const QString &sFileName, c
         case FORMAT_AUTOIT: _extractAutoIt(probe, sFolder, &result, pPdStruct); break;
         case FORMAT_INNO:
         case FORMAT_NSIS: _extractInstaller(probe, sFolder, &result, pPdStruct); break;
+        case FORMAT_NUITKA: _extractNuitka(probe, sFolder, &result, pPdStruct); break;
         case FORMAT_NONE: result.sError = QString("Not a script program in a known wrapper"); break;
     }
 

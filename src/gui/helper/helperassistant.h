@@ -187,6 +187,8 @@ private:
     void _runReadable(STEP *pStep);
     void _runPayloads(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
     void _runSource(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
+    static QString _sourceWhy(const HelperWrapper::PROBE &wrapper);
+    static QString _sourceHeadline(const HelperWrapper::PROBE &wrapper);
     void _runExternalUpx(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
     void _runCheck(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct);
     void _dropUnpackedOnlySteps(qint32 nFrom);  // the file stays packed: steps that need an unpacked file go
