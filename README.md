@@ -1,6 +1,6 @@
 # DiE-Helper
 
-A fork of [Detect It Easy](https://github.com/horsicq/Detect-It-Easy) (the [DIE-engine](https://github.com/horsicq/DIE-engine) GUI and console sources) that shows **how** an EXE or DLL is packed or obfuscated, and helps unpack it.
+Based on [Detect It Easy](https://github.com/horsicq/Detect-It-Easy) (the [DIE-engine](https://github.com/horsicq/DIE-engine) GUI and console sources). Shows **how** an EXE or DLL is packed or obfuscated, and helps unpack it.
 
 What it adds to DiE:
 - **A Packing tab** next to the detection list: a verdict, a colour-coded section map (entropy, flags, entry point), ranked evidence with clickable hex/disassembly locations, and unpacking hints per packer.
@@ -15,7 +15,7 @@ What it adds to DiE:
 
 Build: see [Build (Windows, MSVC)](#build-windows-msvc). Details of every feature are in the section below.
 
-Detect It Easy is created and maintained by [horsicq](https://github.com/horsicq). This is an independent, unofficial fork that is not affiliated with the original project.
+Detect It Easy is created and maintained by [horsicq](https://github.com/horsicq). This is an independent, unofficial project that is not affiliated with the original project.
 
 **License:** DiE-Helper is distributed under the [MIT License](LICENSE), the license of Detect It Easy. The library-function signature support is ported from [Sextant](https://github.com/EGKrb/sextant) (Apache-2.0, see [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)).
 
