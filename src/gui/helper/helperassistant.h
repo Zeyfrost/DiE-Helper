@@ -181,6 +181,7 @@ private:
     STATE _analyze(const QString &sFileName, XBinary::PDSTRUCT *pPdStruct) const;
     void _runStep(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct);
     void _runUnpack(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
+    void _runUnpackElf(STEP *pStep);
     void _runDecompress(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
     void _runDecryptStub(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
     void _runHiddenImports(qint32 nIndex);

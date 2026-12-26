@@ -12,6 +12,7 @@
 #include "helperautoit.h"
 #include "helperfiles.h"
 #include "helpernuitka.h"
+#include "helperpyc.h"
 #include "subdevice.h"
 #include "xasar.h"
 #include "xautoit.h"
@@ -291,6 +292,31 @@ static bool _probeNsis(const QString &sFileName, HelperWrapper::PROBE *pProbe, X
     return true;
 }
 
+// the modules that come with Python (3.6 to 3.14)
+static const char g_szPythonModules[] =
+    "__future__ __hello__ __phello__ _abc _aix_support _android_support _apple_support _ast _asyncio _bisect _blake2 _bootlocale _bootsubprocess _bz2 "
+    "_codecs _codecs_cn _codecs_hk _codecs_iso2022 _codecs_jp _codecs_kr _codecs_tw _collections _collections_abc _colorize "
+    "_compat_pickle _compression _contextvars _crypt _csv _ctypes _curses _curses_panel _datetime _dbm _decimal _dummy_thread "
+    "_dummy_threading _elementtree _frozen_importlib _frozen_importlib_external _functools _gdbm _hashlib _heapq _imp _interpchannels "
+    "_interpqueues _interpreters _io _ios_support _json _locale _lsprof _lzma _markupbase _md5 _msi _multibytecodec _multiprocessing "
+    "_opcode _opcode_metadata _operator _osx_support _overlapped _pickle _posixshmem _posixsubprocess _py_abc _pydatetime _pydecimal "
+    "_pyio _pylong _pyrepl _queue _random _scproxy _sha1 _sha2 _sha3 _signal _sitebuiltins _socket _sqlite3 _sre _ssl _stat _statistics "
+    "_string _strptime _struct _suggestions _symtable _sysconfig _thread _threading_local _tkinter _tokenize _tracemalloc _typing _uuid "
+    "_warnings _weakref _weakrefset _winapi _wmi _zoneinfo abc aifc antigravity argparse array ast asynchat asyncio asyncore atexit "
+    "audioop base64 bdb binascii binhex bisect builtins bz2 cProfile calendar cgi cgitb chunk cmath cmd code codecs codeop collections "
+    "colorsys compileall concurrent configparser contextlib contextvars copy copyreg crypt csv ctypes curses dataclasses datetime dbm "
+    "decimal difflib dis distutils doctest dummy_threading email encodings ensurepip enum errno faulthandler fcntl filecmp fileinput "
+    "fnmatch formatter fractions ftplib functools gc genericpath getopt getpass gettext glob graphlib grp gzip hashlib heapq hmac html "
+    "http idlelib imaplib imghdr imp importlib inspect io ipaddress itertools json keyword lib2to3 linecache locale logging lzma "
+    "macpath mailbox mailcap marshal math mimetypes mmap modulefinder msilib msvcrt multiprocessing netrc nis nntplib nt ntpath "
+    "nturl2path numbers opcode operator optparse os ossaudiodev parser pathlib pdb pickle pickletools pipes pkgutil platform plistlib "
+    "poplib posix posixpath pprint profile pstats pty pwd py_compile pyclbr pydoc pydoc_data pyexpat queue quopri random re readline "
+    "reprlib resource rlcompleter runpy sched secrets select selectors shelve shlex shutil signal site smtpd smtplib sndhdr socket "
+    "socketserver spwd sqlite3 sre_compile sre_constants sre_parse ssl stat statistics string stringprep struct subprocess sunau symbol "
+    "symtable sys sysconfig syslog tabnanny tarfile telnetlib tempfile termios textwrap this threading time timeit tkinter token "
+    "tokenize tomllib trace traceback tracemalloc tty turtle turtledemo types typing unicodedata unittest urllib uu uuid venv warnings "
+    "wave weakref webbrowser winreg winsound wsgiref xdrlib xml xmlrpc zipapp zipfile zipimport zlib zoneinfo";
+
 // Nuitka: a one-file program (all its files in an archive inside), or the compiled program itself. The names Nuitka's own
 // code uses are looked for first; then the archive or the constants must really be there
 static const qint64 N_NUITKA_MAX_SIZE = 2048LL * 1024 * 1024;
@@ -412,6 +438,8 @@ static QByteArray _pycHeader(const QByteArray &baMagic, qint32 nVersion)
 
 namespace {
 
+static const qint64 N_MAX_LISTINGS = 512LL * 1024 * 1024;
+
 // collects the files of one extraction: safe, inert, unique names; size limits
 class WRITER {
 public:
@@ -438,14 +466,82 @@ public:
         return true;
     }
 
+    // the byte code of a module as text: in "readable", Python's own modules in "readable/python". It has its own limit, so
+    // it never takes the place of the program's files. true: written
+    bool writeListing(const QString &sModule, const QByteArray &baCode, qint32 nVersion, bool bMain = false)
+    {
+        static const QStringList listNames = QString::fromLatin1(g_szPythonModules).split(' ');
+        static const QSet<QString> stPython(listNames.cbegin(), listNames.cend());
+
+        if (m_nListingSize > N_MAX_LISTINGS) {
+            m_nNoListing++;
+            return false;
+        }
+
+        const HelperPyc::RESULT listing = HelperPyc::listing(baCode, nVersion);
+
+        if (!listing.bReadable) {
+            m_nNoListing++;
+            m_sNoListing = m_sNoListing.isEmpty() ? listing.sError : m_sNoListing;
+            return false;
+        }
+
+        const QString sTop = sModule.section('/', 0, 0).section('.', 0, 0);
+        const bool bPython = !bMain && (stPython.contains(sTop) || sTop.startsWith("_sysconfigdata"));
+        const QByteArray baText = listing.sText.toUtf8();
+        const QString sPath = HelperFiles::uniquePath(
+            QDir(m_sFolder).filePath(HelperFiles::safeRelative((bPython ? QString("readable/python/") : QString("readable/")) + sModule + QString(".txt"))), &m_setUsed);
+
+        if (!HelperFiles::writeFile(sPath, baText)) {
+            return false;
+        }
+
+        m_nListingSize += baText.size();
+        m_nListings++;
+        m_nChanged += listing.nBad ? 1 : 0;
+
+        if (!bPython) {
+            m_pResult->listFiles.append({sPath, QString("%1, readable: %2 function(s)").arg(bMain ? QString("main script") : QString("module")).arg(listing.nFunctions), baText.size(), bMain});
+        }
+
+        return true;
+    }
+
+    void logListings()
+    {
+        if (m_nListings) {
+            m_pResult->listLog.append(QString("%1 module(s) written as readable byte code").arg(m_nListings));
+        }
+
+        if (m_nChanged) {
+            m_pResult->listLog.append(QString("%1 module(s) hold instructions Python does not know: changed or encrypted").arg(m_nChanged));
+        }
+
+        if (m_nNoListing) {
+            m_pResult->listLog.append(QString("%1 module(s) without a readable copy%2").arg(m_nNoListing).arg(m_sNoListing.isEmpty() ? QString(": the limit is reached") : QString(" (%1)").arg(m_sNoListing)));
+        }
+    }
+
 private:
     QString m_sFolder;
     HelperWrapper::EXTRACT_RESULT *m_pResult;
     QSet<QString> m_setUsed;
     qint64 m_nTotal;
+    qint64 m_nListingSize = 0;
+    qint32 m_nListings = 0;
+    qint32 m_nChanged = 0;
+    qint32 m_nNoListing = 0;
+    QString m_sNoListing;
 };
 
 }  // namespace
+
+static qint32 _versionOf(const QByteArray &baMagic, qint32 nVersion)
+{
+    const qint32 nResult = HelperPyc::versionFromMagic(baMagic);
+
+    return nResult ? nResult : nVersion;
+}
 
 static void _extractPyInstaller(const HelperWrapper::PROBE &probe, const QString &sFolder, HelperWrapper::EXTRACT_RESULT *pResult, XBinary::PDSTRUCT *pPdStruct)
 {
@@ -521,6 +617,7 @@ static void _extractPyInstaller(const HelperWrapper::PROBE &probe, const QString
 
                     nModules++;
                     bContinue = writer.write(QString("modules/") + sPath, baHeader + baCode, QString("Python module"));
+                    writer.writeListing(sPath.endsWith(".pyc") ? sPath.chopped(4) : sPath, baCode, _versionOf(baMagic, probe.nPythonVersion));
                     return bContinue;
                 });
 
@@ -547,14 +644,20 @@ static void _extractPyInstaller(const HelperWrapper::PROBE &probe, const QString
         // before PyInstaller 5.3 modules were stored with their header: Python's magic always ends with CR LF
         const bool bHasHeader = (item.baData.size() > 16) && (item.baData.at(2) == '\r') && (item.baData.at(3) == '\n');
         QString sWhat = bOwn ? QString("main script (byte code)") : QString("PyInstaller start-up code");
+        const QByteArray baItemMagic = bHasHeader ? item.baData.left(4) : baMagic;
+        const qint32 nItemVersion = _versionOf(baItemMagic, probe.nPythonVersion);
+        // PyInstaller's own start-up code is the same in every program: only the program's scripts are made readable
+        const bool bListing = bOwn && writer.writeListing(item.sName, bHasHeader ? item.baData.mid(HelperPyc::headerSize(nItemVersion)) : item.baData, nItemVersion, true);
 
         if (!bHasHeader && baMagic.isEmpty()) {
-            writer.write(item.sName + QString(".marshal"), item.baData, sWhat + QString(", without its .pyc header"), bOwn);
+            writer.write(item.sName + QString(".marshal"), item.baData, sWhat + QString(", without its .pyc header"), bOwn && !bListing);
             continue;
         }
 
-        writer.write((bOwn ? QString() : QString("startup/")) + item.sName + QString(".pyc"), (bHasHeader ? QByteArray() : _pycHeader(baMagic, probe.nPythonVersion)) + item.baData, sWhat, bOwn);
+        writer.write((bOwn ? QString() : QString("startup/")) + item.sName + QString(".pyc"), (bHasHeader ? QByteArray() : _pycHeader(baMagic, probe.nPythonVersion)) + item.baData, sWhat, bOwn && !bListing);
     }
+
+    writer.logListings();
 
     pResult->listLog.prepend(QString("PyInstaller archive, %1: %2 module(s)").arg(probe.sLanguage).arg(nModules));
 }
@@ -683,6 +786,8 @@ static bool _writeNuitkaModules(const HelperNuitka::CONSTANTS &constants, qint32
                             QString("module Nuitka did not compile (byte code)"))) {
             return false;
         }
+
+        pWriter->writeListing(code.sName.isEmpty() ? QString("module_%1").arg(nNumber) : code.sName, code.baCode, nPythonVersion);
     }
 
     pResult->listLog.append(QString("%1 compiled module(s) with %2 function(s), %3 module(s) as byte code").arg(constants.listModules.count()).arg(nFunctions).arg(constants.listByteCode.count()));
@@ -690,6 +795,8 @@ static bool _writeNuitkaModules(const HelperNuitka::CONSTANTS &constants, qint32
     if (nPartly) {
         pResult->listLog.append(QString("%1 module(s) could only be read in part").arg(nPartly));
     }
+
+    pWriter->logListings();
 
     return true;
 }

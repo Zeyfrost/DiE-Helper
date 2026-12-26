@@ -1,6 +1,7 @@
 // DiE Helper (fork addition): Nuitka programs (see helpernuitka.h).
 #include "helpernuitka.h"
 
+#include "helperpyc.h"
 #include <QSet>
 #include <QStringList>
 #include <QtEndian>
@@ -1150,31 +1151,6 @@ static QString _outline(const QString &sModule, const QList<VALUE> &listValues, 
     return listLines.join("\n") + "\n";
 }
 
-// a module's path from the file name inside its marshalled code: a length, then "json\decoder.py"
-static QString _byteCodeName(const QByteArray &baCode)
-{
-    for (qsizetype n = baCode.indexOf(".py"); n >= 0; n = baCode.indexOf(".py", n + 1)) {
-        const qsizetype nEnd = n + 3;
-
-        for (qsizetype nLength = 4; (nLength < 256) && (nEnd - nLength - 2 >= 0); nLength++) {
-            const quint8 c = (quint8)baCode.at(nEnd - nLength);
-
-            if ((c < 0x20) || (c >= 0x7F)) {
-                break;
-            }
-
-            const char cType = baCode.at(nEnd - nLength - 2) & 0x7F;
-
-            if (((quint8)baCode.at(nEnd - nLength - 1) == nLength) && ((cType == 'z') || (cType == 'Z'))) {
-                QString sResult = QString::fromLatin1(baCode.mid(nEnd - nLength, nLength - 3));
-                return sResult.replace('\\', '/');
-            }
-        }
-    }
-
-    return QString();
-}
-
 HelperNuitka::CONSTANTS HelperNuitka::readConstants(const char *pData, qint64 nSize)
 {
     CONSTANTS result = {};
@@ -1233,7 +1209,7 @@ HelperNuitka::CONSTANTS HelperNuitka::readConstants(const char *pData, qint64 nS
 
                 BYTECODE code;
                 code.baCode = QByteArray(pChunk + nPos, (qsizetype)nLength);
-                code.sName = _byteCodeName(code.baCode);
+                code.sName = HelperPyc::moduleName(code.baCode);
                 result.listByteCode.append(code);
                 nPos += (qint64)nLength;
             }

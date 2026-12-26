@@ -13,6 +13,7 @@
 #include <cstring>
 #include <numeric>
 
+#include "helperelfupx.h"
 #include "helperapihash.h"
 #include "helpercil.h"
 #include "helpercodechecks.h"
@@ -3857,12 +3858,18 @@ HelperEvidence::RESULT HelperEvidence::_analyzeElf(QFile *pFile, RESULT result)
 
     // ---- UPX leaves its mark behind the ELF header and at the end of the file
     {
+        const HelperElfUpx::INFO upx = HelperElfUpx::inspect(baFile.constData(), baFile.size());
+        result.bElfUpx = upx.isValid();
+        result.sPackerOfSections = result.bElfUpx ? QString("UPX") : result.sPackerOfSections;
         const qint64 nFirst = baFile.left(0x400).indexOf("UPX!");
         const qint64 nLast = baFile.right(0x40).indexOf("UPX!");
 
         if ((nFirst != -1) || (nLast != -1)) {
             const qint64 nMark = (nFirst != -1) ? nFirst : (nFileSize - qMin<qint64>(0x40, nFileSize) + nLast);
             _addIndicator(&result, "upx_mark", CATEGORY_PACKING, SEVERITY_HIGH, 30, "UPX mark", QString("\"UPX!\" at %1").arg(_hex(nMark)), LOCATION_HEX, nMark, 4);
+        } else if (result.bElfUpx) {
+            _addIndicator(&result, "upx_mark", CATEGORY_PACKING, SEVERITY_HIGH, 30, "UPX without its marks", QString("UPX's compressed blocks at %1").arg(_hex(upx.nInfoOffset)),
+                          LOCATION_HEX, upx.nInfoOffset, 12);
         }
     }
 

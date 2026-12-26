@@ -11,6 +11,7 @@
 #include "helperapihash.h"
 #include "helpercil.h"
 #include "helperdecompressor.h"
+#include "helperelfupx.h"
 #include "helperfiles.h"
 #include "helperhiddenimports.h"
 #include "helperlibsigs.h"
@@ -283,7 +284,7 @@ bool HelperAssistant::_isNetObfuscated(const STATE &state)
 
 bool HelperAssistant::_isPacked(const STATE &state)
 {
-    return HelperVerdict::isPacked(state.verdict, state.evidence);
+    return HelperVerdict::isPacked(state.verdict, state.evidence) || state.evidence.bElfUpx;
 }
 
 QString HelperAssistant::_protectedSummary(const STATE &state)
@@ -329,6 +330,22 @@ QList<HelperAssistant::STEP> HelperAssistant::_planLayer(const STATE &state, qin
 
     if (state.evidence.bIsNET) {
         listResult.append(_makeStep(KIND_MANUAL_GUIDE, nLayer, tr("This is a .NET program. The assistant does not unpack .NET packers yet, so it explains how to do it by hand.")));
+        return listResult;
+    }
+
+    if (state.evidence.bIsElf) {
+        if (state.evidence.bElfUpx) {
+            STEP unpack = _makeStep(KIND_UNPACK_BUILTIN, nLayer, tr("UPX keeps everything needed to restore the original file."));
+            unpack.sTitle = (nLayer > 1) ? tr("Layer %1: %2").arg(nLayer).arg(tr("Unpack UPX")) : tr("Unpack UPX");
+            unpack.sWhat = tr("Decodes UPX's compressed data and puts the original Linux file back together.");
+            listResult.append(unpack);
+
+            STEP check = _makeStep(KIND_CHECK, nLayer, tr("Packers can be stacked; only a fresh scan shows whether the result is really clean."));
+            check.sInputPackers = state.verdict.listNamedPackers.join(", ");
+            check.nInputScore = state.verdict.nPackingScore;
+            listResult.append(check);
+        }
+
         return listResult;
     }
 
@@ -683,16 +700,21 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
     m_original.verdict = HelperVerdict::compute(evidence, listRecords);
 
     if (evidence.bIsElf) {
-        // Linux programs are not unpacked: the plan looks at the program and documents it
+        // UPX is the only packer unpacked for Linux programs; the others are only documented
         m_original.bDatabaseLoaded = true;
         m_data.current = m_original;
         m_bIsValid = true;
 
-        const bool bWrapped = evidence.wrapper.isValid() && !_isPacked(m_original);
+        const bool bPacked = _isPacked(m_original);
+        const bool bWrapped = evidence.wrapper.isValid();
 
         if (bWrapped) {
             m_data.listSteps.append(_makeStep(KIND_SOURCE, 0, _sourceWhy(evidence.wrapper)));
-        } else if (!_isPacked(m_original)) {
+        }
+
+        m_data.listSteps.append(_planLayer(m_original, 1));
+
+        if (!bWrapped && (!bPacked || evidence.bElfUpx)) {
             if (m_options.bDecode) {
                 m_data.listSteps.append(_makeStep(KIND_DECODE, 0, tr("The quick checks cannot see strings built on the stack or encoded data; this scan can.")));
                 m_data.listSteps.last().sTitle = tr("Decode hidden strings");
@@ -701,10 +723,15 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
             m_data.listSteps.append(_makeStep(KIND_ANNOTATE, 0, tr("Brings the findings into a disassembler, where the program's code is actually read.")));
         }
 
+        if (evidence.bElfUpx) {
+            m_data.listSteps.append(_makeStep(KIND_SAVE, 0, tr("The result of all steps, under a clear name.")));
+        }
+
         m_data.listSteps.append(_makeStep(KIND_REPORT, 0, tr("A record of what was found.")));
-        m_sHeadline = bWrapped                ? _sourceHeadline(evidence.wrapper)
-                      : _isPacked(m_original) ? tr("Packed Linux program. It is not unpacked here.")
-                                              : tr("Nothing to unpack.");
+        m_sHeadline = evidence.bElfUpx ? tr("Linux program packed with UPX. The plan restores the original file (%1 steps).").arg(m_data.listSteps.count())
+                      : bWrapped         ? _sourceHeadline(evidence.wrapper)
+                      : bPacked          ? tr("Packed Linux program. Only UPX can be unpacked here.")
+                                         : tr("Nothing to unpack.");
         return;
     }
 
@@ -984,7 +1011,7 @@ QList<HelperAssistant::OUTPUT> HelperAssistant::getOutputs() const
                 output.sRuns = tr("yes, with the files extracted next to it");
                 break;
             case KIND_SAVE:
-                output.sWhat = tr("the final file: the newest version above, checksum fixed");
+                output.sWhat = m_original.evidence.bIsElf ? tr("the final file: the newest version above") : tr("the final file: the newest version above, checksum fixed");
                 output.sRuns = _isPacked(m_data.current) ? tr("yes, but still packed") : sLastRuns;
                 break;
             case KIND_ANNOTATE:
@@ -1108,11 +1135,12 @@ QString HelperAssistant::_newFileName(const QString &sSlug)
     m_data.nFileCounter++;
     QString sSuffix = QFileInfo(m_data.current.sFileName).suffix();
 
-    if (sSuffix.isEmpty()) {
+    // Linux programs often have none
+    if (sSuffix.isEmpty() && !m_original.evidence.bIsElf) {
         sSuffix = m_original.evidence.bIsDll ? QString("dll") : QString("exe");
     }
 
-    QString sFileName = QDir(m_sWorkFolder).filePath(QString("%1_%2.%3").arg(m_data.nFileCounter, 2, 10, QChar('0')).arg(sSlug, sSuffix));
+    QString sFileName = QDir(m_sWorkFolder).filePath(QString("%1_%2").arg(m_data.nFileCounter, 2, 10, QChar('0')).arg(sSlug) + (sSuffix.isEmpty() ? QString() : QString(".") + sSuffix));
     QFile::remove(sFileName);
 
     return sFileName;
@@ -1297,8 +1325,54 @@ void HelperAssistant::_runStep(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
     }
 }
 
+void HelperAssistant::_runUnpackElf(STEP *pStep)
+{
+    HelperElfUpx::RESULT result = {};
+    QFile input(m_data.current.sFileName);
+    const char *pData = input.open(QIODevice::ReadOnly) ? (const char *)input.map(0, input.size()) : nullptr;
+
+    if (pData) {
+        result = HelperElfUpx::unpack(pData, input.size());
+    } else {
+        result.sError = tr("Cannot open the file");
+    }
+
+    pStep->listLog = result.listLog;
+
+    if (!result.bSuccess) {
+        pStep->status = STEP_FAILED;
+        pStep->sResult = result.sError;
+        return;
+    }
+
+    const QString sOutput = _newFileName(QString("unpacked"));
+    QFile output(sOutput);
+
+    if (!output.open(QIODevice::WriteOnly) || (output.write(result.baData) != result.baData.size()) || !output.flush()) {
+        output.close();
+        QFile::remove(sOutput);
+        pStep->status = STEP_FAILED;
+        pStep->sResult = tr("Cannot write %1").arg(QFileInfo(sOutput).fileName());
+        return;
+    }
+
+    output.close();
+    pStep->status = STEP_DONE;
+    pStep->sOutput = sOutput;
+    pStep->sResult = !result.bComplete  ? tr("Unpacked, but the end of the file is missing (sections, symbols).")
+                     : result.bVerified ? tr("Original file restored; UPX's checksum is right.")
+                                        : tr("Unpacked; the checksum could not confirm it.");
+    m_data.mapLayerDone[pStep->nLayer] = true;
+    _setCurrentFile(&m_data.current, sOutput);
+}
+
 void HelperAssistant::_runUnpack(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
 {
+    if (m_data.current.evidence.bIsElf) {
+        _runUnpackElf(pStep);
+        return;
+    }
+
     bool bRepair = (pStep->kind == KIND_REPAIR_UPX);
     QString sInput = m_data.current.sFileName;
     QString sOutput = _newFileName(bRepair ? QString("repaired") : QString("unpacked"));
@@ -1470,14 +1544,16 @@ void HelperAssistant::_runPayloads(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
 
 void HelperAssistant::_runSource(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
 {
-    const HelperWrapper::PROBE &wrapper = m_original.evidence.wrapper;
+    // a packed Linux program can hide its archive until it is unpacked
+    const STATE &source = m_original.evidence.wrapper.isValid() ? m_original : m_data.current;
+    const HelperWrapper::PROBE wrapper = source.evidence.wrapper;
     QString sFolder = QDir(m_sWorkFolder).filePath(QString("%1.files").arg(QFileInfo(m_original.sFileName).completeBaseName()));
 
     if (QFileInfo(sFolder).isDir()) {
         QDir(sFolder).removeRecursively();  // this assistant's own output of an earlier try
     }
 
-    HelperWrapper::EXTRACT_RESULT result = HelperWrapper::extract(m_original.sFileName, wrapper, sFolder, pPdStruct);
+    HelperWrapper::EXTRACT_RESULT result = HelperWrapper::extract(source.sFileName, wrapper, sFolder, pPdStruct);
     pStep->listLog = result.listLog;
 
     if (!result.bSuccess) {
@@ -1507,8 +1583,8 @@ void HelperAssistant::_runSource(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
     m_data.sWrapperFolder = sFolder;
 
     if (wrapper.format == HelperWrapper::FORMAT_PYINSTALLER) {
-        m_data.listWhatsLeft.append(tr("The Python files are byte code (.pyc), not source text. A Python decompiler turns them back into readable code: remove the added .bin first, "
-                                       "and work on a copy."));
+        m_data.listWhatsLeft.append(tr("The Python files are byte code (.pyc), not source text. The folder \"readable\" shows what they do, instruction by instruction; a Python "
+                                       "decompiler can turn many of them back into source."));
     } else if (wrapper.format == HelperWrapper::FORMAT_NUITKA) {
         m_data.listWhatsLeft.append(tr("Nuitka compiled the Python code to native code: the outlines give names, arguments and texts, not the source. What a function does has to be read "
                                        "in a disassembler."));
@@ -1718,6 +1794,13 @@ void HelperAssistant::_runCheck(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
         STEP &step = m_data.listSteps[nIndex];
         step.status = STEP_DONE;
         step.sResult = tr("Still packed: no static method could unpack this layer.");
+
+        if (before.evidence.bIsElf) {
+            m_data.listWhatsLeft.append(tr("Layer %1 (%2) is still packed: static unpacking failed.").arg(nLayer).arg(_protectedSummary(before)));
+            _dropUnpackedOnlySteps(nIndex + 1);
+            return;
+        }
+
         m_data.listWhatsLeft.append(tr("Layer %1 (%2) is still packed: static unpacking failed. Follow the manual guide.").arg(nLayer).arg(_protectedSummary(before)));
         m_data.listSteps.insert(nIndex + 1, _makeStep(KIND_MANUAL_GUIDE, nLayer, tr("Static unpacking failed for this layer.")));
         _dropUnpackedOnlySteps(nIndex + 2);
@@ -1753,13 +1836,25 @@ void HelperAssistant::_runCheck(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
         step.sResult = (result.verdict.nPackingScore < 25)
                            ? tr("No packer left: %1.").arg(result.verdict.sShort)
                            : tr("Unpacked: no packer is left, only weak signs, usually leftovers of the packer's own sections.");
+
+        if (result.evidence.bIsElf && result.evidence.wrapper.isValid() && !m_original.evidence.wrapper.isValid()) {
+            // the starter's own code is the same in every such program: its files are what matters
+            for (qint32 i = m_data.listSteps.count() - 1; i > nIndex; i--) {
+                if ((m_data.listSteps.at(i).kind == KIND_DECODE) || (m_data.listSteps.at(i).kind == KIND_ANNOTATE)) {
+                    m_data.listSteps.removeAt(i);
+                }
+            }
+
+            m_data.listSteps.insert(nIndex + 1, _makeStep(KIND_SOURCE, 0, _sourceWhy(result.evidence.wrapper)));  // (invalidates "step")
+        }
+
         return;
     }
 
     // still packed: progress = another packer name, or a clearly lower packing score than this layer's input
     bool bProgress = (result.verdict.listNamedPackers.join(", ") != step.sInputPackers) || (result.verdict.nPackingScore <= step.nInputScore - N_PROGRESS_SCORE);
 
-    if (bProgress && (nLayer < N_MAX_LAYERS)) {
+    if (bProgress && (nLayer < N_MAX_LAYERS) && (!result.evidence.bIsElf || result.evidence.bElfUpx)) {
         step.status = STEP_DONE;
         step.sResult = tr("Another layer found inside: %1. Steps for it were added below.").arg(_protectedSummary(result));
 
@@ -1775,6 +1870,13 @@ void HelperAssistant::_runCheck(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
     step.status = STEP_DONE;
     step.sResult = bProgress ? tr("Still packed after %1 layers (%2).").arg(nLayer).arg(_protectedSummary(result))
                              : tr("Still looks packed (%1): unpacking made no visible progress.").arg(_protectedSummary(result));
+
+    if (result.evidence.bIsElf) {
+        m_data.listWhatsLeft.append(tr("The result still looks packed (%1).").arg(_protectedSummary(result)));
+        _dropUnpackedOnlySteps(nIndex + 1);
+        return;
+    }
+
     m_data.listWhatsLeft.append(tr("The result still looks packed (%1). Follow the manual guide.").arg(_protectedSummary(result)));
     m_data.listSteps.insert(nIndex + 1, _makeStep(KIND_MANUAL_GUIDE, nLayer, tr("The automatic steps did not get a clean file.")));
     _dropUnpackedOnlySteps(nIndex + 2);
@@ -2523,7 +2625,16 @@ void HelperAssistant::_runSave(STEP *pStep)
     QString sSuffix = sCurrentSuffix.isEmpty() ? QString() : QString(".") + sCurrentSuffix;
     QString sFinal = QDir(m_sWorkFolder).filePath(QString("%1.%2%3").arg(fileInfo.completeBaseName(), bPacked ? QString("partial") : QString("clean"), sSuffix));
 
-    HelperPeSurgery::RESULT result = HelperPeSurgery::fixChecksum(m_data.current.sFileName, sFinal);
+    HelperPeSurgery::RESULT result = {};
+
+    if (m_data.current.evidence.bIsElf) {
+        QFile::remove(sFinal);  // this assistant's own output of an earlier try
+        result.bSuccess = QFile::copy(m_data.current.sFileName, sFinal);
+        result.sError = result.bSuccess ? QString() : tr("Cannot write %1").arg(QFileInfo(sFinal).fileName());
+    } else {
+        result = HelperPeSurgery::fixChecksum(m_data.current.sFileName, sFinal);
+    }
+
     pStep->listLog = result.listLog;
 
     if (!result.bSuccess) {

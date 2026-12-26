@@ -1068,7 +1068,9 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     }
 
     for (const QString &sName : result.listNamedPackers) {
-        static const QStringList listSimple = {"UPX", "ASPack", "FSG", "MEW", "NsPack", "Petite", "yoda's Crypter", "yC"};
+        static const QStringList listSimpleWindows = {"UPX", "ASPack", "FSG", "MEW", "NsPack", "Petite", "yoda's Crypter", "yC"};
+        static const QStringList listSimpleLinux = {"UPX"};
+        const QStringList &listSimple = evidence.bIsElf ? listSimpleLinux : listSimpleWindows;
         bSimplePacker = bSimplePacker && std::any_of(listSimple.cbegin(), listSimple.cend(), [&sName](const QString &sSimple) {
                             return (sName.compare(sSimple, Qt::CaseInsensitive) == 0) || sName.startsWith(sSimple + QString(" "), Qt::CaseInsensitive);
                         });
@@ -1095,7 +1097,7 @@ HelperVerdict::RESULT HelperVerdict::compute(const HelperEvidence::RESULT &evide
     result.obfuscation = result.listNamedObfuscators.isEmpty() ? _certaintyOf(listAll, HelperEvidence::CATEGORY_OBFUSCATION) : CERTAINTY_CONFIRMED;
     result.antiAnalysis = _certaintyOf(listAll, HelperEvidence::CATEGORY_ANTIANALYSIS);
 
-    const QColor colorPacked = bProtector ? HelperColors::protector() : ((bSimplePacker && !evidence.bIsElf) ? HelperColors::simplePacker() : HelperColors::packing());
+    const QColor colorPacked = bProtector ? HelperColors::protector() : (bSimplePacker ? HelperColors::simplePacker() : HelperColors::packing());
     QColor colorKind;  // of the main finding, the first line of the headline
 
     // one line of the headline in the colour of what it names

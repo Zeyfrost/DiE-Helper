@@ -78,6 +78,7 @@ public:
         bool bIsNET;
         bool bIsElf;            // a Linux program or library; then bIsDll means a shared library
         QString sMachine;       // Linux: "x86-64", "ARM"...
+        bool bElfUpx;           // Linux: packed with UPX, proven by its compressed blocks (also without its marks)
         bool bFollowsCode;      // Linux: x86 code, which the checks can read
         QStringList listToolchains;  // what built it, as far as the file tells ("msvc", "clang64"...); empty: unknown
         XADDR nImageBase;
