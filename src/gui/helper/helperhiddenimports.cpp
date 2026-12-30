@@ -35,7 +35,22 @@ QList<HelperHiddenImports::FUNCTION> HelperHiddenImports::find(const HelperApiHa
     // GetProcAddress(module, "Name"): a plain string argument (not a computed one, not a module name)
     static const QRegularExpression regExpName("^\"([A-Za-z_][A-Za-z0-9_@]*)\"");
 
+    // these are in hundreds of DLLs: the name alone does not tell which one is meant
+    static const QSet<QString> stEverywhere = {"DllGetClassObject", "DllCanUnloadNow", "DllMain", "DllInstall", "DllRegisterServer", "DllUnregisterServer", "DllGetVersion",
+                                               "DllGetActivationFactory"};
+    static const QRegularExpression regExpModule("^\"(?:.*[\\\\/])?([^\\\\/\"]+)\"");
+    static const QRegularExpression regExpLoader("!(?:LoadLibrary|GetModuleHandle)", QRegularExpression::CaseInsensitiveOption);
+    const XADDR nModuleNear = 0x400;  // bytes from loading a DLL to looking a function up in it
+    QString sModule;
+    XADDR nModule = 0;
+
     for (const HelperApiHash::CALLSITE &callSite : scan.listCallSites) {
+        if (callSite.sCallee.contains(regExpLoader)) {
+            sModule = regExpModule.match(callSite.sArgument).captured(1);
+            sModule += (sModule.isEmpty() || sModule.contains(QChar('.'))) ? QString() : QString(".dll");
+            nModule = callSite.nAddress;
+        }
+
         if (!callSite.sCallee.endsWith("!GetProcAddress", Qt::CaseInsensitive)) {
             continue;
         }
@@ -43,7 +58,9 @@ QList<HelperHiddenImports::FUNCTION> HelperHiddenImports::find(const HelperApiHa
         QRegularExpressionMatch match = regExpName.match(callSite.sArgument);
 
         if (match.hasMatch()) {
-            add(HelperApiHash::libraryOf(match.captured(1)), match.captured(1), QString("GetProcAddress at %1").arg(_hex(callSite.nAddress)));
+            const QString sName = match.captured(1);
+            const bool bNear = (callSite.nAddress > nModule) && (callSite.nAddress - nModule <= nModuleNear);
+            add(stEverywhere.contains(sName) ? (bNear ? sModule : QString()) : HelperApiHash::libraryOf(sName), sName, QString("GetProcAddress at %1").arg(_hex(callSite.nAddress)));
         }
     }
 

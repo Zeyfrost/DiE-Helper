@@ -1948,6 +1948,16 @@ static qint64 _argument(DECODER *pDecoder, bool bIs64, qint32 nBuffer, qint64 nC
         const bool bMemory = insn.sOperands.contains(QChar('['));
         nPos += insn.nSize;
 
+        if (insn.bIsRet || (insn.nOpcode == X86_INS_JMP)) {
+            // what follows is reached from elsewhere, with other values; only a jump to a place before the call goes on
+            const XADDR nTarget = insn.bIsRet ? 0 : insn.nXrefToRelative;
+            const XADDR nHere = insn.nAddress + insn.nSize;
+
+            if ((nTarget < nHere) || (nTarget > nHere + (XADDR)(nCallPos - nPos))) {
+                mapKnown.clear();
+            }
+        }
+
         if (insn.bIsCall || insn.bIsRet || insn.bIsJmp) {
             // a call changes the scratch registers and consumes its arguments (GetCurrentProcess() & co. take none: their
             // result is often the last argument pushed for the call that follows)
@@ -3875,7 +3885,7 @@ QList<HelperCodeChecks::SITE> HelperCodeChecks::find(const INPUT &inputGiven)
                 // the descriptor tables and the task register: their addresses differ inside some virtual machines
                 const QString sMnemonic = decoder.at(b, n).sMnemonic;
 
-                if (((sMnemonic == QString("sidt")) || (sMnemonic == QString("sgdt")) || (sMnemonic == QString("sldt")) || (sMnemonic == QString("str"))) && real(n)) {
+                if (((sMnemonic == QString("sidt")) || (sMnemonic == QString("sgdt")) || (sMnemonic == QString("sldt")) || (sMnemonic == QString("str"))) && real(n) && flow.reached(b, n)) {
                     // the table's address compared with a constant soon after: equal means "a virtual machine"
                     const qint64 nCompare = matchAfter(b, n, 8);
 

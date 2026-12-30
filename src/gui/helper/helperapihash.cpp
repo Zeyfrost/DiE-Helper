@@ -1343,7 +1343,19 @@ HelperApiHash::RESULT HelperApiHash::scan(const QString &sFileName, XBinary::PDS
 
                           _resetRegs(&state, true, bIs64);
                           state.aRegs[0].src = SRC_NONE;  // the return value; tracked further only via mov reg, [IAT]
-                          state.listPushes.clear();
+
+                          // x86: these take their own arguments off the stack. What was pushed before them is for the next call:
+                          // GetProcAddress(LoadLibraryA("a.dll"), "Name") pushes "Name" first
+                          static const QHash<QString, qint32> mapArguments = {{"LoadLibraryA", 1},     {"LoadLibraryW", 1},     {"LoadLibraryExA", 3}, {"LoadLibraryExW", 3},
+                                                                              {"GetModuleHandleA", 1}, {"GetModuleHandleW", 1}, {"GetProcAddress", 2}};
+                          const qint32 nTaken = bIs64 ? 0 : mapArguments.value(sFunction, 0);
+
+                          if (nTaken && (state.listPushes.count() > nTaken)) {
+                              state.listPushes = state.listPushes.mid(0, state.listPushes.count() - nTaken);
+                          } else {
+                              state.listPushes.clear();
+                          }
+
                           return;
                       }
 
@@ -1520,6 +1532,30 @@ HelperApiHash::RESULT HelperApiHash::scan(const QString &sFileName, XBinary::PDS
 
             nBudget -= nSize;
         }
+    }
+
+    // four text characters are a piece of a text ("lIni" of RtlInitString), unless more hashes of that kind are there
+    {
+        QHash<QString, QSet<quint32>> mapNumbers;
+
+        for (const HIT &hit : listHits) {
+            mapNumbers[hit.sAlgorithm].insert(hit.nHash);
+        }
+
+        auto isText = [](quint32 nValue) {
+            bool bResult = true;
+
+            for (qint32 i = 0; i < 4; i++) {
+                const quint8 nChar = (quint8)(nValue >> (8 * i));
+                bResult = bResult && (nChar >= 0x20) && (nChar < 0x7F);
+            }
+
+            return bResult;
+        };
+
+        listHits.erase(std::remove_if(listHits.begin(), listHits.end(),
+                                      [&](const HIT &hit) { return isText(hit.nHash) && (mapNumbers.value(hit.sAlgorithm).count() < N_NUMBERS_MIN); }),
+                       listHits.end());
     }
 
     result.byNumber = lookedUpByNumber(HelperCodeChecks::read(&pe, N_CODE_SCAN_MAX));

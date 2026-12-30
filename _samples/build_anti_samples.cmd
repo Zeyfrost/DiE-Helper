@@ -19,6 +19,9 @@ for %%A in (32 64) do (
         cl /nologo /O2 /MT /W3 src\anti\%%F.c /Fo:anti\%%F_h_msvc%%A.obj /Fe:anti\%%F_h_msvc%%A.exe || exit /b 1
         cl /nologo /O2 /MT /W3 /DANTI_BENIGN src\anti\%%F.c /Fo:anti\%%F_b_msvc%%A.obj /Fe:anti\%%F_b_msvc%%A.exe || exit /b 1
     )
+    for %%V in (PLAIN ENCODED MIXED) do (
+        cl /nologo /O2 /GS- /W3 /DLOOKUP_%%V src\anti\lookup.c /Fo:anti\lookup_%%V_msvc%%A.obj /Fe:anti\lookup_%%V_msvc%%A.exe /link /nodefaultlib /entry:start /subsystem:console kernel32.lib || exit /b 1
+    )
     cl /nologo /O2 /MT /LD src\anti\anti_dll.c /Fo:anti\anti_dll_h_msvc%%A.obj /Fe:anti\anti_dll_h_msvc%%A.dll || exit /b 1
     cl /nologo /O2 /MT /LD /DANTI_BENIGN src\anti\anti_dll.c /Fo:anti\anti_dll_b_msvc%%A.obj /Fe:anti\anti_dll_b_msvc%%A.dll || exit /b 1
     endlocal

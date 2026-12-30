@@ -109,7 +109,7 @@ HelperAssistant::OUTCOME HelperAssistant::_ownOutcome(QString *psDetails) const
         return OUTCOME_PARTLY;
     }
 
-    *psDetails = (now.sFileName == m_original.sFileName) ? tr("nothing to unpack") : tr("unpacked");
+    *psDetails = ((now.sFileName == m_original.sFileName) || !_isPacked(m_original)) ? tr("nothing to unpack") : tr("unpacked");
     return OUTCOME_CLEAN;
 }
 

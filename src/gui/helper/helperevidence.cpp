@@ -166,6 +166,57 @@ static bool _isWrapperDll(XPE *pPE, XBinary::_MEMORY_MAP *pMemoryMap)
     return (setFound.count() >= 3) && (setFound.count() * 4 >= setNames.count());
 }
 
+// Are the functions it looks up at run time named in plain text? Then nothing is hidden: every GetProcAddress call shows its
+// name, or many names of Windows functions stand in the file outside its import and export tables
+static bool _looksUpPlainNames(XPE *pPE, XBinary::_MEMORY_MAP *pMemoryMap, const QString &sFileName, const QSet<QString> &setImported, qint64 nCodeSize)
+{
+    const qint64 nMaxSize = 16 * 1024 * 1024;
+    const qint64 nMaxCode = 1024 * 1024;
+    const qint32 nEnough = 8;
+
+    if ((pPE->getSize() > nMaxSize) || (nCodeSize > nMaxCode)) {
+        return false;
+    }
+
+    qint32 nPlain = 0;
+    qint32 nOther = 0;
+
+    for (const HelperApiHash::CALLSITE &callSite : HelperApiHash::scan(sFileName).listCallSites) {
+        if (callSite.sCallee.endsWith("!GetProcAddress", Qt::CaseInsensitive) || callSite.sCallee.endsWith("!LdrGetProcedureAddress", Qt::CaseInsensitive)) {
+            static const QRegularExpression regExpPlain("^\"[^\"]+\"$");
+            (regExpPlain.match(callSite.sArgument).hasMatch() ? nPlain : nOther)++;
+        }
+    }
+
+    if (nPlain && !nOther) {
+        return true;
+    }
+
+    static const QRegularExpression regExpName("^[A-Z][A-Za-z0-9_]{5,63}$");
+    const XPE_DEF::IMAGE_DATA_DIRECTORY directory = pPE->getOptionalHeader_DataDirectory(XPE_DEF::S_IMAGE_DIRECTORY_ENTRY_EXPORT);
+    const qint64 nExports = directory.VirtualAddress ? XBinary::relAddressToOffset(pMemoryMap, directory.VirtualAddress) : -1;
+    const QByteArray baData = pPE->read_array(0, pPE->getSize());
+    QSet<QString> setFound;
+
+    for (qint64 nStart = 0; (nStart < baData.size()) && (setFound.count() < nEnough);) {
+        qint64 nEnd = baData.indexOf('\0', nStart);
+        nEnd = (nEnd == -1) ? baData.size() : nEnd;
+        const bool bExport = (nExports != -1) && (nStart >= nExports) && (nStart < nExports + (qint64)directory.Size);
+
+        if (!bExport && (nEnd - nStart >= 6) && (nEnd - nStart <= 64)) {
+            const QString sName = QString::fromLatin1(baData.constData() + nStart, nEnd - nStart);
+
+            if (regExpName.match(sName).hasMatch() && !setImported.contains(sName) && HelperApiHash::isKnownApiName(sName)) {
+                setFound.insert(sName);
+            }
+        }
+
+        nStart = nEnd + 1;
+    }
+
+    return setFound.count() >= nEnough;
+}
+
 // The .NET directory leads to metadata. kkrunchy, for one, keeps its own code in that part of the header
 static bool _hasNetMetadata(XPE *pPE, XBinary::_MEMORY_MAP *pMemoryMap)
 {
@@ -465,7 +516,8 @@ static bool _isKnownCompressedFormat(const QByteArray &baStart)
                                                 QByteArray("7z\xBC\xAF"), QByteArray("Rar!"), QByteArray("\x1F\x8B"), QByteArray("\xFD\x37zXZ"), QByteArray("OggS"),
                                                 QByteArray("ID3"), QByteArray("\xFF\xFB"), QByteArray("RIFF"), QByteArray("wOFF"), QByteArray("wOF2"), QByteArray("BZh"),
                                                 QByteArray("\x28\xB5\x2F\xFD"), QByteArray("\x04\x22\x4D\x18"), QByteArray("\x00\x00\x01\x00", 4), QByteArray("\xD0\xCF\x11\xE0"),
-                                                QByteArray("fLaC"), QByteArray("SZDD"), QByteArray("MZ"), QByteArray("\x5D\x00\x00", 3), QByteArray("DDS "), QByteArray("MSWIM")};
+                                                QByteArray("fLaC"), QByteArray("SZDD"), QByteArray("MZ"), QByteArray("\x5D\x00\x00", 3), QByteArray("DDS "), QByteArray("MSWIM"),
+                                                QByteArray("UnityFS\0", 8), QByteArray("UnityWeb\0", 9), QByteArray("UnityRaw\0", 9)};
 
     for (qint32 nSkip : {0, 4, 8}) {
         const QByteArray baPart = baStart.mid(nSkip);
@@ -729,6 +781,46 @@ static const QList<QByteArray> &_aesTables()
 }
 
 // Pictures and archives whose end can be found (PNG, JPEG, ZIP, gzip, zlib): their bytes look random for an ordinary reason
+// Tables for checksums (CRC-32, CRC-64): random-looking, but linear: T[0] = 0 and T[i ^ j] = T[i] ^ T[j] for all 256 entries
+template <typename T>
+static bool _isChecksumTable(const quint8 *p)
+{
+    auto entry = [p](qint32 nIndex) { return qFromLittleEndian<T>(p + nIndex * sizeof(T)); };
+
+    if ((entry(0) != 0) || (entry(1) == 0) || (entry(2) == 0) || (entry(1) == entry(2))) {
+        return false;
+    }
+
+    for (qint32 i = 3; i < 256; i++) {
+        const qint32 nLowest = i & -i;
+
+        if ((i != nLowest) && (entry(i) != (T)(entry(nLowest) ^ entry(i ^ nLowest)))) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static void _addChecksumTables(const QByteArray &baData, QList<QPair<qint64, qint64>> *pListRanges)
+{
+    const quint8 *p = (const quint8 *)baData.constData();
+
+    for (qint64 i = 0; i + 1024 <= baData.size();) {
+        qint64 nTable = 0;
+
+        if (qFromLittleEndian<quint32>(p + i) == 0) {
+            nTable = _isChecksumTable<quint32>(p + i) ? 1024 : (((i + 2048 <= baData.size()) && _isChecksumTable<quint64>(p + i)) ? 2048 : 0);
+        }
+
+        if (nTable) {
+            pListRanges->append(qMakePair(i, i + nTable));
+        }
+
+        i += nTable ? nTable : 4;
+    }
+}
+
 static QList<QPair<qint64, qint64>> _knownDataRanges(const QByteArray &baData)
 {
     QList<QPair<qint64, qint64>> listResult;
@@ -814,6 +906,26 @@ static QList<QPair<qint64, qint64>> _knownDataRanges(const QByteArray &baData)
             }
         }
     }
+
+    // Unity asset files: name, format version, two version texts, then the size of the whole file (all numbers big-endian)
+    for (const QByteArray &baUnity : {QByteArray("UnityFS\0", 8), QByteArray("UnityWeb\0", 9), QByteArray("UnityRaw\0", 9)}) {
+        for (qint64 i = baData.indexOf(baUnity); (i != -1) && (listResult.count() < nMaxRanges); i = baData.indexOf(baUnity, i + 8)) {
+            const qint64 nPlayer = baData.indexOf('\0', i + baUnity.size() + 4);
+            const qint64 nEngine = (nPlayer == -1) ? -1 : baData.indexOf('\0', nPlayer + 1);
+
+            if ((nEngine == -1) || (nEngine - i > 64) || (nEngine + 9 > nSize)) {
+                continue;
+            }
+
+            const quint64 nLength = (baUnity.size() == 8) ? qFromBigEndian<quint64>(p + nEngine + 1) : qFromBigEndian<quint32>(p + nEngine + 1);
+
+            if ((nLength > 32) && (nLength <= (quint64)(nSize - i))) {
+                listResult.append(qMakePair(i, i + (qint64)nLength));
+            }
+        }
+    }
+
+    _addChecksumTables(baData, &listResult);
 
     // Type1 (PostScript) fonts keep their private part eexec-encrypted: a stretch of random-looking bytes that begins right
     // after the "eexec" keyword and ends with 512 zeros and "cleartomark". Embedded in PDF, print and font libraries (pdfium)
@@ -2365,6 +2477,17 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
     }
 
     const bool bWrapper = result.bIsDll && !result.bIsNET && (result.nImportFunctions > 0) && (result.nImportFunctions <= 20) && _isWrapperDll(&pe, &memoryMap);
+    bool bPlainNames = false;
+
+    if (!result.bIsNET && !bWrapper && (result.nImportFunctions <= 20) && (setFunctions.contains("GetProcAddress") || setFunctions.contains("LdrGetProcedureAddress"))) {
+        qint64 nExecutable = 0;
+
+        for (const SECTION &section : listReal) {
+            nExecutable += section.bExecute ? section.nRawSize : 0;
+        }
+
+        bPlainNames = _looksUpPlainNames(&pe, &memoryMap, sFileName, setFunctions, nExecutable);
+    }
 
     file.close();
 
@@ -2508,7 +2631,7 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
     }
 
     // the program itself is plainly readable: dense parts are its data (pictures, tables, compressed resources)
-    const bool bOrdinaryNet = result.bIsNET && (result.nNetTypes >= 10) && (result.nNetObfuscatedNames * 10 < result.nNetTypes);
+    const bool bOrdinaryNet = result.bIsNET && (result.nNetTypes >= 10) && ((result.nNetObfuscatedNames * 10 < result.nNetTypes) || (result.nNetObfuscatedNames * 50 < nNetNamesExamined));
     const bool bPlainProgram = result.bCodeReadable || result.bNoCode || bOrdinaryNet;
 
     // code of another processor (ARM64) is not tested; when none of it is dense, the dense parts are data as well
@@ -2867,10 +2990,10 @@ HelperEvidence::RESULT HelperEvidence::analyze(const QString &sFileName)
         }
 
         if (bHasGetProcAddress && (result.nImportFunctions <= 20)) {
-            _addIndicator(&result, "dynamic_api_resolution", CATEGORY_OBFUSCATION, bWrapper ? SEVERITY_LOW : SEVERITY_MEDIUM, bWrapper ? 3 : 10, "Dynamic API resolution",
+            _addIndicator(&result, "dynamic_api_resolution", CATEGORY_OBFUSCATION, (bWrapper || bPlainNames) ? SEVERITY_LOW : SEVERITY_MEDIUM, (bWrapper || bPlainNames) ? 3 : 10, "Dynamic API resolution",
                           QString("GetProcAddress imported with only %1 static import(s)%2")
                               .arg(result.nImportFunctions)
-                              .arg(bWrapper ? QString(": passes its own functions on to another DLL") : QString()));
+                              .arg(bWrapper ? QString(": passes its own functions on to another DLL") : (bPlainNames ? QString(": by plain names, nothing hidden") : QString())));
         }
     }
 
