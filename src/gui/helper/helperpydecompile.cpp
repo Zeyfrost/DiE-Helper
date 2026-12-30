@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "helperfiles.h"
+#include "helperpycheck.h"
 #include "helpersettings.h"
 
 static const qint32 N_MODULE_TIMEOUT_MS = 60 * 1000;       // decompilers can loop on odd code
@@ -161,7 +162,26 @@ HelperPyDecompile::RESULT HelperPyDecompile::decompile(const QList<MODULE> &list
         SOURCE source = {};
         source.sName = module.sName;
         source.bMain = module.bMain;
-        source.bComplete = bClean && !_isIncomplete(pJob->baSource, pJob->baMessages);
+
+        // decompilers also leave parts out without a word: the byte code itself tells
+        QFile fileCode(module.sFileName);
+
+        if (fileCode.open(QIODevice::ReadOnly)) {
+            source.listMissing = HelperPyCheck::differences(fileCode.readAll(), QString::fromUtf8(pJob->baSource));
+        }
+
+        source.bComplete = bClean && !_isIncomplete(pJob->baSource, pJob->baMessages) && source.listMissing.isEmpty();
+
+        if (!source.bComplete) {
+            QByteArray baNote = QByteArray("# DiE-Helper: this source is not complete. The folder \"readable\" shows the byte code itself.\n");
+
+            for (const QString &sMissing : source.listMissing) {
+                baNote.append("#   " + QString(sMissing).replace('\n', ' ').replace('\r', ' ').toUtf8() + "\n");
+            }
+
+            pJob->baSource.prepend(baNote + "\n");
+        }
+
         source.nLines = pJob->baSource.count('\n');
         source.sPath = HelperFiles::uniquePath(QDir(sFolder).filePath(HelperFiles::inertName(HelperFiles::safeRelative(module.sName + QString(".py")))), &stUsed);
 
@@ -173,7 +193,7 @@ HelperPyDecompile::RESULT HelperPyDecompile::decompile(const QList<MODULE> &list
 
         if (!source.bComplete) {
             nIncomplete++;
-            log(QString("%1: only in part").arg(module.sName));
+            log(QString("%1: only in part%2").arg(module.sName, source.listMissing.isEmpty() ? QString() : QString(" (%1)").arg(QStringList(source.listMissing.mid(0, 3)).join("; "))));
         }
 
         result.listSources.append(source);

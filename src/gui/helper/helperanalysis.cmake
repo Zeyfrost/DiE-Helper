@@ -45,6 +45,8 @@ set(HELPER_ANALYSIS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/helperknownfiles.h
     ${CMAKE_CURRENT_LIST_DIR}/helperpyc.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperpyc.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperpycheck.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperpycheck.h
     ${CMAKE_CURRENT_LIST_DIR}/helperpydecompile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperpydecompile.h
     ${CMAKE_CURRENT_LIST_DIR}/helperoepfinder.cpp

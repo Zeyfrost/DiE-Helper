@@ -195,7 +195,7 @@ void HelperAssistant::_runPyDecompile(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
         const QString sRelative = QDir(sFolder).relativeFilePath(source.sPath);
         nComplete += source.bComplete ? 1 : 0;
         nLines += source.nLines;
-        extra.listRows.append({sRelative, QString::number(source.nLines), source.bComplete ? tr("yes") : tr("no, in part")});
+        extra.listRows.append({sRelative, QString::number(source.nLines), source.bComplete ? tr("yes") : (source.listMissing.isEmpty() ? tr("no, in part") : tr("no: %1").arg(QStringList(source.listMissing.mid(0, 5)).join("; ")))});
 
         if (source.bMain) {
             listMain.append(sRelative);
@@ -211,6 +211,10 @@ void HelperAssistant::_runPyDecompile(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
 
     if (!listMain.isEmpty()) {
         pStep->sResult += tr(" Start reading at %1.").arg(QStringList(listMain.mid(0, 3)).join(", "));
+    }
+
+    if (m_data.bSourceComplete) {
+        m_data.listWhatsLeft.append(tr("Decompiled source can still differ from the original in details; the folder \"readable\" shows the byte code itself."));
     }
 
     if (nComplete < listModules.count()) {

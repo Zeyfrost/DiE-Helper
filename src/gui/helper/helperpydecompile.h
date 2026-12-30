@@ -25,7 +25,8 @@ public:
         QString sName;
         qint32 nLines;
         bool bMain;
-        bool bComplete;     // false: the decompiler gave up on a part of it
+        bool bComplete;     // false: the decompiler gave up on a part of it, or something of the byte code is not in it
+        QStringList listMissing;  // what the byte code has and the source does not (HelperPyCheck)
     };
 
     struct RESULT {
