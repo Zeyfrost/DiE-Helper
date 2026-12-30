@@ -218,6 +218,12 @@ static int _run(const QStringList &listArguments)
 
     if (!bPlanOnly && assistant.hasWork()) {
         listLines.append(QString("Now: %1").arg(assistant.getCurrentState().verdict.sShort));
+
+        for (const HelperAssistant::INSIDE &inside : assistant.getInside()) {
+            listLines.append(QString("Inside: %1 | %2 | %3").arg(_oneLine(inside.sName), inside.sBefore, inside.sOutcome));
+        }
+
+        listLines.append(QString("Result: %1").arg(assistant.getOutcomeText()));
         listLines.append(QString("Final: %1").arg(assistant.getFinalFileName().isEmpty() ? QString("(none)") : QDir::toNativeSeparators(assistant.getFinalFileName())));
         listLines.append(QString("Folder: %1").arg(QDir::toNativeSeparators(sFolder)));
 

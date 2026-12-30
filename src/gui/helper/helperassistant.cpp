@@ -7,6 +7,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
+#include <algorithm>
 
 #include "helperapihash.h"
 #include "helpercil.h"
@@ -189,6 +190,16 @@ HelperAssistant::STEP HelperAssistant::_makeStep(KIND kind, qint32 nLayer, const
             result.sTitle = tr("Extract the program's own files");
             result.sWhat = tr("Saves what the program carries into a folder: scripts or byte code, libraries and data files. Files that a double-click would "
                               "start get .bin or .txt appended. Nothing is run and the original is not changed.");
+            break;
+        case KIND_PY_DECOMPILE:
+            result.sTitle = tr("Decompile to Python");
+            result.sWhat = tr("The decompiler set in Options -> Helper turns the program's byte code back into source text. It gets a copy of each module and "
+                              "only reads it; Python's own modules are left out.");
+            break;
+        case KIND_INSIDE:
+            result.sTitle = tr("Unpack the programs inside");
+            result.sWhat = tr("Each program among the extracted files gets the same treatment as the file itself, up to three levels deep. Known library files "
+                              "(Python, Visual C++, .NET, Qt...) are left out. The results go into the folder \"inside\" and into this report.");
             break;
         case KIND_READABLE:
             result.sTitle = tr("Write a readable copy");
@@ -682,7 +693,26 @@ QString HelperAssistant::_sourceHeadline(const HelperWrapper::PROBE &wrapper)
     return tr("%1 program (%2): the program file only starts it, so there is nothing to unpack in its own code. The plan extracts the program's files.").arg(wrapper.sLanguage, wrapper.sName);
 }
 
+// the steps for a script program: its files, and for byte code the way back to source
+QList<HelperAssistant::STEP> HelperAssistant::_planSource(const HelperWrapper::PROBE &wrapper) const
+{
+    QList<STEP> listResult = {_makeStep(KIND_SOURCE, 0, _sourceWhy(wrapper))};
+
+    if (m_options.bDecode && (wrapper.format == HelperWrapper::FORMAT_PYINSTALLER)) {
+        listResult.append(_makeStep(KIND_PY_DECOMPILE, 0, tr("Python byte code keeps enough to rebuild most of the source.")));
+    }
+
+    return listResult;
+}
+
 void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords, const OPTIONS &options,
+                            const HelperHints &hints)
+{
+    _plan(sFileName, evidence, listRecords, options, hints);
+    _addInsideStep();
+}
+
+void HelperAssistant::_plan(const QString &sFileName, const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords, const OPTIONS &options,
                             const HelperHints &hints)
 {
     clear();
@@ -709,7 +739,7 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
         const bool bWrapped = evidence.wrapper.isValid();
 
         if (bWrapped) {
-            m_data.listSteps.append(_makeStep(KIND_SOURCE, 0, _sourceWhy(evidence.wrapper)));
+            m_data.listSteps.append(_planSource(evidence.wrapper));
         }
 
         m_data.listSteps.append(_planLayer(m_original, 1));
@@ -765,11 +795,11 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
 
     bool bPacked = _isPacked(m_original);
     const bool bWrapper = evidence.wrapper.isValid();
-    STEP source = _makeStep(KIND_SOURCE, 0, bWrapper ? _sourceWhy(evidence.wrapper) : QString());
+    const QList<STEP> listSource = bWrapper ? _planSource(evidence.wrapper) : QList<STEP>();
 
     if (bWrapper && !bPacked) {
         // the native code is the wrapper's own starter: the same in every such program, nothing to decode or clean there
-        m_data.listSteps.append(source);
+        m_data.listSteps.append(listSource);
 
         if (!evidence.listPayloads.isEmpty()) {
             m_data.listSteps.append(_makeStep(KIND_PAYLOADS, 0, tr("%1 program(s) found inside the file.").arg(evidence.listPayloads.count())));
@@ -795,9 +825,7 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
 
     m_data.listSteps = listLayer;
 
-    if (bWrapper) {
-        m_data.listSteps.prepend(source);  // the archive is read from the original file, packed starter or not
-    }
+    m_data.listSteps = listSource + m_data.listSteps;  // the archive is read from the original file, packed starter or not
 
     if (bCanUnpack) {
         m_data.listSteps.append(_planCleanup(m_original, true));
@@ -812,6 +840,8 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
     }
 
     _updateCleanupTitles();
+
+    _addInsideStep();
 
     // --- the one sentence on top of the plan
     qint32 nSteps = m_data.listSteps.count();
@@ -835,7 +865,7 @@ void HelperAssistant::start(const QString &sFileName, const HelperEvidence::RESU
         for (const STEP &step : m_data.listSteps) {
             // the two decode follow-ups only write copies when the decode step finds something
             bLookOnly &= (step.kind == KIND_DECODE) || (step.kind == KIND_LIBRARIES) || (step.kind == KIND_ANNOTATE) || (step.kind == KIND_REPORT) ||
-                         (step.kind == KIND_HIDDEN_IMPORTS) || (step.kind == KIND_READABLE);
+                         (step.kind == KIND_HIDDEN_IMPORTS) || (step.kind == KIND_READABLE) || (step.kind == KIND_INSIDE);
         }
 
         if (!evidence.listPayloads.isEmpty()) {
@@ -911,6 +941,11 @@ bool HelperAssistant::hasWork() const
 QList<HelperAssistant::STEP> HelperAssistant::getSteps() const
 {
     return m_data.listSteps;
+}
+
+bool HelperAssistant::_hasStep(KIND kind) const
+{
+    return std::any_of(m_data.listSteps.cbegin(), m_data.listSteps.cend(), [kind](const STEP &step) { return step.kind == kind; });
 }
 
 qint32 HelperAssistant::getNextIndex() const
@@ -1047,6 +1082,14 @@ QList<HelperAssistant::OUTPUT> HelperAssistant::getOutputs() const
         listResult.append({m_data.sPayloadFolder, tr("folder: hidden programs"), tr("no (named .bin on purpose)")});
     }
 
+    if (!m_data.sPythonFolder.isEmpty()) {
+        listResult.append({m_data.sPythonFolder, tr("folder: Python source (decompiled)"), tr("source code")});
+    }
+
+    if (!m_data.sInsideFolder.isEmpty()) {
+        listResult.append({m_data.sInsideFolder, tr("folder: results for the programs inside"), QString()});
+    }
+
     if (!m_data.sSourceFolder.isEmpty()) {
         listResult.append({m_data.sSourceFolder, tr("folder: C# project (decompiled)"), tr("source code")});
     }
@@ -1106,6 +1149,8 @@ QString HelperAssistant::kindToString(KIND kind)
         case KIND_NET_STRINGS: return tr("clean-up");
         case KIND_HIDDEN_IMPORTS: return tr("clean-up");
         case KIND_READABLE: return tr("decode");
+        case KIND_PY_DECOMPILE: return tr("source");
+        case KIND_INSIDE: return tr("unpack");
         case KIND_PAYLOADS: return tr("extract");
         case KIND_SOURCE: return tr("source");
         case KIND_SAVE: return tr("save");
@@ -1194,6 +1239,8 @@ bool HelperAssistant::runNext(XBinary::PDSTRUCT *pPdStruct)
         m_data.listSteps[nIndex].sResult = tr("Cancelled. Press \"Next step\" or the main button to run it again.");
         return false;
     }
+
+    _addInsideStep();  // a step may have found an archive the plan did not know of
 
     // a skipped step changed nothing: it no longer "may break the program"
     if ((nIndex < m_data.listSteps.count()) && (m_data.listSteps.at(nIndex).status == STEP_SKIPPED)) {
@@ -1320,6 +1367,8 @@ void HelperAssistant::_runStep(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
         case KIND_READABLE: _runReadable(&m_data.listSteps[nIndex]); break;
         case KIND_PAYLOADS: _runPayloads(&m_data.listSteps[nIndex], pPdStruct); break;
         case KIND_SOURCE: _runSource(&m_data.listSteps[nIndex], pPdStruct); break;
+        case KIND_PY_DECOMPILE: _runPyDecompile(&m_data.listSteps[nIndex], pPdStruct); break;
+        case KIND_INSIDE: _runInside(&m_data.listSteps[nIndex], pPdStruct); break;
         case KIND_SAVE: _runSave(&m_data.listSteps[nIndex]); break;
         case KIND_REPORT: _runReport(&m_data.listSteps[nIndex]); break;
     }
@@ -1533,10 +1582,14 @@ void HelperAssistant::_runPayloads(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
 
     m_data.listDecoded.append(extra);
     m_data.sPayloadFolder = sFolder;
-    m_data.listWhatsLeft.append(tr("%1 program(s) were inside the file (%2 of them encoded). They are programs of their own: open each one from %3 in DiE and run the assistant on it.")
-                                    .arg(result.listFiles.count())
-                                    .arg(nEncoded)
-                                    .arg(QFileInfo(sFolder).fileName()));
+
+    if (!_hasStep(KIND_INSIDE)) {
+        m_data.listWhatsLeft.append(tr("%1 program(s) were inside the file (%2 of them encoded). They are programs of their own: open each one from %3 in DiE and run the assistant on it.")
+                                        .arg(result.listFiles.count())
+                                        .arg(nEncoded)
+                                        .arg(QFileInfo(sFolder).fileName()));
+    }
+
     pStep->status = STEP_DONE;
     pStep->sOutput = sFolder;
     pStep->sResult = tr("Extracted %1 of %2 program(s) (%3 encoded) into %4.").arg(result.listFiles.count()).arg(state.evidence.listPayloads.count()).arg(nEncoded).arg(QFileInfo(sFolder).fileName());
@@ -1581,8 +1634,23 @@ void HelperAssistant::_runSource(STEP *pStep, XBinary::PDSTRUCT *pPdStruct)
 
     m_data.listDecoded.append(extra);
     m_data.sWrapperFolder = sFolder;
+    m_data.listByteCode = result.listByteCode;
+    m_data.bFilesMissing = (result.nSkipped > 0);
 
-    if (wrapper.format == HelperWrapper::FORMAT_PYINSTALLER) {
+    // scripts are source already, unless a part could not be read (AutoIt) or is compiled (.jsc)
+    m_data.bSourceComplete = !listMain.isEmpty() && !result.nSkipped && (wrapper.format != HelperWrapper::FORMAT_PYINSTALLER);
+
+    for (const HelperWrapper::EXTRACTED &file : result.listFiles) {
+        if (file.bRead) {
+            m_data.stRead.insert(QFileInfo(file.sPath).absoluteFilePath());
+        }
+
+        if (file.sPath.endsWith(".jsc", Qt::CaseInsensitive) || file.sPath.endsWith(".tokens", Qt::CaseInsensitive)) {
+            m_data.bSourceComplete = false;
+        }
+    }
+
+    if ((wrapper.format == HelperWrapper::FORMAT_PYINSTALLER) && !_hasStep(KIND_PY_DECOMPILE)) {
         m_data.listWhatsLeft.append(tr("The Python files are byte code (.pyc), not source text. The folder \"readable\" shows what they do, instruction by instruction; a Python "
                                        "decompiler can turn many of them back into source."));
     } else if (wrapper.format == HelperWrapper::FORMAT_NUITKA) {
@@ -1845,7 +1913,11 @@ void HelperAssistant::_runCheck(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
                 }
             }
 
-            m_data.listSteps.insert(nIndex + 1, _makeStep(KIND_SOURCE, 0, _sourceWhy(result.evidence.wrapper)));  // (invalidates "step")
+            const QList<STEP> listSource = _planSource(result.evidence.wrapper);
+
+            for (qint32 i = 0; i < listSource.count(); i++) {
+                m_data.listSteps.insert(nIndex + 1 + i, listSource.at(i));  // (invalidates "step")
+            }
         }
 
         return;
@@ -2406,7 +2478,7 @@ void HelperAssistant::_runNetUnwrap(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
             step.listLog.append(tr("DiE's packing score (%1/100) comes from the libraries Costura.Fody stores compressed; they are extracted now, and the program's own code is not packed.").arg(state.verdict.nPackingScore));
         }
 
-        if (state.net.nEmbeddedPe > 0) {
+        if ((state.net.nEmbeddedPe > 0) && !_hasStep(KIND_INSIDE)) {
             m_data.listWhatsLeft.append(tr("The program loads %1 PE file(s) from its resources at run time; they were extracted to %2. They are programs of their own: "
                                            "open each in DiE and run the assistant on it.")
                                             .arg(state.net.nEmbeddedPe)
@@ -2434,6 +2506,7 @@ void HelperAssistant::_runNetUnwrap(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
                        .arg(nPe)
                        .arg(QFileInfo(result.sMainAssembly).fileName());
     m_data.mapLayerDone.insert(step.nLayer, true);
+    m_data.stRead.insert(QFileInfo(result.sMainAssembly).absoluteFilePath());
     m_data.current = _analyze(result.sMainAssembly, pPdStruct);
 
     if (!m_data.current.evidence.bIsNET) {
@@ -2754,7 +2827,27 @@ void HelperAssistant::_runReport(STEP *pStep)
 {
     _addRemainingClues();
 
+    if (m_nDepth > 0) {
+        pStep->status = STEP_DONE;
+        pStep->sResult = tr("Part of the main report.");
+        return;
+    }
+
     QList<HelperReport::EXTRA> listExtras;
+
+    {
+        HelperReport::EXTRA extra = {};
+        extra.sTitle = tr("Result");
+        extra.listHeaders = {tr("File"), tr("Before"), tr("Result"), tr("Folder")};
+        extra.listRows.append({QFileInfo(m_original.sFileName).fileName(), m_original.verdict.sShort, getOutcomeText(), QString()});
+
+        for (const INSIDE &inside : m_data.listInside) {
+            extra.listRows.append({tr("inside: %1").arg(inside.sName), inside.sBefore, inside.sOutcome,
+                                   inside.sFolder.isEmpty() ? QString() : QDir::toNativeSeparators(QDir(m_sWorkFolder).relativeFilePath(inside.sFolder))});
+        }
+
+        listExtras.append(extra);
+    }
 
     {
         HelperReport::EXTRA extra = {};
@@ -2882,6 +2975,7 @@ void HelperAssistant::_runReport(STEP *pStep)
     }
 
     listExtras.append(m_data.listDecoded);
+    listExtras.append(m_data.listInsideReports);
 
     {
         HelperReport::EXTRA extra = {};

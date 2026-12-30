@@ -41,8 +41,12 @@ set(HELPER_ANALYSIS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/helperelfupx.h
     ${CMAKE_CURRENT_LIST_DIR}/helpernuitka.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helpernuitka.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperknownfiles.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperknownfiles.h
     ${CMAKE_CURRENT_LIST_DIR}/helperpyc.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperpyc.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperpydecompile.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperpydecompile.h
     ${CMAKE_CURRENT_LIST_DIR}/helperoepfinder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperoepfinder.h
     ${CMAKE_CURRENT_LIST_DIR}/helperpayload.cpp

@@ -16,6 +16,7 @@
 #include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <algorithm>
 
 #include "helperactions.h"
 #include "helperdetailsview.h"
@@ -61,8 +62,8 @@ HelperAssistantPanel::HelperAssistantPanel(QWidget *pParent) : QWidget(pParent)
     m_pComboBoxTls->addItem(tr("Leave as is"), (int)HelperAssistant::TLS_LEAVE);
     m_pComboBoxTls->setToolTip(tr("TLS callbacks run before the entry point; malware hides anti-debug checks there.\n"
                                   "Neutralize: the callbacks stop, TLS data is kept.\nRemove: the whole TLS directory goes (programs that use thread-local variables may crash)."));
-    m_pCheckBoxDecode = new QCheckBox(tr("Decode strings, API hashes, library functions, C# source (.NET)"), this);
-    m_pCheckBoxDecode->setToolTip(tr("Recovered strings, API names and recognised library functions go into the report; .NET programs are decompiled to a C# project with ilspycmd. The file is not changed"));
+    m_pCheckBoxDecode = new QCheckBox(tr("Decode strings, API hashes, library functions, source (.NET, Python)"), this);
+    m_pCheckBoxDecode->setToolTip(tr("Recovered strings, API names and recognised library functions go into the report; .NET and Python programs are decompiled to source with the tools set in Options. The file is not changed"));
     m_pCheckBoxDecode->setChecked(true);
 
     QHBoxLayout *pLayoutOptions = new QHBoxLayout;
@@ -213,6 +214,8 @@ bool HelperAssistantPanel::planChangesFile() const
             case HelperAssistant::KIND_PAYLOADS:  // these two only extract to a folder
             case HelperAssistant::KIND_SOURCE:
             case HelperAssistant::KIND_NET_DECOMPILE:
+            case HelperAssistant::KIND_PY_DECOMPILE:
+            case HelperAssistant::KIND_INSIDE:
             case HelperAssistant::KIND_ANNOTATE:
             case HelperAssistant::KIND_MANUAL_GUIDE:
             case HelperAssistant::KIND_REPORT:
@@ -376,9 +379,11 @@ void HelperAssistantPanel::_updateView(bool bAfterRun)
         QString sHeadline = m_assistant.getHeadline().toHtmlEscaped();
 
         if (m_assistant.isFinished()) {
-            const HelperAssistant::STATE &after = m_assistant.getCurrentState();
-            sHeadline = m_assistant.isStillPacked() ? tr("<b>Finished, but the file is still packed.</b> Static methods could not finish it; see the manual guide.")
-                                                    : tr("<b>Finished.</b> Result: <span style='color:%1'>%2</span>").arg(after.verdict.color.name(), after.verdict.sShort.toHtmlEscaped());
+            sHeadline = tr("<b>Finished.</b> Result: %1").arg(_getOutcomeHtml());
+
+            if (m_assistant.isStillPacked() && !m_assistant.getManualGuide().isEmpty()) {
+                sHeadline += tr(" See the manual guide.");
+            }
         }
 
         m_pLabelHeadline->setText(sHeadline);
@@ -589,13 +594,21 @@ QString HelperAssistantPanel::_getSignChangesHtml() const
     return listLines.join("<br>");
 }
 
+QString HelperAssistantPanel::_getOutcomeHtml() const
+{
+    const HelperAssistant::OUTCOME outcome = m_assistant.getOutcome();
+    const QColor color = (outcome == HelperAssistant::OUTCOME_PACKED) ? g_colorFailed : ((outcome == HelperAssistant::OUTCOME_PARTLY) ? g_colorMayBreak : g_colorDone);
+
+    return QString("<span style='color:%1'>%2</span>").arg(color.name(), m_assistant.getOutcomeText().toHtmlEscaped());
+}
+
 QString HelperAssistantPanel::_getSummaryHtml() const
 {
     // what a finished run produced, and what to do next
     const HelperAssistant::STATE &before = m_assistant.getOriginalState();
     const HelperAssistant::STATE &after = m_assistant.getCurrentState();
     QString sResult = getResultFileName();
-    QString sHtml = QString("<h3>%1</h3>").arg(m_assistant.isStillPacked() ? tr("Finished, but the file is still packed") : tr("Finished"));
+    QString sHtml = QString("<h3>%1</h3>").arg(_getOutcomeHtml());
 
     sHtml += QString("<p><b>%1</b> <span style='color:%2'>%3</span><br><b>%4</b> <span style='color:%5'>%6</span></p>")
                  .arg(tr("Before:"), before.verdict.color.name(), before.verdict.sShort.toHtmlEscaped(), tr("Now:"), after.verdict.color.name(),
@@ -619,12 +632,16 @@ QString HelperAssistantPanel::_getSummaryHtml() const
 
     sHtml += QString("<p>%1</p>").arg(tr("%1 step(s) done, %2 failed, %3 not needed.").arg(nDone).arg(nFailed).arg(nSkipped));
 
+    // source code or extracted files are a result too: "no new file" would only confuse
+    const QList<HelperAssistant::OUTPUT> listOutputs = m_assistant.getOutputs();
+    const bool bFolders = std::any_of(listOutputs.cbegin(), listOutputs.cend(), [](const HelperAssistant::OUTPUT &output) { return QFileInfo(output.sPath).isDir(); });
+
     if (!sResult.isEmpty()) {
         sHtml += QString("<p><b>%1</b> %2<br>%3 &middot; %4 &middot; %5</p>")
                      .arg(m_assistant.getFinalFileName().isEmpty() ? tr("Latest file:") : tr("Result file:"), QDir::toNativeSeparators(sResult).toHtmlEscaped(),
                           HelperDetailsView::linkTo("open", sResult, tr("Open in DiE")), HelperDetailsView::linkTo("compare", sResult, tr("Compare before/after")),
                           HelperDetailsView::linkTo("folder", sResult, tr("Show folder")));
-    } else {
+    } else if (m_assistant.isStillPacked() || !bFolders) {
         sHtml += QString("<p><b>%1</b> %2</p>")
                      .arg(tr("No new file:"), m_assistant.isStillPacked() ? tr("static unpacking did not succeed, so there is nothing to save; the manual guide below "
                                                                                 "explains how to finish by hand.")
@@ -633,8 +650,6 @@ QString HelperAssistantPanel::_getSummaryHtml() const
     }
 
     // every version the run wrote, with what it is and whether it runs like the original
-    const QList<HelperAssistant::OUTPUT> listOutputs = m_assistant.getOutputs();
-
     if (!listOutputs.isEmpty()) {
         sHtml += QString("<p><b>%1</b></p><table cellspacing='0' cellpadding='2'>").arg(tr("What the run wrote:"));
 
@@ -644,6 +659,19 @@ QString HelperAssistantPanel::_getSummaryHtml() const
             bool bFolder = QFileInfo(output.sPath).isDir();
             QString sLink = HelperDetailsView::linkTo(bFolder ? "file" : "folder", output.sPath, QFileInfo(output.sPath).fileName());
             sHtml += QString("<tr><td>%1</td><td>&nbsp;%2</td><td>&nbsp;<i>%3</i></td></tr>").arg(sLink, output.sWhat.toHtmlEscaped(), output.sRuns.toHtmlEscaped());
+        }
+
+        sHtml += QString("</table>");
+    }
+
+    const QList<HelperAssistant::INSIDE> listInside = m_assistant.getInside();
+
+    if (!listInside.isEmpty()) {
+        sHtml += QString("<p><b>%1</b></p><table cellspacing='0' cellpadding='2'>").arg(tr("Programs inside:"));
+
+        for (const HelperAssistant::INSIDE &inside : listInside) {
+            const QString sName = inside.sFolder.isEmpty() ? inside.sName.toHtmlEscaped() : HelperDetailsView::linkTo("file", inside.sFolder, inside.sName);
+            sHtml += QString("<tr><td>%1</td><td>&nbsp;%2</td></tr>").arg(sName, inside.sOutcome.toHtmlEscaped());
         }
 
         sHtml += QString("</table>");

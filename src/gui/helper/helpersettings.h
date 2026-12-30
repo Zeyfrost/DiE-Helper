@@ -11,6 +11,7 @@ public:
         TOOL_DE4DOT,    // de4dot.exe     (.NET deobfuscation / renaming)
         TOOL_CUSTOM,    // any other tool (command line template)
         TOOL_ILSPYCMD,  // ilspycmd(.exe) (.NET -> C# project, reads the file only)
+        TOOL_PYDECOMPILER,  // pycdc, decompyle3... (Python byte code -> source, prints it)
         __TOOL_SIZE
     };
 

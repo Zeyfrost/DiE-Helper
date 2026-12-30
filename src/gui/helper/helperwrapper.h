@@ -48,12 +48,20 @@ public:
         QString sWhat;        // "main script", "module", "data file"
         qint64 nSize;
         bool bMain;           // the program's own start script
+        bool bRead;           // a program whose contents are among the results already (Nuitka's compiled program)
+    };
+
+    struct BYTECODE {
+        QString sPath;        // a .pyc file of the program's own
+        QString sModule;      // "main", "package/module"
+        bool bMain;
     };
 
     struct EXTRACT_RESULT {
         bool bSuccess;
         QString sError;
         QList<EXTRACTED> listFiles;
+        QList<BYTECODE> listByteCode;  // without Python's own modules
         QStringList listLog;
         qint32 nSkipped;      // entries that could not be read or written
     };

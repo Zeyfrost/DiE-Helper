@@ -8,9 +8,11 @@
 #define HELPERASSISTANT_H
 
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QMap>
 #include <QSet>
 #include <QStringList>
+#include <memory>
 
 #include "helperannotate.h"
 #include "helperdecompressor.h"
@@ -55,6 +57,8 @@ public:
         KIND_HIDDEN_IMPORTS,      // functions found by API hash / GetProcAddress name added to the import table (a copy that runs the same)
         KIND_PAYLOADS,            // programs hidden in resources, data or the overlay, extracted to a folder (the file is not changed)
         KIND_SOURCE,              // a script program in a native wrapper (PyInstaller, Electron): its files extracted to a folder
+        KIND_PY_DECOMPILE,        // Python byte code to source with the decompiler set in Options (the file is not changed)
+        KIND_INSIDE,              // the programs among the extracted files, each unpacked like the file itself
         KIND_READABLE,            // a reading copy with the decoded data strings in place (a side file, not the next version)
         KIND_SAVE,               // the final file
         KIND_REPORT
@@ -65,6 +69,25 @@ public:
         STEP_DONE,
         STEP_FAILED,
         STEP_SKIPPED
+    };
+
+    // how far a run got, in one word
+    enum OUTCOME {
+        OUTCOME_NONE = 0,    // did not run
+        OUTCOME_SOURCE,      // source code
+        OUTCOME_CLEAN,       // a program without a packer
+        OUTCOME_PARTLY,      // something is readable now, something is not
+        OUTCOME_PACKED
+    };
+
+    // a program found inside the file, and what its own run gave
+    struct INSIDE {
+        QString sName;       // relative path among the extracted files; deeper ones as "first > second"
+        QString sBefore;
+        OUTCOME outcome;
+        QString sOutcome;
+        QString sFolder;     // its results; empty = nothing was written
+        qint32 nLevel;       // 1 = in the file itself
     };
 
     struct STEP {
@@ -139,6 +162,9 @@ public:
     };
     QList<OUTPUT> getOutputs() const;
     bool isStillPacked() const;        // the last result still looks packed
+    OUTCOME getOutcome(QString *psDetails = nullptr) const;
+    QString getOutcomeText() const;    // "Source code (C#)"; empty = did not run
+    QList<INSIDE> getInside() const { return m_data.listInside; }
     const STATE &getOriginalState() const;
     bool isOriginalPacked() const { return _isPacked(getOriginalState()); }  // the plan's own rule (Costura.Fody is not packing)
     const STATE &getCurrentState() const;
@@ -147,6 +173,7 @@ public:
 
     static QString kindToString(KIND kind);
     static QString statusToString(STATUS status);
+    static QString outcomeToString(OUTCOME outcome);
 
 private:
     struct RUNDATA {
@@ -166,12 +193,29 @@ private:
         QString sPayloadFolder;        // hidden programs the payload step extracted
         QString sWrapperFolder;        // the script program's files (PyInstaller, Electron)
         QString sSourceFolder;         // the C# project the decompile step wrote
+        QString sPythonFolder;         // Python source the decompiler wrote
+        bool bSourceComplete;          // script programs: all of the source is there
+        bool bFilesMissing;            // some of the program's files could not be extracted
+        QList<HelperWrapper::BYTECODE> listByteCode;  // the Python program's own modules
+        QSet<QString> stRead;          // extracted programs the steps already worked on
+        QList<INSIDE> listInside;
+        QList<HelperReport::EXTRA> listInsideReports;
+        QString sInsideFolder;
         QString sBeforeRename;         // the file the rename step read (its names are the scrambled ones)
         HelperAnnotate::INPUT annotate;  // findings of the decode and library steps, for the annotation scripts
         QStringList listAnnotationScripts;
         qint32 nFileCounter;
     };
 
+    struct SHARED {                    // one run, all levels
+        QSet<QByteArray> stHashes;
+        qint32 nPrograms = 0;
+        QElapsedTimer timer;
+    };
+
+    void _plan(const QString &sFileName, const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords, const OPTIONS &options,
+               const HelperHints &hints);
+    QList<STEP> _planSource(const HelperWrapper::PROBE &wrapper) const;
     QList<STEP> _planLayer(const STATE &state, qint32 nLayer) const;
     QList<STEP> _planCleanup(const STATE &state, bool bAfterUnpack) const;
     QList<STEP> _planNet(const STATE &state, bool bFromBundle) const;
@@ -204,6 +248,12 @@ private:
     void _runNetStrings(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
     static HelperNetClean::PROBE _probeNet(const QString &sFileName, const HelperEvidence::RESULT &evidence, const QList<XScanEngine::SCANSTRUCT> &listRecords);
     static bool _isNetObfuscated(const STATE &state);
+    void _runPyDecompile(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
+    bool _hasStep(KIND kind) const;
+    void _addInsideStep();
+    void _runInside(STEP *pStep, XBinary::PDSTRUCT *pPdStruct);
+    void _addInsideReport(const INSIDE &inside, const HelperAssistant &child);
+    OUTCOME _ownOutcome(QString *psDetails) const;
     void _runSave(STEP *pStep);
     void _runReport(STEP *pStep);
     void _addRemainingClues();
@@ -222,6 +272,8 @@ private:
     QString m_sWorkFolder;
     QString m_sHeadline;
     RUNDATA m_data;
+    qint32 m_nDepth = 0;               // 1.. = the assistant of a program inside another
+    std::shared_ptr<SHARED> m_pShared;
 };
 
 #endif  // HELPERASSISTANT_H

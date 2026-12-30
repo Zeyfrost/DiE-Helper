@@ -18,6 +18,7 @@ static QString _toolKey(HelperSettings::TOOL tool)
         case HelperSettings::TOOL_UPX: return QString("Tools/Upx");
         case HelperSettings::TOOL_DE4DOT: return QString("Tools/De4dot");
         case HelperSettings::TOOL_ILSPYCMD: return QString("Tools/IlSpyCmd");
+        case HelperSettings::TOOL_PYDECOMPILER: return QString("Tools/PyDecompiler");
         default: return QString("Tools/Custom");
     }
 }

@@ -11,6 +11,7 @@
 
 #include "helperautoit.h"
 #include "helperfiles.h"
+#include "helperknownfiles.h"
 #include "helpernuitka.h"
 #include "helperpyc.h"
 #include "subdevice.h"
@@ -292,31 +293,6 @@ static bool _probeNsis(const QString &sFileName, HelperWrapper::PROBE *pProbe, X
     return true;
 }
 
-// the modules that come with Python (3.6 to 3.14)
-static const char g_szPythonModules[] =
-    "__future__ __hello__ __phello__ _abc _aix_support _android_support _apple_support _ast _asyncio _bisect _blake2 _bootlocale _bootsubprocess _bz2 "
-    "_codecs _codecs_cn _codecs_hk _codecs_iso2022 _codecs_jp _codecs_kr _codecs_tw _collections _collections_abc _colorize "
-    "_compat_pickle _compression _contextvars _crypt _csv _ctypes _curses _curses_panel _datetime _dbm _decimal _dummy_thread "
-    "_dummy_threading _elementtree _frozen_importlib _frozen_importlib_external _functools _gdbm _hashlib _heapq _imp _interpchannels "
-    "_interpqueues _interpreters _io _ios_support _json _locale _lsprof _lzma _markupbase _md5 _msi _multibytecodec _multiprocessing "
-    "_opcode _opcode_metadata _operator _osx_support _overlapped _pickle _posixshmem _posixsubprocess _py_abc _pydatetime _pydecimal "
-    "_pyio _pylong _pyrepl _queue _random _scproxy _sha1 _sha2 _sha3 _signal _sitebuiltins _socket _sqlite3 _sre _ssl _stat _statistics "
-    "_string _strptime _struct _suggestions _symtable _sysconfig _thread _threading_local _tkinter _tokenize _tracemalloc _typing _uuid "
-    "_warnings _weakref _weakrefset _winapi _wmi _zoneinfo abc aifc antigravity argparse array ast asynchat asyncio asyncore atexit "
-    "audioop base64 bdb binascii binhex bisect builtins bz2 cProfile calendar cgi cgitb chunk cmath cmd code codecs codeop collections "
-    "colorsys compileall concurrent configparser contextlib contextvars copy copyreg crypt csv ctypes curses dataclasses datetime dbm "
-    "decimal difflib dis distutils doctest dummy_threading email encodings ensurepip enum errno faulthandler fcntl filecmp fileinput "
-    "fnmatch formatter fractions ftplib functools gc genericpath getopt getpass gettext glob graphlib grp gzip hashlib heapq hmac html "
-    "http idlelib imaplib imghdr imp importlib inspect io ipaddress itertools json keyword lib2to3 linecache locale logging lzma "
-    "macpath mailbox mailcap marshal math mimetypes mmap modulefinder msilib msvcrt multiprocessing netrc nis nntplib nt ntpath "
-    "nturl2path numbers opcode operator optparse os ossaudiodev parser pathlib pdb pickle pickletools pipes pkgutil platform plistlib "
-    "poplib posix posixpath pprint profile pstats pty pwd py_compile pyclbr pydoc pydoc_data pyexpat queue quopri random re readline "
-    "reprlib resource rlcompleter runpy sched secrets select selectors shelve shlex shutil signal site smtpd smtplib sndhdr socket "
-    "socketserver spwd sqlite3 sre_compile sre_constants sre_parse ssl stat statistics string stringprep struct subprocess sunau symbol "
-    "symtable sys sysconfig syslog tabnanny tarfile telnetlib tempfile termios textwrap this threading time timeit tkinter token "
-    "tokenize tomllib trace traceback tracemalloc tty turtle turtledemo types typing unicodedata unittest urllib uu uuid venv warnings "
-    "wave weakref webbrowser winreg winsound wsgiref xdrlib xml xmlrpc zipapp zipfile zipimport zlib zoneinfo";
-
 // Nuitka: a one-file program (all its files in an archive inside), or the compiled program itself. The names Nuitka's own
 // code uses are looked for first; then the archive or the constants must really be there
 static const qint64 N_NUITKA_MAX_SIZE = 2048LL * 1024 * 1024;
@@ -461,7 +437,7 @@ public:
         }
 
         m_nTotal += baData.size();
-        m_pResult->listFiles.append({sPath, sWhat, baData.size(), bMain});
+        m_pResult->listFiles.append({sPath, sWhat, baData.size(), bMain, false});
 
         return true;
     }
@@ -470,9 +446,6 @@ public:
     // it never takes the place of the program's files. true: written
     bool writeListing(const QString &sModule, const QByteArray &baCode, qint32 nVersion, bool bMain = false)
     {
-        static const QStringList listNames = QString::fromLatin1(g_szPythonModules).split(' ');
-        static const QSet<QString> stPython(listNames.cbegin(), listNames.cend());
-
         if (m_nListingSize > N_MAX_LISTINGS) {
             m_nNoListing++;
             return false;
@@ -486,8 +459,7 @@ public:
             return false;
         }
 
-        const QString sTop = sModule.section('/', 0, 0).section('.', 0, 0);
-        const bool bPython = !bMain && (stPython.contains(sTop) || sTop.startsWith("_sysconfigdata"));
+        const bool bPython = !bMain && HelperKnownFiles::isPythonModule(sModule);
         const QByteArray baText = listing.sText.toUtf8();
         const QString sPath = HelperFiles::uniquePath(
             QDir(m_sFolder).filePath(HelperFiles::safeRelative((bPython ? QString("readable/python/") : QString("readable/")) + sModule + QString(".txt"))), &m_setUsed);
@@ -501,10 +473,18 @@ public:
         m_nChanged += listing.nBad ? 1 : 0;
 
         if (!bPython) {
-            m_pResult->listFiles.append({sPath, QString("%1, readable: %2 function(s)").arg(bMain ? QString("main script") : QString("module")).arg(listing.nFunctions), baText.size(), bMain});
+            m_pResult->listFiles.append({sPath, QString("%1, readable: %2 function(s)").arg(bMain ? QString("main script") : QString("module")).arg(listing.nFunctions), baText.size(), bMain, false});
         }
 
         return true;
+    }
+
+    // the file written last is byte code of the program's own: a decompiler can turn it into source
+    void addByteCode(const QString &sModule, bool bMain = false)
+    {
+        if (!m_pResult->listFiles.isEmpty() && (bMain || !HelperKnownFiles::isPythonModule(sModule))) {
+            m_pResult->listByteCode.append({m_pResult->listFiles.last().sPath, sModule, bMain});
+        }
     }
 
     void logListings()
@@ -615,9 +595,16 @@ static void _extractPyInstaller(const HelperWrapper::PROBE &probe, const QString
                         sPath.chop(8);  // DiE's name for code without its .pyc header
                     }
 
+                    const QString sName = sPath.endsWith(".pyc") ? sPath.chopped(4) : sPath;
+                    const qint32 nBefore = pResult->listFiles.count();
                     nModules++;
                     bContinue = writer.write(QString("modules/") + sPath, baHeader + baCode, QString("Python module"));
-                    writer.writeListing(sPath.endsWith(".pyc") ? sPath.chopped(4) : sPath, baCode, _versionOf(baMagic, probe.nPythonVersion));
+
+                    if (pResult->listFiles.count() > nBefore) {
+                        writer.addByteCode(sName);
+                    }
+
+                    writer.writeListing(sName, baCode, _versionOf(baMagic, probe.nPythonVersion));
                     return bContinue;
                 });
 
@@ -654,7 +641,12 @@ static void _extractPyInstaller(const HelperWrapper::PROBE &probe, const QString
             continue;
         }
 
+        const qint32 nBefore = pResult->listFiles.count();
         writer.write((bOwn ? QString() : QString("startup/")) + item.sName + QString(".pyc"), (bHasHeader ? QByteArray() : _pycHeader(baMagic, probe.nPythonVersion)) + item.baData, sWhat, bOwn && !bListing);
+
+        if (bOwn && (pResult->listFiles.count() > nBefore)) {
+            writer.addByteCode(item.sName, true);
+        }
     }
 
     writer.logListings();
@@ -834,7 +826,14 @@ static void _extractNuitka(const HelperWrapper::PROBE &probe, const QString &sFo
             }
 
             nFiles++;
-            return writer.write(QString("files/") + sName, baData, bProgram ? QString("the compiled program") : QString("data file or library")) && XBinary::isPdStructNotCanceled(pPdStruct);
+            const qint32 nBefore = pResult->listFiles.count();
+            const bool bContinue = writer.write(QString("files/") + sName, baData, bProgram ? QString("the compiled program") : QString("data file or library"));
+
+            if (bProgram && (pResult->listFiles.count() > nBefore)) {
+                pResult->listFiles.last().bRead = true;
+            }
+
+            return bContinue && XBinary::isPdStructNotCanceled(pPdStruct);
         });
 
         if (!sError.isEmpty()) {

@@ -16,6 +16,7 @@ set(HELPER_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/helperactions.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperactions.h
     ${CMAKE_CURRENT_LIST_DIR}/helperassistant.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperassistantinside.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperassistant.h
     ${CMAKE_CURRENT_LIST_DIR}/helperassistantpanel.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperassistantpanel.h
