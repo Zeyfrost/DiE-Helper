@@ -11,7 +11,7 @@ What it adds to DiE:
 - **Programs inside programs**: finds complete programs hidden in resources, data or the overlay (also XOR-ed or compressed) and saves them so that a click cannot start them; extracts the scripts of PyInstaller (Python), Electron (JavaScript) and AutoIt programs (AutoIt as `.au3` text; decompiler ported from [AutoIt-Ripper](https://github.com/nazywam/AutoIt-Ripper), MIT), and the files inside Inno Setup and NSIS installers, without installing anything.
 - **Linux programs (ELF)**: the Packing tab, debugger checks (x86/x64), hidden strings, Ghidra / IDA scripts and the report. Packed Linux programs are named, not unpacked.
 - **Library functions**: recognises the library code inside a program (Visual C++ runtime, zlib, OpenSSL, MinGW runtimes...) by signatures and names it, so the program's own code stands out (signature format and matching ported from [Sextant](https://github.com/EGKrb/sextant)).
-- **Tools**: PE edits on copies, HTML/Markdown/JSON reports, Ghidra / IDA scripts, a custom-signature maker, batch scanning, a mode without a window (`--assist`), and optional external tools (upx, de4dot).
+- **Tools**: PE edits on copies, HTML/Markdown/JSON reports, Ghidra / IDA scripts, a custom-signature maker, scanning or unpacking a whole folder, a mode without a window (`--assist`), and optional external tools (upx, de4dot).
 
 Build: see [Build (Windows, MSVC)](#build-windows-msvc). Details of every feature are in the section below.
 
@@ -93,7 +93,8 @@ The Assistant turns DiE's detections into a plan that takes the file as close as
 unobfuscated EXE/DLL. For a clean file the plan says so and the main button stays hidden.
 
 - **The plan** is a checklist. Each step explains in plain words what it does and why it is there; steps that
-  change how the program behaves are marked **[may break the program]**.
+  change how the program behaves are marked **[may break the program]**. Untick a step to leave it out, also for the
+  next files; **All steps on** brings everything back.
   - **UPX**: built-in unpacker, then *Decompress and rebuild* if that fails (e.g. UPX 5), then `upx -d` if configured.
   - **Tampered UPX** (renamed sections, wiped `UPX!`): *Repair the UPX header* first.
   - **ASPack, FSG, MEW, NsPack, Petite, yC**: built-in unpacker, with *Decompress and rebuild* as fallback.
@@ -106,7 +107,7 @@ unobfuscated EXE/DLL. For a clean file the plan says so and the main button stay
   flags (no RWX), and **TLS tricks** (option, only when the callbacks check for a debugger or cannot be read):
   *Neutralize callbacks* (callbacks stop, TLS data stays; rarely breaks), *Remove TLS directory* (more likely to
   break), or *Leave as is*.
-- **Decode** (option): hidden strings, API hashes and recognised library functions go into the report and into Ghidra / IDA scripts. A readable copy gets the decoded strings in place, and functions found by API hash or GetProcAddress
+- **Decode**: hidden strings, API hashes and recognised library functions go into the report and into Ghidra / IDA scripts. A readable copy gets the decoded strings in place, and functions found by API hash or GetProcAddress
   become real imports in a copy. Clean-looking native files get these steps too ("Look deeper"): the quick checks cannot see them.
 - **.NET programs** get their own plan: **extract the files the program carries** (a single-file bundle's
   application and libraries, Costura.Fody's compressed libraries, assemblies inside resources), **give the scrambled
@@ -140,7 +141,7 @@ sections and the same imports as the original program.
 Every tool reads the original and writes a new copy.
 The tools are grouped in four menus: **Unpack** (built-in unpack, Repair UPX, Decompress & rebuild, Decrypt the code, Find OEP, upx -d),
 **Decode** (Strings, API hashes, .NET view, library functions, readable copy, .NET extract / readable names / decrypt strings / decompile to C#, de4dot), **Repair PE** (PE edits on a copy) and **Export** (report, Ghidra / IDA scripts,
-signature, extraction, batch scan). Each entry says what it does; entries that do not apply to the file are greyed out.
+signature, extraction, scan or unpack a folder). Each entry says what it does; entries that do not apply to the file are greyed out.
 By default a *Save as* dialog asks where; **Options -> Helper -> Auto folder** writes results there without asking.
 Results open in **Details**: tables with clickable *Location* cells, or a file result with **Open in DiE**,
 **Compare before/after** (two section maps + scores) and **Show folder** links. The *Action log* records everything.
@@ -157,7 +158,7 @@ Results open in **Details**: tables with clickable *Location* cells, or a file r
 | **.NET** | Obfuscated type/method names with readable aliases, obfuscator markers (ConfuserEx, Dotfuscator, SmartAssembly, Babel, Agile.NET, .NET Reactor, ...), encrypted/high-entropy method bodies, user strings. |
 | **.NET: extract / readable names / decrypt strings / decompile to C#** | *Extract carried files*: single-file bundle entries (compressed ones inflated), Costura.Fody files, resources (PE files to `assemblies\`). *Readable names*: a copy with every scrambled name replaced; the new metadata goes into a section of its own and the copy is read back before it is saved. *Decrypt strings*: a copy with the decrypted text in place of each call to the string decryptor. *Decompile to C#*: a C# project written by `ilspycmd` (install with `dotnet tool install -g ilspycmd`; found automatically or set in Options -> Helper). Tested: the decompiled C# of a renamed copy with interfaces, overrides, generics, properties and events compiles with no error. |
 | **Repair PE** | Set entry point (pre-filled with the best OEP), rebuild imports (static), add hidden imports (functions found by API hash or GetProcAddress become real imports), restore section flags (drop RWX), rename section, remove TLS callbacks, strip overlay, fix checksum. (The Assistant also has a gentler TLS option that only stops the callbacks.) |
-| **Export** | Report (HTML/Markdown/JSON), **Ghidra / IDA scripts** (`<name>.ghidra.py` / `<name>.ida.py`: library function names, recovered strings, API hashes, debugger checks, VirtualProtect calls, the entry point and TLS callbacks as names and comments), **custom signature** (EP pattern with wildcards -> `db_custom/PE/<type>_<name>.2.sg`), **extract hidden programs** (saved as `.bin` so that a click cannot start them), **extract the program's files** (PyInstaller, Electron, AutoIt, Inno Setup, NSIS), extract embedded files (DiE's extractor), save overlay / a section, **batch scan** a folder (table + CSV). |
+| **Export** | Report (HTML/Markdown/JSON), **Ghidra / IDA scripts** (`<name>.ghidra.py` / `<name>.ida.py`: library function names, recovered strings, API hashes, debugger checks, VirtualProtect calls, the entry point and TLS callbacks as names and comments), **custom signature** (EP pattern with wildcards -> `db_custom/PE/<type>_<name>.2.sg`), **extract hidden programs** (saved as `.bin` so that a click cannot start them), **extract the program's files** (PyInstaller, Electron, AutoIt, Inno Setup, NSIS), extract embedded files (DiE's extractor), save overlay / a section, **scan or unpack a folder** (table + CSV; every packed file gets a result folder of its own, `overview.html` lists them all). |
 | **Library functions** | Names the library code inside the file (Decode menu): the Visual C++ runtime (signatures made once from your local Visual Studio / Build Tools, never shipped) and MinGW / Clang / GCC builds of zlib, OpenSSL, SQLite, curl, libxml2, zstd, xz, bzip2, Brotli, PCRE2... (Sextant's signature pack, about 50 MB, downloaded on request in **Options -> Helper**). Results: a table of addresses and names, and the libraries with their function counts. Measured against linker maps and symbol tables: about 70% of the Visual C++ runtime's functions named, **no wrong name** on any test program. |
 | **External tools** | Optional, set in Options -> Helper: `upx -d` and a custom command line (`%in%` / `%out%`) appear under Unpack, `de4dot` under Decode. They only ever see a copy. `ilspycmd` (for *Decompile to C#*) only reads the file. |
 
@@ -175,10 +176,12 @@ Known limits:
 - **Future:** emulated unpacking with the unicorn engine (run only the stub in a CPU emulator until the OEP, then dump). It is not built because it adds a dependency.
 
 ### Without a window
-`die.exe --assist <file> --out <folder> [--plan] [--no-decode] [--tls neutralize|remove|leave]` runs the Unpack Assistant
+`die.exe --assist <file> --out <folder> [--plan] [--no-decode] [--skip step,step] [--tls neutralize|remove|leave]` runs the Unpack Assistant
 without a window, for scripts and tests. It analyses the file as the Packing tab does, runs every step into
 `<folder>\<name>.assistant` (`--plan` only plans) and prints a plain-text summary, also saved as `assist-summary.txt`.
 Exit code: 0 not packed, 2 still packed, 1 error (also for a file that is neither PE nor ELF).
+`--assist-folder <folder>` instead of `--assist` does this for every packed file in a folder (`--all`: for every program,
+`--no-subfolders`). An unknown name after `--skip` lists the steps.
 
 ### Hints file
 - `helper/hints.json` is installed as `<exe dir>\helper\hints.json`. It is plain JSON keyed by DiE detection name.
@@ -228,11 +231,11 @@ They are for scanning only.
 | Packing tab page (status card, map, plan/details layout, evidence, hint) | `src/gui/helper/helperpackingview.*` |
 | Details panel (selected item, results, history, log) / inline progress + Cancel | `helperdetailsview.*` / `helperprogress.*` |
 | Unpack Assistant: engine (plan, run, layers, guide, report) / panel | `helperassistant.*` / `helperassistantpanel.*` |
-| DiE scans outside the main window (Assistant, batch) | `helperscan.*` |
+| DiE scans outside the main window (Assistant, folders) | `helperscan.*` |
 | Section map widget | `src/gui/helper/helpersectionmap.*` |
 | Evidence + indicators (no GUI, worker thread) | `src/gui/helper/helperevidence.*` |
 | Tools menus (actions, external tools, before/after) | `src/gui/helper/helperactions.*` |
-| Verdict shared by the tab, reports and batch | `src/gui/helper/helperverdict.*` |
+| Verdict shared by the tab, reports and folder scans | `src/gui/helper/helperverdict.*` |
 | Static unpack / PE surgery | `helperunpacker.*`, `helperpesurgery.*` |
 | UPX finishing for Decompress -> Rebuild (filter, relocations, imports, entry point, section table) | `helperupx.*` |
 | OEP finder / decompressor / PE rebuild | `helperoepfinder.*`, `helperdecompressor.*`, `helperrebuild.*` |
@@ -247,7 +250,7 @@ They are for scanning only.
 | Without a window (`--assist`) | `helperheadless.*` |
 | Packing analysis as JSON (`diec --helper <file>`) | `helperconsolereport.*`, `src/console/main_console.cpp` |
 | Programs hidden inside a file / PyInstaller, Electron, AutoIt, Inno Setup, NSIS / AutoIt script to text / shared file writing | `helperpayload.*` / `helperwrapper.*` / `helperautoit.*` / `helperfiles.*` |
-| Report / signature maker / batch scan | `helperreport.*`, `helpersignaturemaker.*`, `helperbatch.*` |
+| Report / signature maker / whole folders: engine, window | `helperreport.*`, `helpersignaturemaker.*`, `helperfolder.*`, `helperbatch.*` |
 | Hints loader / Options page / settings | `src/gui/helper/helperhints.*`, `helperoptionswidget.*`, `helpersettings.*` |
 | Build list + install rules / the files `diec` shares | `src/gui/helper/helper.cmake` / `helperanalysis.cmake` |
 | Hook points in existing files (marked `[Helper]`) | `dep/die_widget/die_widget.*` (signals `resultsReady`/`resultSelected`/`scanCleared`, `addResultTab`), `dep/FormatWidgets/formatswidget.*` (forwarding, getters), `src/gui/guimainwindow.*`, `src/gui/dialogoptions.*`, `src/gui/diegui.cmake` |

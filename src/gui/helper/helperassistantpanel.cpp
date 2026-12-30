@@ -2,7 +2,6 @@
 // result box); the selected step is explained in the details panel.
 #include "helperassistantpanel.h"
 
-#include <QCheckBox>
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QDir>
@@ -20,6 +19,7 @@
 
 #include "helperactions.h"
 #include "helperdetailsview.h"
+#include "helperfiles.h"
 #include "helperprogress.h"
 #include "helperscan.h"
 #include "helpersettings.h"
@@ -35,6 +35,7 @@ HelperAssistantPanel::HelperAssistantPanel(QWidget *pParent) : QWidget(pParent)
     m_pOptions = nullptr;
     m_pProgress = nullptr;
     m_evidence = {};
+    m_stOff = HelperAssistant::kindsFromIds(HelperSettings::getStepsOff());
 
     QVBoxLayout *pLayout = new QVBoxLayout(this);
     pLayout->setContentsMargins(0, 0, 0, 0);
@@ -46,11 +47,13 @@ HelperAssistantPanel::HelperAssistantPanel(QWidget *pParent) : QWidget(pParent)
 
     m_pTreeSteps = new QTreeWidget(this);
     m_pTreeSteps->setColumnCount(__COLUMN_SIZE);
-    m_pTreeSteps->setHeaderLabels({tr("#"), tr("Step"), tr("Status"), tr("Result")});
+    m_pTreeSteps->setHeaderLabels({QString(), tr("#"), tr("Step"), tr("Status"), tr("Result")});
     m_pTreeSteps->setRootIsDecorated(false);
     m_pTreeSteps->setUniformRowHeights(true);
     m_pTreeSteps->setSelectionMode(QAbstractItemView::SingleSelection);
     m_pTreeSteps->header()->setStretchLastSection(true);
+    m_pTreeSteps->header()->setMinimumSectionSize(16);
+    m_pTreeSteps->header()->setSectionResizeMode(COLUMN_ON, QHeaderView::ResizeToContents);
     m_pTreeSteps->header()->setSectionResizeMode(COLUMN_NUMBER, QHeaderView::ResizeToContents);
     m_pTreeSteps->header()->setSectionResizeMode(COLUMN_STEP, QHeaderView::ResizeToContents);
     m_pTreeSteps->header()->setSectionResizeMode(COLUMN_STATUS, QHeaderView::ResizeToContents);
@@ -62,16 +65,14 @@ HelperAssistantPanel::HelperAssistantPanel(QWidget *pParent) : QWidget(pParent)
     m_pComboBoxTls->addItem(tr("Leave as is"), (int)HelperAssistant::TLS_LEAVE);
     m_pComboBoxTls->setToolTip(tr("TLS callbacks run before the entry point; malware hides anti-debug checks there.\n"
                                   "Neutralize: the callbacks stop, TLS data is kept.\nRemove: the whole TLS directory goes (programs that use thread-local variables may crash)."));
-    m_pCheckBoxDecode = new QCheckBox(tr("Decode strings, API hashes, library functions, source (.NET, Python)"), this);
-    m_pCheckBoxDecode->setToolTip(tr("Recovered strings, API names and recognised library functions go into the report; .NET and Python programs are decompiled to source with the tools set in Options. The file is not changed"));
-    m_pCheckBoxDecode->setChecked(true);
+    m_pPushButtonReset = new QPushButton(tr("All steps on"), this);
+    m_pPushButtonReset->setToolTip(tr("Switch every step on again. The choice is kept for the next files"));
 
     QHBoxLayout *pLayoutOptions = new QHBoxLayout;
     pLayoutOptions->addWidget(new QLabel(tr("TLS tricks:"), this));
     pLayoutOptions->addWidget(m_pComboBoxTls);
-    pLayoutOptions->addSpacing(8);
-    pLayoutOptions->addWidget(m_pCheckBoxDecode);
     pLayoutOptions->addStretch(1);
+    pLayoutOptions->addWidget(m_pPushButtonReset);
 
     // title row: one step at a time here; "run everything" is the main button on top of the Packing tab
     m_pPushButtonNext = new QPushButton(tr("Next step"), this);
@@ -120,7 +121,8 @@ HelperAssistantPanel::HelperAssistantPanel(QWidget *pParent) : QWidget(pParent)
     connect(m_pPushButtonStartOver, SIGNAL(clicked()), this, SLOT(onStartOver()));
     connect(m_pTreeSteps, SIGNAL(itemSelectionChanged()), this, SLOT(onStepSelected()));
     connect(m_pComboBoxTls, SIGNAL(currentIndexChanged(int)), this, SLOT(onOptionsChanged()));
-    connect(m_pCheckBoxDecode, SIGNAL(toggled(bool)), this, SLOT(onOptionsChanged()));
+    connect(m_pTreeSteps, SIGNAL(itemChanged(QTreeWidgetItem*,int)), this, SLOT(onStepToggled(QTreeWidgetItem*,int)));
+    connect(m_pPushButtonReset, SIGNAL(clicked()), this, SLOT(onResetSteps()));
     connect(m_pPushButtonOpen, SIGNAL(clicked()), this, SLOT(openResult()));
     connect(m_pPushButtonCompare, SIGNAL(clicked()), this, SLOT(onCompare()));
     connect(m_pPushButtonReport, SIGNAL(clicked()), this, SLOT(onOpenReport()));
@@ -145,7 +147,8 @@ HelperAssistant::OPTIONS HelperAssistantPanel::_getOptions() const
 {
     HelperAssistant::OPTIONS result = {};
     result.tlsMode = (HelperAssistant::TLS_MODE)m_pComboBoxTls->currentData().toInt();
-    result.bDecode = m_pCheckBoxDecode->isChecked();
+    result.bDecode = true;
+    result.stOff = m_stOff;
     result.scanOptions = HelperScan::getScanOptions(m_pOptions);
     result.sUpxPath = HelperSettings::getToolPath(HelperSettings::TOOL_UPX);
 
@@ -205,6 +208,10 @@ bool HelperAssistantPanel::isStarted() const
 bool HelperAssistantPanel::planChangesFile() const
 {
     for (const HelperAssistant::STEP &step : m_assistant.getSteps()) {
+        if (m_assistant.isOff(step)) {
+            continue;
+        }
+
         switch (step.kind) {
             case HelperAssistant::KIND_DECODE:
             case HelperAssistant::KIND_NET_NAMES:
@@ -266,6 +273,34 @@ void HelperAssistantPanel::onOptionsChanged()
     _updateView();
 }
 
+void HelperAssistantPanel::onStepToggled(QTreeWidgetItem *pItem, int nColumn)
+{
+    const QList<HelperAssistant::STEP> listSteps = m_assistant.getSteps();
+    const qint32 nIndex = m_pTreeSteps->indexOfTopLevelItem(pItem);
+
+    if ((nColumn != COLUMN_ON) || (nIndex < 0) || (nIndex >= listSteps.count()) || (listSteps.at(nIndex).status != HelperAssistant::STEP_TODO)) {
+        return;
+    }
+
+    const HelperAssistant::KIND kind = listSteps.at(nIndex).kind;
+
+    if (pItem->checkState(COLUMN_ON) == Qt::Checked) {
+        m_stOff.remove(kind);
+    } else {
+        m_stOff.insert(kind);
+    }
+
+    HelperSettings::setStepsOff(HelperAssistant::kindsToIds(m_stOff));
+    QMetaObject::invokeMethod(this, "onOptionsChanged", Qt::QueuedConnection);  // it rebuilds the list this item is in
+}
+
+void HelperAssistantPanel::onResetSteps()
+{
+    m_stOff.clear();
+    HelperSettings::setStepsOff(QStringList());
+    onOptionsChanged();
+}
+
 void HelperAssistantPanel::onStartOver()
 {
     _replan();
@@ -298,16 +333,10 @@ bool HelperAssistantPanel::_prepareWorkFolder()
         }
     }
 
-    // a fresh folder per run: <name>.assistant, <name>.assistant_2, ...
-    QString sBase = fileInfo.completeBaseName() + QString(".assistant");
-    QString sFolder = QDir(sRoot).filePath(sBase);
+    const QString sFolder = HelperFiles::newFolder(sRoot, fileInfo.completeBaseName() + QString(".assistant"));
 
-    for (qint32 i = 2; QFileInfo::exists(sFolder) && (i < 1000); i++) {
-        sFolder = QDir(sRoot).filePath(QString("%1_%2").arg(sBase).arg(i));
-    }
-
-    if (!QDir().mkpath(sFolder)) {
-        QMessageBox::warning(this, tr("Unpack Assistant"), tr("Cannot create %1").arg(QDir::toNativeSeparators(sFolder)));
+    if (sFolder.isEmpty()) {
+        QMessageBox::warning(this, tr("Unpack Assistant"), tr("Cannot create a folder in %1").arg(QDir::toNativeSeparators(sRoot)));
         return false;
     }
 
@@ -407,9 +436,21 @@ void HelperAssistantPanel::_updateView(bool bAfterRun)
             sTitle += QString("  ") + tr("(only if needed)");
         }
 
+        const bool bOff = m_assistant.isOff(step);
+
+        if (HelperAssistant::isOptional(step.kind)) {
+            // (a step that ran keeps its box, but it no longer does anything)
+            const bool bOn = (step.status == HelperAssistant::STEP_TODO) ? !bOff : !m_stOff.contains(step.kind);
+            pItem->setCheckState(COLUMN_ON, bOn ? Qt::Checked : Qt::Unchecked);
+
+            if (step.status != HelperAssistant::STEP_TODO) {
+                pItem->setFlags(pItem->flags() & ~Qt::ItemIsUserCheckable);
+            }
+        }
+
         pItem->setText(COLUMN_NUMBER, (i == nNext) ? QString("%1 ▶").arg(i + 1) : QString::number(i + 1));
         pItem->setText(COLUMN_STEP, sTitle);
-        pItem->setText(COLUMN_STATUS, HelperAssistant::statusToString(step.status));
+        pItem->setText(COLUMN_STATUS, bOff ? tr("off") : HelperAssistant::statusToString(step.status));
         pItem->setText(COLUMN_RESULT, step.sResult);
         pItem->setToolTip(COLUMN_STEP, step.sWhat);
         pItem->setToolTip(COLUMN_RESULT, step.sResult);
@@ -421,6 +462,12 @@ void HelperAssistantPanel::_updateView(bool bAfterRun)
         } else if (step.status == HelperAssistant::STEP_SKIPPED) {
             pItem->setForeground(COLUMN_STATUS, g_colorSkipped);
             pItem->setForeground(COLUMN_RESULT, g_colorSkipped);
+        }
+
+        if (bOff) {
+            for (qint32 nColumn = 0; nColumn < __COLUMN_SIZE; nColumn++) {
+                pItem->setForeground(nColumn, g_colorSkipped);
+            }
         }
 
         if (i == nNext) {
@@ -463,7 +510,7 @@ void HelperAssistantPanel::_updateView(bool bAfterRun)
     m_pPushButtonNext->setEnabled(bCanRun);
     m_pPushButtonStartOver->setEnabled(m_assistant.isStarted());
     m_pComboBoxTls->setEnabled(m_assistant.isValid() && !m_assistant.isStarted());
-    m_pCheckBoxDecode->setEnabled(m_assistant.isValid() && !m_assistant.isStarted());
+    m_pPushButtonReset->setEnabled(!m_stOff.isEmpty() && !m_assistant.isFinished());
 
     // result box: after the first step
     QString sReport = m_assistant.getReportFileName();
@@ -596,10 +643,7 @@ QString HelperAssistantPanel::_getSignChangesHtml() const
 
 QString HelperAssistantPanel::_getOutcomeHtml() const
 {
-    const HelperAssistant::OUTCOME outcome = m_assistant.getOutcome();
-    const QColor color = (outcome == HelperAssistant::OUTCOME_PACKED) ? g_colorFailed : ((outcome == HelperAssistant::OUTCOME_PARTLY) ? g_colorMayBreak : g_colorDone);
-
-    return QString("<span style='color:%1'>%2</span>").arg(color.name(), m_assistant.getOutcomeText().toHtmlEscaped());
+    return QString("<span style='color:%1'>%2</span>").arg(HelperAssistant::outcomeToColor(m_assistant.getOutcome()).name(), m_assistant.getOutcomeText().toHtmlEscaped());
 }
 
 QString HelperAssistantPanel::_getSummaryHtml() const
@@ -630,7 +674,7 @@ QString HelperAssistantPanel::_getSummaryHtml() const
         nSkipped += (step.status == HelperAssistant::STEP_SKIPPED) ? 1 : 0;
     }
 
-    sHtml += QString("<p>%1</p>").arg(tr("%1 step(s) done, %2 failed, %3 not needed.").arg(nDone).arg(nFailed).arg(nSkipped));
+    sHtml += QString("<p>%1</p>").arg(tr("%1 step(s) done, %2 failed, %3 skipped.").arg(nDone).arg(nFailed).arg(nSkipped));
 
     // source code or extracted files are a result too: "no new file" would only confuse
     const QList<HelperAssistant::OUTPUT> listOutputs = m_assistant.getOutputs();

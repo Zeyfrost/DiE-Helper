@@ -36,6 +36,19 @@ QString HelperAssistant::outcomeToString(OUTCOME outcome)
     return QString();
 }
 
+QColor HelperAssistant::outcomeToColor(OUTCOME outcome)
+{
+    switch (outcome) {
+        case OUTCOME_SOURCE:
+        case OUTCOME_CLEAN: return QColor(70, 170, 90);
+        case OUTCOME_PARTLY: return QColor(230, 150, 30);
+        case OUTCOME_PACKED: return QColor(220, 60, 60);
+        case OUTCOME_NONE: break;
+    }
+
+    return QColor(130, 130, 130);
+}
+
 HelperAssistant::OUTCOME HelperAssistant::_ownOutcome(QString *psDetails) const
 {
     const STATE &now = m_data.current;
@@ -44,7 +57,8 @@ HelperAssistant::OUTCOME HelperAssistant::_ownOutcome(QString *psDetails) const
 
     if (wrapper.isValid()) {
         if (m_data.sWrapperFolder.isEmpty()) {
-            *psDetails = tr("the program's files could not be read");
+            const bool bOff = std::any_of(m_data.listSteps.cbegin(), m_data.listSteps.cend(), [](const STEP &step) { return (step.kind == KIND_SOURCE) && (step.status == STEP_SKIPPED); });
+            *psDetails = bOff ? tr("the program's files were not extracted") : tr("the program's files could not be read");
             return bPacked ? OUTCOME_PACKED : OUTCOME_PARTLY;
         }
 

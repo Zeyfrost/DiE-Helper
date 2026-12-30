@@ -948,10 +948,89 @@ bool HelperAssistant::_hasStep(KIND kind) const
     return std::any_of(m_data.listSteps.cbegin(), m_data.listSteps.cend(), [kind](const STEP &step) { return step.kind == kind; });
 }
 
+bool HelperAssistant::isOptional(KIND kind)
+{
+    return (kind != KIND_CHECK) && (kind != KIND_SAVE) && (kind != KIND_REPORT);
+}
+
+bool HelperAssistant::isOff(const STEP &step) const
+{
+    return (step.status == STEP_TODO) && isOptional(step.kind) && m_options.stOff.contains(step.kind);
+}
+
+QString HelperAssistant::kindToId(KIND kind)
+{
+    switch (kind) {
+        case KIND_REPAIR_UPX: return QString("repair-upx");
+        case KIND_UNPACK_BUILTIN: return QString("unpack");
+        case KIND_DECOMPRESS_REBUILD: return QString("decompress");
+        case KIND_EXTERNAL_UPX: return QString("upx-tool");
+        case KIND_CHECK: return QString("check");
+        case KIND_MANUAL_GUIDE: return QString("guide");
+        case KIND_IMPORTS: return QString("imports");
+        case KIND_FLAGS: return QString("flags");
+        case KIND_TLS: return QString("tls");
+        case KIND_DECODE: return QString("strings");
+        case KIND_NET_NAMES: return QString("net-names");
+        case KIND_LIBRARIES: return QString("libraries");
+        case KIND_NET_UNWRAP: return QString("net-files");
+        case KIND_NET_RENAME: return QString("net-rename");
+        case KIND_NET_DECOMPILE: return QString("net-source");
+        case KIND_ANNOTATE: return QString("scripts");
+        case KIND_NET_STRINGS: return QString("net-strings");
+        case KIND_DECRYPT_STUB: return QString("decrypt");
+        case KIND_HIDDEN_IMPORTS: return QString("hidden-imports");
+        case KIND_PAYLOADS: return QString("payloads");
+        case KIND_SOURCE: return QString("files");
+        case KIND_PY_DECOMPILE: return QString("python-source");
+        case KIND_INSIDE: return QString("inside");
+        case KIND_READABLE: return QString("readable");
+        case KIND_SAVE: return QString("save");
+        case KIND_REPORT: return QString("report");
+    }
+
+    return QString();
+}
+
+QSet<HelperAssistant::KIND> HelperAssistant::kindsFromIds(const QStringList &listIds, QStringList *pListUnknown)
+{
+    QSet<KIND> stResult;
+
+    for (const QString &sId : listIds) {
+        bool bFound = false;
+
+        for (qint32 i = KIND_REPAIR_UPX; i <= KIND_REPORT; i++) {
+            if (isOptional((KIND)i) && (kindToId((KIND)i) == sId.trimmed())) {
+                stResult.insert((KIND)i);
+                bFound = true;
+            }
+        }
+
+        if (!bFound && pListUnknown) {
+            pListUnknown->append(sId.trimmed());
+        }
+    }
+
+    return stResult;
+}
+
+QStringList HelperAssistant::kindsToIds(const QSet<KIND> &stKinds)
+{
+    QStringList listResult;
+
+    for (KIND kind : stKinds) {
+        listResult.append(kindToId(kind));
+    }
+
+    listResult.sort();
+
+    return listResult;
+}
+
 qint32 HelperAssistant::getNextIndex() const
 {
     for (qint32 i = 0; i < m_data.listSteps.count(); i++) {
-        if (m_data.listSteps.at(i).status == STEP_TODO) {
+        if ((m_data.listSteps.at(i).status == STEP_TODO) && !isOff(m_data.listSteps.at(i))) {
             return i;
         }
     }
@@ -1106,6 +1185,14 @@ bool HelperAssistant::isStillPacked() const
     return _isPacked(m_data.current);
 }
 
+bool HelperAssistant::isUnpackable() const
+{
+    const HelperEvidence::RESULT &evidence = m_original.evidence;
+
+    return m_bIsValid && (_isPacked(m_original) || evidence.wrapper.isValid() || !evidence.listPayloads.isEmpty() || m_original.net.bBundle || (m_original.net.nCostura > 0) ||
+                          (m_original.net.nEmbeddedPe > 0));
+}
+
 const HelperAssistant::STATE &HelperAssistant::getOriginalState() const
 {
     return m_original;
@@ -1230,6 +1317,17 @@ bool HelperAssistant::runNext(XBinary::PDSTRUCT *pPdStruct)
     }
 
     RUNDATA snapshot = m_data;
+
+    // what was switched off on the way here is settled now
+    for (qint32 i = 0; i < nIndex; i++) {
+        STEP &step = m_data.listSteps[i];
+
+        if (isOff(step)) {
+            step.status = STEP_SKIPPED;
+            step.bMayBreak = false;
+            step.sResult = tr("Switched off.");
+        }
+    }
 
     _runStep(nIndex, pPdStruct);
 
@@ -1861,6 +1959,19 @@ void HelperAssistant::_runCheck(qint32 nIndex, XBinary::PDSTRUCT *pPdStruct)
         // the check itself worked: it found the file still packed (the failed unpack steps above say why)
         STEP &step = m_data.listSteps[nIndex];
         step.status = STEP_DONE;
+
+        // nothing failed when nothing was tried
+        const bool bTried = std::any_of(m_data.listSteps.cbegin(), m_data.listSteps.cbegin() + nIndex, [nLayer](const STEP &other) {
+            return (other.nLayer == nLayer) && _isUnpackKind(other.kind) && (other.status != STEP_SKIPPED);
+        });
+
+        if (!bTried) {
+            step.sResult = tr("Still packed: the unpack steps are switched off.");
+            m_data.listWhatsLeft.append(tr("Layer %1 (%2) is still packed: the unpack steps are switched off.").arg(nLayer).arg(_protectedSummary(before)));
+            _dropUnpackedOnlySteps(nIndex + 1);
+            return;
+        }
+
         step.sResult = tr("Still packed: no static method could unpack this layer.");
 
         if (before.evidence.bIsElf) {

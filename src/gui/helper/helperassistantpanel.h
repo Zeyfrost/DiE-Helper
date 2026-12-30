@@ -9,11 +9,11 @@
 
 #include "helperassistant.h"
 
-class QCheckBox;
 class QComboBox;
 class QLabel;
 class QPushButton;
 class QTreeWidget;
+class QTreeWidgetItem;
 class HelperProgress;
 class XOptions;
 class XShortcuts;
@@ -55,13 +55,16 @@ private slots:
     void onStartOver();
     void onStepSelected();
     void onOptionsChanged();
+    void onStepToggled(QTreeWidgetItem *pItem, int nColumn);
+    void onResetSteps();
     void onCompare();
     void onOpenReport();
     void onShowFolder();
 
 private:
     enum COLUMN {
-        COLUMN_NUMBER = 0,
+        COLUMN_ON = 0,
+        COLUMN_NUMBER,
         COLUMN_STEP,
         COLUMN_STATUS,
         COLUMN_RESULT,
@@ -88,11 +91,12 @@ private:
     QList<XScanEngine::SCANSTRUCT> m_listRecords;
     HelperHints m_hints;
     QString m_sHintHtml;
+    QSet<HelperAssistant::KIND> m_stOff;  // steps switched off, kept in helper.ini
 
     QLabel *m_pLabelHeadline;
     QTreeWidget *m_pTreeSteps;
     QComboBox *m_pComboBoxTls;
-    QCheckBox *m_pCheckBoxDecode;
+    QPushButton *m_pPushButtonReset;
     QPushButton *m_pPushButtonNext;
     QPushButton *m_pPushButtonStartOver;
     QWidget *m_pWidgetResult;

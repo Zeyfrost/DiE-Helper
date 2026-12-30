@@ -3,6 +3,7 @@
 #define HELPERSETTINGS_H
 
 #include <QString>
+#include <QStringList>
 
 class HelperSettings {
 public:
@@ -25,6 +26,10 @@ public:
     // Where actions write their results: empty = ask with a Save-as dialog every time (default)
     static QString getOutputFolder();
     static void setOutputFolder(const QString &sFolder);
+
+    // Steps of the plan that are switched off (HelperAssistant::kindToId)
+    static QStringList getStepsOff();
+    static void setStepsOff(const QStringList &listIds);
 
     // External tools (optional): executable path; empty = not configured, the button is hidden
     static QString getToolPath(TOOL tool);

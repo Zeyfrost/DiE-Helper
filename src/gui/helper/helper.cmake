@@ -46,6 +46,8 @@ set(HELPER_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/helpersignaturemaker.h
     ${CMAKE_CURRENT_LIST_DIR}/helperbatch.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperbatch.h
+    ${CMAKE_CURRENT_LIST_DIR}/helperfolder.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/helperfolder.h
     ${CMAKE_CURRENT_LIST_DIR}/helperupx.cpp
     ${CMAKE_CURRENT_LIST_DIR}/helperupx.h
     ${CMAKE_CURRENT_LIST_DIR}/helperunpacker.cpp

@@ -302,7 +302,7 @@ QWidget *HelperActions::createToolBar(QWidget *pParent)
     gate(_addAction(m_pMenuExport, tr("Save overlay..."), tr("the data appended after the image"), SLOT(onSaveOverlay())), hasOverlay);
     gate(_addAction(m_pMenuExport, tr("Save section..."), tr("one section's raw bytes"), SLOT(onSaveSection())), isProgram);
     m_pMenuExport->addSeparator();
-    _addAction(m_pMenuExport, tr("Batch scan a folder..."), tr("verdict of many files in one table"), SLOT(onBatch()));
+    _addAction(m_pMenuExport, tr("Scan or unpack a folder..."), tr("many files at once, one table"), SLOT(onBatch()));
 
     pLayout->addStretch();
 

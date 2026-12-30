@@ -7,6 +7,7 @@
 #ifndef HELPERASSISTANT_H
 #define HELPERASSISTANT_H
 
+#include <QColor>
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QMap>
@@ -110,6 +111,7 @@ public:
     struct OPTIONS {
         TLS_MODE tlsMode;
         bool bDecode;
+        QSet<KIND> stOff;     // steps the user switched off; isOptional only
         XScanEngine::SCAN_OPTIONS scanOptions;
         QString sUpxPath;     // external upx.exe, empty = not configured
     };
@@ -166,14 +168,23 @@ public:
     QString getOutcomeText() const;    // "Source code (C#)"; empty = did not run
     QList<INSIDE> getInside() const { return m_data.listInside; }
     const STATE &getOriginalState() const;
+    bool isUnpackable() const;         // packed, or carries other programs or files: more than a look at its code
     bool isOriginalPacked() const { return _isPacked(getOriginalState()); }  // the plan's own rule (Costura.Fody is not packing)
     const STATE &getCurrentState() const;
     QStringList getWhatsLeft() const;
     QStringList getManualGuide() const;
 
+    // steps can be switched off, except the checks, the final file and the report
+    static bool isOptional(KIND kind);
+    bool isOff(const STEP &step) const;  // switched off and not run
+    static QString kindToId(KIND kind);  // for settings and the command line, never translated
+    static QSet<KIND> kindsFromIds(const QStringList &listIds, QStringList *pListUnknown = nullptr);
+    static QStringList kindsToIds(const QSet<KIND> &stKinds);
+
     static QString kindToString(KIND kind);
     static QString statusToString(STATUS status);
     static QString outcomeToString(OUTCOME outcome);
+    static QColor outcomeToColor(OUTCOME outcome);
 
 private:
     struct RUNDATA {

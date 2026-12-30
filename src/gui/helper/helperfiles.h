@@ -18,6 +18,8 @@ public:
     // ".txt" (scripts) appended, so an extracted file can be read but not started by accident
     static QString inertName(const QString &sPath);
     static QString uniquePath(const QString &sPath, QSet<QString> *pSetUsed);
+    // a new folder <sName>, <sName>_2, ... in sRoot; empty = it cannot be created
+    static QString newFolder(const QString &sRoot, const QString &sName);
     static bool writeFile(const QString &sPath, const QByteArray &baData);
     static bool isSameFile(const QString &sFirst, const QString &sSecond);
     static QString sizeText(qint64 nSize);

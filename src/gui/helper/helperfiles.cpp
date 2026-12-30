@@ -74,6 +74,17 @@ QString HelperFiles::uniquePath(const QString &sPath, QSet<QString> *pSetUsed)
     return sResult;
 }
 
+QString HelperFiles::newFolder(const QString &sRoot, const QString &sName)
+{
+    QString sResult = QDir(sRoot).filePath(sName);
+
+    for (qint32 i = 2; QFileInfo::exists(sResult) && (i < 10000); i++) {
+        sResult = QDir(sRoot).filePath(QString("%1_%2").arg(sName).arg(i));
+    }
+
+    return (!QFileInfo::exists(sResult) && QDir().mkpath(sResult)) ? sResult : QString();
+}
+
 bool HelperFiles::writeFile(const QString &sPath, const QByteArray &baData)
 {
     QDir().mkpath(QFileInfo(sPath).absolutePath());

@@ -9,6 +9,7 @@
 
 static const char *g_pszKeyHintsPath = "Helper/HintsPath";
 static const char *g_pszKeyOutputFolder = "Helper/OutputFolder";
+static const char *g_pszKeyStepsOff = "Helper/StepsOff";
 static const char *g_pszKeyCustomToolName = "Tools/CustomName";
 static const char *g_pszKeyCustomToolArguments = "Tools/CustomArguments";
 
@@ -82,6 +83,16 @@ QString HelperSettings::getOutputFolder()
 void HelperSettings::setOutputFolder(const QString &sFolder)
 {
     _setValue(g_pszKeyOutputFolder, sFolder);
+}
+
+QStringList HelperSettings::getStepsOff()
+{
+    return _getValue(g_pszKeyStepsOff).split(QChar(' '), Qt::SkipEmptyParts);
+}
+
+void HelperSettings::setStepsOff(const QStringList &listIds)
+{
+    _setValue(g_pszKeyStepsOff, listIds.join(QChar(' ')));
 }
 
 QString HelperSettings::getToolPath(TOOL tool)

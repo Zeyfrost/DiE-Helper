@@ -10,6 +10,8 @@
 #include "dieupdater.h"
 #include "helperassistant.h"
 #include "helperevidence.h"
+#include "helperfiles.h"
+#include "helperfolder.h"
 #include "helperhints.h"
 #include "helperscan.h"
 #include "helpersettings.h"
@@ -66,12 +68,48 @@ static QString _oneLine(const QString &sText)
 
 bool HelperHeadless::isRequested(const QStringList &listArguments)
 {
-    return listArguments.contains(QString("--assist"));
+    return listArguments.contains(QString("--assist")) || listArguments.contains(QString("--assist-folder"));
+}
+
+// every file of a folder: one line per file, then the summary
+static int _runFolder(const QStringList &listArguments, const QString &sFolder, const QString &sRoot, const HelperAssistant::OPTIONS &options)
+{
+    HelperFolder::SETTINGS settings = {};
+    settings.sFolder = QDir(sFolder).absolutePath();
+    settings.listMasks = QStringList(QString("*"));
+    settings.bRecursive = !listArguments.contains(QString("--no-subfolders"));
+    settings.bUnpack = !listArguments.contains(QString("--plan"));
+    settings.bAll = listArguments.contains(QString("--all"));
+    settings.sOutput = sRoot;
+    settings.options = options;
+    settings.hints.load(HelperSettings::resolveHintsPath());
+
+    HelperFolder::CONTROL control;
+    bool bPacked = false;
+    const HelperFolder::SUMMARY summary = HelperFolder::run(settings, &control, [](const QString &) {}, [&](const HelperFolder::ROW &row) {
+        bPacked |= (row.outcome == HelperAssistant::OUTCOME_PACKED);
+        _print(QString("File: %1 | %2 | %3 | %4 | %5\n")
+                   .arg(QDir::toNativeSeparators(QDir(settings.sFolder).relativeFilePath(row.sFileName)), row.sType, row.sVerdict, row.sResult.isEmpty() ? QString("-") : row.sResult,
+                        row.sResultFolder.isEmpty() ? QString("-") : QFileInfo(row.sResultFolder).fileName()));
+    });
+
+    if (!summary.sError.isEmpty()) {
+        _print(QString("Error: %1\n").arg(summary.sError));
+        return 1;
+    }
+
+    _print(QString("Files: %1 scanned, %2 worked on\nFolder: %3\n")
+               .arg(summary.nScanned)
+               .arg(summary.nUnpacked)
+               .arg(summary.sResults.isEmpty() ? QString("(none)") : QDir::toNativeSeparators(summary.sResults)));
+
+    return bPacked ? 2 : 0;
 }
 
 static int _run(const QStringList &listArguments)
 {
     QString sFileName = _value(listArguments, QString("--assist"));
+    const QString sInputFolder = _value(listArguments, QString("--assist-folder"));
     QString sRoot = _value(listArguments, QString("--out"));
     bool bPlanOnly = listArguments.contains(QString("--plan"));
 
@@ -79,8 +117,28 @@ static int _run(const QStringList &listArguments)
         sRoot = HelperSettings::getOutputFolder();
     }
 
-    if (sFileName.isEmpty() || !QFileInfo(sFileName).isFile() || sRoot.isEmpty()) {
-        _print(QString("usage: die --assist <file> --out <folder> [--plan] [--no-decode] [--tls neutralize|remove|leave]\n"));
+    QStringList listUnknown;
+    const QString sSkip = _value(listArguments, QString("--skip"));
+    const QSet<HelperAssistant::KIND> stOff = HelperAssistant::kindsFromIds(sSkip.split(QChar(','), Qt::SkipEmptyParts), &listUnknown);
+
+    if (!listUnknown.isEmpty()) {
+        QStringList listKnown;
+
+        for (qint32 i = 0; i <= HelperAssistant::KIND_REPORT; i++) {
+            if (HelperAssistant::isOptional((HelperAssistant::KIND)i)) {
+                listKnown.append(HelperAssistant::kindToId((HelperAssistant::KIND)i));
+            }
+        }
+
+        _print(QString("Error: unknown step: %1\nSteps: %2\n").arg(listUnknown.join(", "), listKnown.join(", ")));
+        return 1;
+    }
+
+    const bool bFolder = !sInputFolder.isEmpty() && QFileInfo(sInputFolder).isDir();
+
+    if ((!bFolder && (sFileName.isEmpty() || !QFileInfo(sFileName).isFile())) || sRoot.isEmpty()) {
+        _print(QString("usage: die --assist <file> --out <folder> [--plan] [--no-decode] [--skip step,step] [--tls neutralize|remove|leave]\n"
+                       "       die --assist-folder <folder> --out <folder> [--all] [--no-subfolders] [the same options]\n"));
         return 1;
     }
 
@@ -124,8 +182,13 @@ static int _run(const QStringList &listArguments)
                       : (sTls == QString("leave")) ? HelperAssistant::TLS_LEAVE
                                                    : HelperAssistant::TLS_NEUTRALIZE;
     options.bDecode = !listArguments.contains(QString("--no-decode"));
+    options.stOff = stOff;
     options.scanOptions = HelperScan::getScanOptions(&xOptions);
     options.sUpxPath = HelperSettings::getToolPath(HelperSettings::TOOL_UPX);
+
+    if (bFolder) {
+        return _runFolder(listArguments, sInputFolder, sRoot, options);
+    }
 
     HelperHints hints;
     hints.load(HelperSettings::resolveHintsPath());
@@ -189,16 +252,10 @@ static int _run(const QStringList &listArguments)
     QString sFolder;
 
     if (!bPlanOnly && assistant.hasWork()) {
-        // a fresh folder per run: <name>.assistant, <name>.assistant_2, ... (as the Packing tab)
-        QString sBase = QFileInfo(sFileName).completeBaseName() + QString(".assistant");
-        sFolder = QDir(sRoot).filePath(sBase);
+        sFolder = HelperFiles::newFolder(sRoot, QFileInfo(sFileName).completeBaseName() + QString(".assistant"));
 
-        for (qint32 i = 2; QFileInfo::exists(sFolder) && (i < 1000); i++) {
-            sFolder = QDir(sRoot).filePath(QString("%1_%2").arg(sBase).arg(i));
-        }
-
-        if (!QDir().mkpath(sFolder)) {
-            _print(QString("Cannot create %1\n").arg(QDir::toNativeSeparators(sFolder)));
+        if (sFolder.isEmpty()) {
+            _print(QString("Cannot create a folder in %1\n").arg(QDir::toNativeSeparators(sRoot)));
             return 1;
         }
 
